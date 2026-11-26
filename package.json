@@ -8,6 +8,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "build:extension": "npm run build && node scripts/build-chrome-extension.mjs",
+    "verify:platforms": "npm run typecheck && npm test && npm run build:extension && node scripts/verify-all-platforms.mjs",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"

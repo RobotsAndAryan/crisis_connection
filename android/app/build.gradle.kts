@@ -2,7 +2,12 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
-    id("com.google.gms.google-services")
+}
+
+// Apply Google Services automatically when google-services.json is present,
+// while allowing sandbox offline builds cleanly right after cloning the repo.
+if (file("google-services.json").exists()) {
+    apply(plugin = "com.google.gms.google-services")
 }
 
 android {
@@ -15,6 +20,17 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
     }
 
     buildFeatures {
@@ -32,14 +48,14 @@ android {
 }
 
 dependencies {
-    // Firebase BoM — manages core Firebase AI Logic & ecosystem libraries
+    // Firebase BoM manages core Firebase AI Logic and ecosystem libraries
     implementation(platform("com.google.firebase:firebase-bom:35.2.0"))
 
     // Firebase AI Logic Hybrid Inference (Cloud Gemini + On-Device Gemini Nano 4 via AICore)
     implementation("com.google.firebase:firebase-ai")
-    implementation("com.google.firebase:firebase-ai-ondevice:16.0.0-beta07")
+    implementation("com.google.firebase:firebase-ai-ondevice:16.0.0-beta08")
 
-    // Firebase App Check (required for Firebase AI Logic; debug token accepted for #BuildHybridAI)
+    // Firebase App Check (debug token accepted for local testing, Play Integrity for release)
     implementation("com.google.firebase:firebase-appcheck-debug")
     implementation("com.google.firebase:firebase-appcheck-playintegrity")
 
@@ -53,7 +69,12 @@ dependencies {
     implementation(platform("androidx.compose:compose-bom:2025.01.00"))
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    testImplementation("junit:junit:4.13.2")
 }

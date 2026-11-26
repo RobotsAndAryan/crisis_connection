@@ -2,7 +2,7 @@
 // Caches the application shell so field workers can run on-device Gemini Nano 4
 // and access the downloaded aid camp database & tactical map with zero connectivity.
 
-const CACHE_NAME = 'crisis-connection-v1';
+const CACHE_NAME = 'crisis-connection-v2';
 const APP_SHELL = ['/', '/index.html', '/manifest.json', '/icon.svg'];
 
 self.addEventListener('install', (event) => {

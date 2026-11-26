@@ -87,9 +87,9 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
       }`}
     >
       {/* Primary 56px Command Bar */}
-      <div className="mx-auto flex min-h-[56px] max-w-[1600px] flex-wrap items-center justify-between gap-3 px-4 py-2 lg:flex-nowrap lg:px-6">
-        {/* Left: Brand + Primary Navigation */}
-        <div className="flex items-center gap-4">
+      <div className="mx-auto flex min-h-[56px] max-w-[1600px] flex-wrap items-center justify-between gap-2.5 px-3 py-2 sm:gap-3 sm:px-4 lg:flex-nowrap lg:px-6">
+        {/* Left: Brand + Primary Navigation (+ compact mobile utilities on right) */}
+        <div className="flex w-full items-center justify-between gap-4 sm:w-auto sm:justify-start">
           <div className="flex items-center gap-2.5">
             <CrisisMark
               className={`h-[18px] w-[18px] shrink-0 ${
@@ -100,10 +100,40 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
               Crisis Connection
             </h1>
             {isOffline && (
-              <span className="hidden rounded border border-caution/40 bg-caution-dim px-1.5 py-0.5 font-mono text-[11px] font-medium text-caution sm:inline">
+              <span className="rounded border border-caution/40 bg-caution-dim px-1.5 py-0.5 font-mono text-[11px] font-medium text-caution">
                 Offline
               </span>
             )}
+          </div>
+
+          {/* Mobile / Side Panel compact utility triggers aligned with brand */}
+          <div className="flex items-center gap-1.5 sm:hidden">
+            <button
+              onClick={onToggleDemoGuide}
+              aria-expanded={demoGuideOpen}
+              aria-label="Open demo guide"
+              className={`btn-secondary flex h-9 w-9 items-center justify-center rounded-lg ${
+                demoGuideOpen ? 'border-strong bg-raised-hover text-ink-primary' : 'text-ink-secondary'
+              }`}
+              title="Open 3-minute guided walkthrough"
+            >
+              <ClapperboardIcon size={15} className="text-ink-muted" />
+            </button>
+            <button
+              onClick={onOpenDiagnostics}
+              aria-label="Open Firebase and AI setup"
+              className="btn-secondary flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-ink-secondary"
+              title="Inspect Firebase AI Logic, App Check, Remote Config, and Gemini Nano 4 status"
+            >
+              <SettingsIcon size={15} className="text-ink-muted" />
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  firebaseConfigured || nanoStatus.availability === 'available'
+                    ? 'bg-safe'
+                    : 'bg-caution'
+                }`}
+              />
+            </button>
           </div>
 
           <span className="hidden h-4 w-px bg-ink-primary/10 lg:block" aria-hidden="true" />
@@ -148,18 +178,18 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
           </nav>
         </div>
 
-        {/* Right: Mode Switch + Primary Pack Action + Utilities */}
-        <div className="flex flex-wrap items-center gap-2">
+        {/* Right: Mode Switch + Primary Pack Action + Desktop Utilities */}
+        <div className="flex w-full items-center justify-between gap-2 sm:w-auto sm:flex-wrap sm:justify-end">
           {/* Operating Mode Segmented Control */}
           <div
             role="group"
             aria-label="Operating mode"
-            className="flex h-10 items-center rounded-lg border border-hairline bg-recessed p-0.5 sm:h-8"
+            className="flex h-9 items-center rounded-lg border border-hairline bg-recessed p-0.5 sm:h-8"
           >
             <button
               aria-pressed={!isOffline}
               onClick={() => onToggleMode('BASE_CAMP_ONLINE')}
-              className={`flex h-9 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors duration-150 ease-instrument sm:h-7 ${
+              className={`flex h-8 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors duration-150 ease-instrument sm:h-7 sm:px-2.5 ${
                 !isOffline
                   ? 'bg-raised text-ink-primary shadow-btn-top'
                   : 'text-ink-muted hover:text-ink-secondary'
@@ -173,7 +203,7 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
             <button
               aria-pressed={isOffline}
               onClick={() => onToggleMode('FIELD_OFFLINE')}
-              className={`flex h-9 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors duration-150 ease-instrument sm:h-7 ${
+              className={`flex h-8 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors duration-150 ease-instrument sm:h-7 sm:px-2.5 ${
                 isOffline
                   ? 'bg-caution-dim text-ink-primary shadow-btn-top'
                   : 'text-ink-muted hover:text-ink-secondary'
@@ -184,15 +214,15 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
                   isOffline ? 'bg-caution' : 'bg-ink-muted/40'
                 }`}
               />
-              <span>Field offline</span>
+              <span>Offline</span>
             </button>
           </div>
 
-          {/* Pending Conflicts Shortcut */}
+          {/* Pending Conflicts Shortcut (desktop; mobile/Side Panel shows badge on Cloud command tab) */}
           {unsyncedReportCount > 0 && (
             <button
               onClick={onGoToCloudSync}
-              className="btn-secondary flex h-10 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium sm:h-8"
+              className="btn-secondary hidden h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium sm:flex"
               title="Open Cloud command to reconcile pending offline reports"
             >
               <UploadCloudIcon size={14} className="text-caution" />
@@ -209,41 +239,41 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
             onClick={onDownloadFieldPack}
             disabled={downloadingPack}
             title="Snapshot aid camps, beds, protocols, and warm up on-device Gemini Nano 4 before departing signal range"
-            className="btn-primary flex h-10 items-center gap-1.5 rounded-lg px-3 text-xs font-medium disabled:opacity-60 sm:h-8"
+            className="btn-primary flex h-9 flex-1 items-center justify-center gap-1.5 rounded-lg px-3 text-xs font-medium disabled:opacity-60 sm:h-8 sm:flex-none"
           >
             {snapshot && !downloadingPack ? (
               <CheckIcon size={14} />
             ) : (
               <DownloadIcon size={14} />
             )}
-            <span className="tabular">
+            <span className="tabular truncate">
               {downloadingPack
                 ? nanoDownloadProgress !== null
                   ? `Nano 4 ${nanoDownloadProgress}%`
                   : 'Packing DB...'
                 : snapshot
                   ? 'Refresh pack'
-                  : 'Download field pack'}
+                  : 'Field pack'}
             </span>
           </button>
 
-          {/* Demo Guide Trigger */}
+          {/* Demo Guide Trigger (sm+) */}
           <button
             onClick={onToggleDemoGuide}
             aria-expanded={demoGuideOpen}
-            className={`btn-secondary flex h-10 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium sm:h-8 ${
+            className={`btn-secondary hidden h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium sm:flex ${
               demoGuideOpen ? 'border-strong bg-raised-hover text-ink-primary' : 'text-ink-secondary'
             }`}
             title="Open 3-minute guided walkthrough"
           >
             <ClapperboardIcon size={14} className="text-ink-muted" />
-            <span className="hidden sm:inline">Demo guide</span>
+            <span>Demo guide</span>
           </button>
 
-          {/* Diagnostics & Firebase Setup */}
+          {/* Diagnostics & Firebase Setup (sm+) */}
           <button
             onClick={onOpenDiagnostics}
-            className="btn-secondary flex h-10 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-ink-secondary sm:h-8"
+            className="btn-secondary hidden h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-ink-secondary sm:flex"
             title="Inspect Firebase AI Logic, App Check, Remote Config, and Gemini Nano 4 status"
           >
             <SettingsIcon size={14} className="text-ink-muted" />

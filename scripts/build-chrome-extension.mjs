@@ -21,6 +21,7 @@ fs.cpSync(distDir, outDir, { recursive: true });
 fs.copyFileSync(path.join(extSrcDir, 'manifest.json'), path.join(outDir, 'manifest.json'));
 fs.copyFileSync(path.join(extSrcDir, 'background.js'), path.join(outDir, 'background.js'));
 fs.copyFileSync(path.join(extSrcDir, 'icon.png'), path.join(outDir, 'icon.png'));
+fs.cpSync(path.join(extSrcDir, 'icons'), path.join(outDir, 'icons'), { recursive: true });
 
 // Remove PWA sw.js from extension package to avoid MV3 service worker collision
 const swPath = path.join(outDir, 'sw.js');
@@ -28,5 +29,30 @@ if (fs.existsSync(swPath)) {
   fs.rmSync(swPath);
 }
 
-console.log(`Chrome Extension (Manifest V3 Side Panel) packaged at: ${outDir}`);
-console.log('Load unpacked in chrome://extensions -> select chrome-extension/dist');
+// Sanitize extension index.html: strip PWA web-manifest link (conflicts with MV3 manifest.json)
+// and ensure asset URLs resolve cleanly as relative paths inside chrome-extension:// origins.
+const indexPath = path.join(outDir, 'index.html');
+let html = fs.readFileSync(indexPath, 'utf8');
+html = html.replace(/\s*<link\s+rel="manifest"\s+href="\/manifest\.json"\s*\/?>\s*/i, '\n');
+html = html.replace(/(src|href)="\/assets\//g, '$1="./assets/');
+fs.writeFileSync(indexPath, html, 'utf8');
+
+// Verify MV3 manifest & every referenced local artifact exists
+const manifest = JSON.parse(fs.readFileSync(path.join(outDir, 'manifest.json'), 'utf8'));
+const requiredPaths = [
+  manifest.side_panel?.default_path,
+  manifest.background?.service_worker,
+  ...Object.values(manifest.icons ?? {}),
+  ...Object.values(manifest.action?.default_icon ?? {}),
+].filter(Boolean);
+
+for (const rel of new Set(requiredPaths)) {
+  const abs = path.join(outDir, rel);
+  if (!fs.existsSync(abs)) {
+    console.error(`Missing Chrome Extension asset referenced in manifest.json: ${rel}`);
+    process.exit(1);
+  }
+}
+
+console.log(`Chrome Extension (Manifest V3 Side Panel) packaged and verified at: ${outDir}`);
+console.log(`Verified ${new Set(requiredPaths).size} manifest references -> Load unpacked in chrome://extensions`);

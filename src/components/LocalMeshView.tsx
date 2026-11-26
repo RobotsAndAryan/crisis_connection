@@ -91,21 +91,21 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
           <div className="mt-4 flex flex-wrap items-center gap-2">
             <button
               onClick={onTriggerManualGossip}
-              className="btn-primary flex h-10 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium sm:h-9"
+              className="btn-primary flex h-10 w-full items-center justify-center gap-1.5 rounded-lg px-3.5 text-xs font-medium sm:h-9 sm:w-auto"
             >
               <RefreshIcon size={14} />
               <span>Run mesh gossip</span>
             </button>
             <button
               onClick={onSimulateIncomingPeerReport}
-              className="btn-secondary flex h-10 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium sm:h-9"
+              className="btn-secondary flex h-10 w-full items-center justify-center gap-1.5 rounded-lg px-3.5 text-xs font-medium sm:h-9 sm:w-auto"
             >
               <ZapIcon size={14} className="text-ink-muted" />
               <span>Simulate peer update</span>
             </button>
             <button
               onClick={openSecondDeviceTab}
-              className="btn-secondary flex h-10 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium sm:h-9"
+              className="btn-secondary flex h-10 w-full items-center justify-center gap-1.5 rounded-lg px-3.5 text-xs font-medium sm:h-9 sm:w-auto"
               title="Opens a second browser tab linked over BroadcastChannel for live multi-handset offline sync"
             >
               <ExternalLinkIcon size={14} className="text-ink-muted" />

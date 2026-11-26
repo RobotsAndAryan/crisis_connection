@@ -84,7 +84,7 @@ export const ClosedLoopBanner: React.FC<ClosedLoopBannerProps> = ({
           : 'Unavailable';
 
   return (
-    <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-hairline pb-3">
+    <div className="mb-4 hidden flex-wrap items-center justify-between gap-3 border-b border-hairline pb-3 md:flex">
       {/* Closed-loop workflow steps — scrollbar-free horizontal flow on narrow screens */}
       <div className="relative min-w-0 max-w-full flex-1">
         <div

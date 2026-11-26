@@ -9,22 +9,24 @@ import com.google.firebase.firestore.firestoreSettings
 import com.google.firebase.firestore.persistentCacheSettings
 
 /**
- * Initializes Firebase App Check (Debug Token for hackathon testing),
- * Firestore persistent offline cache, and Firebase AI Logic runtime.
+ * Initializes Firebase App Check, Firestore persistent offline cache, and Firebase AI Logic
+ * when google-services.json is configured, while failing gracefully into offline sandbox mode otherwise.
  */
 class CrisisConnectionApp : Application() {
     override fun onCreate() {
         super.onCreate()
-        FirebaseApp.initializeApp(this)
-
-        // Enforce Firebase App Check (debug token printed in Logcat for Firebase Console registration)
-        val appCheck = FirebaseAppCheck.getInstance()
-        appCheck.installAppCheckProviderFactory(DebugAppCheckProviderFactory.getInstance())
-
-        // Enable persistent local Firestore cache so aid camps & alerts remain readable offline
-        val firestore = FirebaseFirestore.getInstance()
-        firestore.firestoreSettings = firestoreSettings {
-            setLocalCacheSettings(persistentCacheSettings { })
+        val app = FirebaseApp.initializeApp(this) ?: FirebaseApp.getApps(this).firstOrNull()
+        if (app != null) {
+            runCatching {
+                val appCheck = FirebaseAppCheck.getInstance()
+                appCheck.installAppCheckProviderFactory(DebugAppCheckProviderFactory.getInstance())
+            }
+            runCatching {
+                val firestore = FirebaseFirestore.getInstance()
+                firestore.firestoreSettings = firestoreSettings {
+                    setLocalCacheSettings(persistentCacheSettings { })
+                }
+            }
         }
     }
 }

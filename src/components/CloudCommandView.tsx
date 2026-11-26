@@ -233,7 +233,7 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
                 setCustomImage(null);
                 setSelectedPresetId(e.target.value);
               }}
-              className="h-10 min-w-[200px] flex-1 rounded-lg border border-control bg-recessed px-3 text-base text-ink-primary sm:h-9 sm:text-xs"
+              className="h-10 w-full rounded-lg border border-control bg-recessed px-3 text-base text-ink-primary sm:h-9 sm:min-w-[200px] sm:flex-1 sm:text-xs"
             >
               {SAMPLE_CCTV_PRESETS.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -249,20 +249,22 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
               className="hidden"
               onChange={handleUploadCustomImage}
             />
-            <button
-              onClick={() => fileInputRef.current?.click()}
-              className="btn-secondary flex h-10 items-center gap-1.5 rounded-lg px-3 text-xs font-medium sm:h-9"
-            >
-              <UploadIcon size={14} className="text-ink-muted" />
-              <span>Upload</span>
-            </button>
-            <button
-              onClick={() => setCameraOpen(true)}
-              className="btn-secondary flex h-10 items-center gap-1.5 rounded-lg px-3 text-xs font-medium sm:h-9"
-            >
-              <CameraIcon size={14} className="text-ink-muted" />
-              <span>Live cam</span>
-            </button>
+            <div className="flex w-full items-center gap-2 sm:w-auto">
+              <button
+                onClick={() => fileInputRef.current?.click()}
+                className="btn-secondary flex h-10 flex-1 items-center justify-center gap-1.5 rounded-lg px-3 text-xs font-medium sm:h-9 sm:flex-none"
+              >
+                <UploadIcon size={14} className="text-ink-muted" />
+                <span>Upload</span>
+              </button>
+              <button
+                onClick={() => setCameraOpen(true)}
+                className="btn-secondary flex h-10 flex-1 items-center justify-center gap-1.5 rounded-lg px-3 text-xs font-medium sm:h-9 sm:flex-none"
+              >
+                <CameraIcon size={14} className="text-ink-muted" />
+                <span>Live cam</span>
+              </button>
+            </div>
           </div>
 
           {customImage && (

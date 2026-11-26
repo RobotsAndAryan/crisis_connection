@@ -291,7 +291,7 @@ export const TacticalMapView: React.FC<TacticalMapViewProps> = ({
                   )
                 }
                 disabled={askingMap}
-                className="btn-primary h-10 rounded-lg px-4 text-xs font-medium disabled:opacity-60 sm:h-9"
+                className="btn-primary h-10 w-full rounded-lg px-4 text-xs font-medium disabled:opacity-60 sm:h-9 sm:w-auto"
               >
                 {askingMap ? 'Routing...' : 'Ask map AI'}
               </button>

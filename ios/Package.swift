@@ -11,7 +11,7 @@ let package = Package(
         .library(name: "CrisisConnectionCore", targets: ["CrisisConnectionCore"])
     ],
     dependencies: [
-        // Firebase Apple SDK v12.19+ with FirebaseAILogic + Apple Foundation Models bridge
+        // Firebase Apple SDK v12.19+ with FirebaseAILogic and Apple Foundation Models bridge
         .package(url: "https://github.com/firebase/firebase-ios-sdk.git", from: "12.19.0")
     ],
     targets: [
@@ -25,6 +25,11 @@ let package = Package(
                 .product(name: "FirebaseRemoteConfig", package: "firebase-ios-sdk")
             ],
             path: "Sources"
+        ),
+        .testTarget(
+            name: "CrisisConnectionCoreTests",
+            dependencies: ["CrisisConnectionCore"],
+            path: "Tests/CrisisConnectionCoreTests"
         )
     ]
 )

@@ -110,21 +110,20 @@ The native Android companion lives in `android/` (`applicationId = "com.crisisco
 - **For on-device Gemini Nano 4:** A physical Android device with **Google AICore** support (such as Pixel 9/10 series or Galaxy S24/S25 series). Devices without AICore and Android Emulators still run using automatic Cloud Gemini fallback (`InferenceMode.PREFER_ON_DEVICE`).
 
 ### Step-by-Step Setup
-1. In the Firebase Console, add an **Android app** with package name `com.crisisconnection.android`.
-2. Download `google-services.json` and save it to:
+1. *(Optional for live Cloud/Firestore)* In the Firebase Console, add an **Android app** with package name `com.crisisconnection.android`, download `google-services.json`, and save it to:
    ```text
    android/app/google-services.json
    ```
-   *(This file is gitignored so your project credentials stay local.)*
-3. Open the `android/` directory in **Android Studio**.
-4. Wait for **Gradle Sync** to finish (pulls Firebase BoM `35.2.0`, `firebase-ai`, and `firebase-ai-ondevice:16.0.0-beta07`).
-5. Connect an Android device (USB debugging enabled) or start an API 26–35 emulator, then click **Run (`app`)**.
-6. Register the App Check debug token:
+   *(This file is gitignored. Without it, `android/app/build.gradle.kts` skips the Google Services plugin automatically so you can still build and run the Matte Graphite Material 3 UI in offline sandbox mode immediately.)*
+2. Open the `android/` directory in **Android Studio** (Gradle `8.11.1` wrapper properties and `gradle.properties` are preconfigured).
+3. Wait for **Gradle Sync** to finish (pulls Firebase BoM `35.2.0`, `firebase-ai`, and `firebase-ai-ondevice:16.0.0-beta08`).
+4. Connect an Android device (USB debugging enabled) or start an API 26–35 emulator, then click **Run (`app`)** (or run unit tests via `SafePathRouterTest`).
+5. Register the App Check debug token:
    - Open **Logcat** in Android Studio and search for `DebugAppCheckProvider`.
    - Copy the printed debug secret UUID and add it in **Firebase Console → App Check → Apps → Android → Manage debug tokens**.
-7. Test hybrid inference:
-   - Tap **Pre-Departure Warm-Up** online to prepare Gemini Nano 4 via `onDeviceExtension?.warmUp()`.
-   - Enable **Airplane Mode** on the device to verify `ONLY_ON_DEVICE` inference and offline Firestore persistence.
+6. Test hybrid inference:
+   - Tap **Download field pack and warm up Nano 4** on the **Sector** tab to prepare Gemini Nano 4 via `onDeviceExtension?.warmUp()`.
+   - Toggle **Offline** in the top app bar (or enable **Airplane Mode**) to test `ONLY_ON_DEVICE` inference and cached offline protocols.
 
 ---
 
@@ -144,7 +143,7 @@ The native Apple companion lives in `ios/` as a Swift Package (`CrisisConnection
    - **File → Add Package Dependencies → Add Local...** → select the `ios/` folder from this repo.
    - Link the `CrisisConnectionCore` library to your App target.
 4. Drag `GoogleService-Info.plist` into your Xcode App target (check **Copy items if needed**; this file is gitignored).
-5. Replace your generated `@main` entry file with `ios/Sources/CrisisConnectionApp.swift` (or instantiate `ContentView()` from `CrisisConnectionCore` after `FirebaseApp.configure()`).
+5. Replace your generated `@main` entry file with [`ios/AppTemplate/CrisisConnectionApp.swift`](../ios/AppTemplate/CrisisConnectionApp.swift) (calls `CrisisConnectionBootstrap.configure()` and renders `ContentView()` from `CrisisConnectionCore`). Without `GoogleService-Info.plist`, the app still boots cleanly in offline sandbox mode.
 6. Select a connected iPhone/iPad, Mac, or Simulator and press **Cmd + R** to build and run.
 7. Register the App Check debug token:
    - Check the Xcode Debug Console for `Firebase App Check debug token: <UUID>` printed by `AppCheckDebugProviderFactory`.
