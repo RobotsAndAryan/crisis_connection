@@ -250,7 +250,7 @@ public final class HybridAiService: ObservableObject {
         destroyed.version += 3
 
         let campPayload = campDocumentDictionary(destroyed, nowIso: nowIso, updatedBy: "iOS Field Unit")
-        firestore.collection("aidCamps").document(camp.id).setData(campPayload, merge: true)
+        firestore.collection("aidCamps").document(camp.id).setData(campPayload, merge: true) { _ in }
 
         let alertId = "alert-ios-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6))"
         let alertPayload: [String: Any] = [
@@ -264,7 +264,7 @@ public final class HybridAiService: ObservableObject {
             "acknowledged": false,
             "propagatedViaMesh": true
         ]
-        firestore.collection("emergencyAlerts").document(alertId).setData(alertPayload)
+        firestore.collection("emergencyAlerts").document(alertId).setData(alertPayload) { _ in }
     }
 
     public func restoreCamp(_ camp: AidCampRecord) async {
@@ -272,7 +272,7 @@ public final class HybridAiService: ObservableObject {
         let firestore = Firestore.firestore()
         let nowIso = ISO8601DateFormatter().string(from: Date())
         let payload = campDocumentDictionary(camp, nowIso: nowIso, updatedBy: "iOS Field Unit (Undo)")
-        firestore.collection("aidCamps").document(camp.id).setData(payload, merge: true)
+        firestore.collection("aidCamps").document(camp.id).setData(payload, merge: true) { _ in }
     }
 
     public func updateCampBeds(_ camp: AidCampRecord, newBeds: Int) async {
@@ -290,7 +290,7 @@ public final class HybridAiService: ObservableObject {
         updated.version += 1
 
         let payload = campDocumentDictionary(updated, nowIso: nowIso, updatedBy: "iOS Field Unit")
-        firestore.collection("aidCamps").document(camp.id).setData(payload, merge: true)
+        firestore.collection("aidCamps").document(camp.id).setData(payload, merge: true) { _ in }
 
         let reportId = "rep-ios-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(5))"
         let reportPayload: [String: Any] = [
@@ -308,6 +308,6 @@ public final class HybridAiService: ObservableObject {
             "syncedToCloud": true,
             "resolved": false
         ]
-        firestore.collection("fieldReports").document(reportId).setData(reportPayload)
+        firestore.collection("fieldReports").document(reportId).setData(reportPayload) { _ in }
     }
 }
