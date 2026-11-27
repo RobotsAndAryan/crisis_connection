@@ -2,6 +2,7 @@ import {
   collection,
   doc,
   getDocs,
+  onSnapshot,
   setDoc,
   writeBatch,
 } from 'firebase/firestore';
@@ -87,7 +88,6 @@ export function createFieldDepartureSnapshot(
     hazards: hazards.length,
     protocols: protocols.length,
   });
-  // Lightweight deterministic checksum for snapshot verification
   let hash = 2166136261;
   for (let i = 0; i < payload.length; i++) {
     hash ^= payload.charCodeAt(i);
@@ -109,6 +109,64 @@ export function createFieldDepartureSnapshot(
 
 export function clearLocalDatabase(): void {
   Object.values(STORAGE_KEYS).forEach((k) => localStorage.removeItem(k));
+}
+
+/**
+ * Safely merges partial Firestore aidCamp documents into full AidCamp records so
+ * sparse updates from mobile clients can never wipe required nested fields
+ * (`coords`, `supplies`, `capabilities`, `history`) or crash the UI.
+ */
+export function mergeCloudCampsIntoLocal(
+  baseCamps: AidCamp[],
+  cloudDocs: Array<Partial<AidCamp> & { id: string }>
+): AidCamp[] {
+  if (cloudDocs.length === 0) return baseCamps;
+  const cloudById = new Map(cloudDocs.map((d) => [d.id, d]));
+
+  return baseCamps.map((local) => {
+    const remote = cloudById.get(local.id);
+    if (!remote) return local;
+
+    const remoteSafety =
+      typeof remote.safetyLevel === 'number' ? remote.safetyLevel : local.safetyLevel;
+
+    return {
+      ...local,
+      status: remote.status ?? local.status,
+      availableBeds:
+        typeof remote.availableBeds === 'number' ? remote.availableBeds : local.availableBeds,
+      totalBeds: typeof remote.totalBeds === 'number' ? remote.totalBeds : local.totalBeds,
+      safetyLevel: remoteSafety,
+      dangerLevel:
+        typeof remote.dangerLevel === 'number'
+          ? remote.dangerLevel
+          : Math.max(1, 11 - remoteSafety),
+      uncertaintyScore:
+        typeof remote.uncertaintyScore === 'number'
+          ? remote.uncertaintyScore
+          : local.uncertaintyScore,
+      uncertaintyNotes: remote.uncertaintyNotes ?? local.uncertaintyNotes,
+      lastUpdated: remote.lastUpdated ?? local.lastUpdated,
+      lastUpdatedBy: remote.lastUpdatedBy ?? local.lastUpdatedBy,
+      version: typeof remote.version === 'number' ? remote.version : local.version,
+      coords:
+        remote.coords &&
+        typeof remote.coords.x === 'number' &&
+        typeof remote.coords.y === 'number'
+          ? remote.coords
+          : local.coords,
+      supplies:
+        remote.supplies && typeof remote.supplies.waterLiters === 'number'
+          ? remote.supplies
+          : local.supplies,
+      capabilities:
+        Array.isArray(remote.capabilities) && remote.capabilities.length > 0
+          ? remote.capabilities
+          : local.capabilities,
+      history:
+        Array.isArray(remote.history) && remote.history.length > 0 ? remote.history : local.history,
+    };
+  });
 }
 
 // --- Firestore Cloud Sync (active when Firebase is configured & in BASE_CAMP_ONLINE mode) ---
@@ -171,14 +229,124 @@ export async function saveFieldReportToFirestore(report: FieldReport): Promise<b
   }
 }
 
-export async function pullCampsFromFirestore(): Promise<AidCamp[] | null> {
+export async function pullCampsFromFirestore(): Promise<
+  Array<Partial<AidCamp> & { id: string }> | null
+> {
   const { db, configured } = getFirebaseRuntime();
   if (!configured || !db) return null;
   try {
     const snap = await getDocs(collection(db, 'aidCamps'));
     if (snap.empty) return null;
-    return snap.docs.map((d) => d.data() as AidCamp);
+    return snap.docs.map((d) => ({
+      ...(d.data() as Partial<AidCamp>),
+      id: d.id,
+    }));
   } catch {
     return null;
+  }
+}
+
+export function subscribeToFirestoreCamps(
+  onDocs: (docs: Array<Partial<AidCamp> & { id: string }>) => void
+): () => void {
+  const { db, configured } = getFirebaseRuntime();
+  if (!configured || !db) return () => {};
+  try {
+    return onSnapshot(
+      collection(db, 'aidCamps'),
+      (snap) => {
+        if (snap.empty) return;
+        const docs = snap.docs.map((d) => ({
+          ...(d.data() as Partial<AidCamp>),
+          id: d.id,
+        }));
+        onDocs(docs);
+      },
+      (err) => {
+        console.warn('[CrisisConnection] Firestore aidCamps listener warning:', err.message);
+      }
+    );
+  } catch {
+    return () => {};
+  }
+}
+
+export function subscribeToFirestoreAlerts(
+  onAlerts: (alerts: EmergencyAlert[]) => void
+): () => void {
+  const { db, configured } = getFirebaseRuntime();
+  if (!configured || !db) return () => {};
+  try {
+    return onSnapshot(
+      collection(db, 'emergencyAlerts'),
+      (snap) => {
+        if (snap.empty) return;
+        const list: EmergencyAlert[] = snap.docs
+          .map((d) => {
+            const raw = d.data() as Partial<EmergencyAlert>;
+            if (!raw.title || !raw.message) return null;
+            return {
+              id: d.id,
+              severity: raw.severity ?? 'HIGH',
+              title: raw.title,
+              message: raw.message,
+              campId: raw.campId,
+              timestamp: raw.timestamp ?? new Date().toISOString(),
+              source: raw.source ?? 'Cloud Firestore',
+              acknowledged: Boolean(raw.acknowledged),
+              propagatedViaMesh: Boolean(raw.propagatedViaMesh),
+            } as EmergencyAlert;
+          })
+          .filter((a): a is EmergencyAlert => a !== null);
+        if (list.length > 0) onAlerts(list);
+      },
+      (err) => {
+        console.warn('[CrisisConnection] Firestore alerts listener warning:', err.message);
+      }
+    );
+  } catch {
+    return () => {};
+  }
+}
+
+export function subscribeToFirestoreReports(
+  onReports: (reports: FieldReport[]) => void
+): () => void {
+  const { db, configured } = getFirebaseRuntime();
+  if (!configured || !db) return () => {};
+  try {
+    return onSnapshot(
+      collection(db, 'fieldReports'),
+      (snap) => {
+        if (snap.empty) return;
+        const list: FieldReport[] = snap.docs
+          .map((d) => {
+            const raw = d.data() as Partial<FieldReport>;
+            if (!raw.campId || !raw.campName) return null;
+            return {
+              id: d.id,
+              campId: raw.campId,
+              campName: raw.campName,
+              workerId: raw.workerId ?? 'field-unit',
+              workerName: raw.workerName ?? 'Field Handset',
+              timestamp: raw.timestamp ?? new Date().toISOString(),
+              reportedBeds: typeof raw.reportedBeds === 'number' ? raw.reportedBeds : 0,
+              reportedSafety: typeof raw.reportedSafety === 'number' ? raw.reportedSafety : 5,
+              reportedStatus: raw.reportedStatus ?? 'ACTIVE',
+              notes: raw.notes ?? 'Field update from mobile handset',
+              source: raw.source ?? 'FIELD_WORKER',
+              syncedToCloud: true,
+              resolved: Boolean(raw.resolved),
+            } as FieldReport;
+          })
+          .filter((r): r is FieldReport => r !== null);
+        if (list.length > 0) onReports(list);
+      },
+      (err) => {
+        console.warn('[CrisisConnection] Firestore fieldReports listener warning:', err.message);
+      }
+    );
+  } catch {
+    return () => {};
   }
 }

@@ -1,23 +1,24 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.1
 import PackageDescription
 
 let package = Package(
     name: "CrisisConnectionIOS",
     platforms: [
-        .iOS(.v26),
-        .macOS(.v26)
+        .iOS(.v18),
+        .macOS(.v15)
     ],
     products: [
         .library(name: "CrisisConnectionCore", targets: ["CrisisConnectionCore"])
     ],
     dependencies: [
-        // Firebase Apple SDK v12.19+ with FirebaseAILogic and Apple Foundation Models bridge
+        // Firebase Apple SDK v12.19+ with FirebaseAILogic
         .package(url: "https://github.com/firebase/firebase-ios-sdk.git", from: "12.19.0")
     ],
     targets: [
         .target(
             name: "CrisisConnectionCore",
             dependencies: [
+                .product(name: "FirebaseCore", package: "firebase-ios-sdk"),
                 .product(name: "FirebaseAILogic", package: "firebase-ios-sdk"),
                 .product(name: "FirebaseAppCheck", package: "firebase-ios-sdk"),
                 .product(name: "FirebaseFirestore", package: "firebase-ios-sdk"),

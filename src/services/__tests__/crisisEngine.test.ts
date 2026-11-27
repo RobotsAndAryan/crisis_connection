@@ -7,6 +7,7 @@ import {
 } from '../../data/seedData';
 import { computeRouteToCamp, findBestCampRoutes } from '../pathfinding';
 import { computeAdaptiveMeshCycle, mergeMeshCamps } from '../meshSync';
+import { mergeCloudCampsIntoLocal } from '../localStorageDb';
 import {
   detectPatternsAndForecastCloud,
   resolveConflictsCloud,
@@ -97,6 +98,25 @@ describe('Crisis Connection — Adaptive X-Cycle Local Mesh Sync', () => {
     expect(updatedCount).toBe(1);
     expect(newlyDestroyed.map((c) => c.id)).toEqual(['camp-south']);
     expect(merged.find((c) => c.id === 'camp-south')?.status).toBe('DESTROYED');
+  });
+
+  it('safely merges sparse cloud camp updates without dropping coords, supplies, or history', () => {
+    const merged = mergeCloudCampsIntoLocal(INITIAL_AID_CAMPS, [
+      {
+        id: 'camp-east',
+        status: 'DESTROYED',
+        availableBeds: 0,
+        safetyLevel: 1,
+      },
+    ]);
+    const east = merged.find((c) => c.id === 'camp-east')!;
+    expect(east.status).toBe('DESTROYED');
+    expect(east.availableBeds).toBe(0);
+    expect(east.dangerLevel).toBe(10);
+    expect(east.coords.x).toBeGreaterThan(0);
+    expect(east.supplies.waterLiters).toBeGreaterThan(0);
+    expect(east.capabilities.length).toBeGreaterThan(0);
+    expect(east.history.length).toBeGreaterThan(0);
   });
 });
 

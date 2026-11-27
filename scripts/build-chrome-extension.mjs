@@ -23,17 +23,20 @@ fs.copyFileSync(path.join(extSrcDir, 'background.js'), path.join(outDir, 'backgr
 fs.copyFileSync(path.join(extSrcDir, 'icon.png'), path.join(outDir, 'icon.png'));
 fs.cpSync(path.join(extSrcDir, 'icons'), path.join(outDir, 'icons'), { recursive: true });
 
-// Remove PWA sw.js from extension package to avoid MV3 service worker collision
-const swPath = path.join(outDir, 'sw.js');
-if (fs.existsSync(swPath)) {
-  fs.rmSync(swPath);
+// Remove PWA-only service worker & large home-screen icons from MV3 extension package
+for (const pwaOnly of ['sw.js', 'apple-touch-icon.png', 'icon-192.png', 'icon-512.png']) {
+  const target = path.join(outDir, pwaOnly);
+  if (fs.existsSync(target)) {
+    fs.rmSync(target);
+  }
 }
 
-// Sanitize extension index.html: strip PWA web-manifest link (conflicts with MV3 manifest.json)
-// and ensure asset URLs resolve cleanly as relative paths inside chrome-extension:// origins.
+// Sanitize extension index.html: strip PWA manifest & Apple touch links, use relative paths
 const indexPath = path.join(outDir, 'index.html');
 let html = fs.readFileSync(indexPath, 'utf8');
 html = html.replace(/\s*<link\s+rel="manifest"\s+href="\/manifest\.json"\s*\/?>\s*/i, '\n');
+html = html.replace(/\s*<link\s+rel="apple-touch-icon"\s+href="\/apple-touch-icon\.png"\s*\/?>\s*/i, '\n');
+html = html.replace(/href="\/icon\.svg"/g, 'href="./icon.svg"');
 html = html.replace(/(src|href)="\/assets\//g, '$1="./assets/');
 fs.writeFileSync(indexPath, html, 'utf8');
 

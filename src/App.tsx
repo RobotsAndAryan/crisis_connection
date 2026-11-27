@@ -52,9 +52,13 @@ import {
   clearLocalDatabase,
   createFieldDepartureSnapshot,
   loadLocalDatabase,
+  mergeCloudCampsIntoLocal,
   persistLocalDatabase,
   pullCampsFromFirestore,
   saveFieldReportToFirestore,
+  subscribeToFirestoreAlerts,
+  subscribeToFirestoreCamps,
+  subscribeToFirestoreReports,
   syncStateToFirestore,
 } from './services/localStorageDb';
 import {
@@ -72,6 +76,7 @@ import { CloudCommandView } from './components/CloudCommandView';
 import { FirebaseDiagnosticsModal } from './components/FirebaseDiagnosticsModal';
 import { ClosedLoopBanner } from './components/ClosedLoopBanner';
 import { DemoWalkthroughDrawer } from './components/DemoWalkthroughDrawer';
+import { ExtensionPanelView } from './components/ExtensionPanelView';
 
 interface ToastState {
   message: string;
@@ -89,6 +94,14 @@ const INITIAL_MESSAGES: ChatMessage[] = [
   },
 ];
 
+function isChromeExtensionPanel(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    window.location.protocol === 'chrome-extension:' ||
+    new URLSearchParams(window.location.search).get('mode') === 'extension'
+  );
+}
+
 function getInitialTab(): ActiveTab {
   if (typeof window === 'undefined') return 'map';
   const param = new URLSearchParams(window.location.search).get('tab');
@@ -99,6 +112,7 @@ function getInitialTab(): ActiveTab {
 }
 
 export function App() {
+  const isExtensionMode = useMemo(() => isChromeExtensionPanel(), []);
   const cached = useMemo(() => loadLocalDatabase(), []);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>(getInitialTab);
@@ -205,17 +219,55 @@ export function App() {
   }, []);
 
   const bootstrapFirebase = useCallback(async () => {
-    const state = await initFirebaseServices();
+    const state = await initFirebaseServices((updatedRemote) => {
+      setFirebaseState((prev) => ({ ...prev, remoteParams: updatedRemote }));
+      setDangerWeight(updatedRemote.dangerWeight);
+    });
     setFirebaseState(state);
     setDangerWeight(state.remoteParams.dangerWeight);
 
     if (state.configured) {
       const cloudCamps = await pullCampsFromFirestore();
       if (cloudCamps && cloudCamps.length > 0) {
-        setCamps(cloudCamps);
+        setCamps((prev) => mergeCloudCampsIntoLocal(prev, cloudCamps));
       }
     }
   }, []);
+
+  // Real-time Firestore listener (active strictly in BASE_CAMP_ONLINE; detached in FIELD_OFFLINE)
+  useEffect(() => {
+    if (!firebaseState.configured || operatingMode !== 'BASE_CAMP_ONLINE') return;
+    const unsubCamps = subscribeToFirestoreCamps((docs) => {
+      setCamps((prev) => mergeCloudCampsIntoLocal(prev, docs));
+    });
+    const unsubAlerts = subscribeToFirestoreAlerts((cloudAlerts) => {
+      setAlerts((prev) => {
+        const existingIds = new Set(prev.map((a) => a.id));
+        const fresh = cloudAlerts.filter((a) => !existingIds.has(a.id));
+        return fresh.length > 0 ? [...fresh, ...prev] : prev;
+      });
+    });
+    const unsubReports = subscribeToFirestoreReports((cloudReports) => {
+      setReports((prev) => {
+        const byId = new Map(prev.map((r) => [r.id, r]));
+        let changed = false;
+        for (const cr of cloudReports) {
+          if (!byId.has(cr.id)) {
+            byId.set(cr.id, cr);
+            changed = true;
+          }
+        }
+        return changed
+          ? Array.from(byId.values()).sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+          : prev;
+      });
+    });
+    return () => {
+      unsubCamps();
+      unsubAlerts();
+      unsubReports();
+    };
+  }, [firebaseState.configured, operatingMode]);
 
   const refreshNano = useCallback(async () => {
     const st = await checkOnDeviceNanoStatus();
@@ -341,6 +393,19 @@ export function App() {
           const fresh = packet.reports!.filter((r) => !existingIds.has(r.id));
           return fresh.length > 0 ? [...fresh, ...prev] : prev;
         });
+      }
+
+      if (packet.hazards && packet.hazards.length > 0) {
+        setHazards((prev) => {
+          const existingIds = new Set(prev.map((h) => h.id));
+          const fresh = packet.hazards!.filter((h) => !existingIds.has(h.id));
+          return fresh.length > 0 ? [...prev, ...fresh] : prev;
+        });
+      }
+
+      if (packet.restoredCamp) {
+        const restored = packet.restoredCamp;
+        setCamps((prev) => prev.map((c) => (c.id === restored.id ? restored : c)));
       }
     };
 
@@ -530,6 +595,18 @@ export function App() {
         setCamps(priorCamps);
         setAlerts((prev) => prev.filter((a) => a.id !== alertId));
         setReports((prev) => prev.filter((r) => r.id !== reportId));
+        transceiverRef.current?.broadcast({
+          type: 'MESH_GOSSIP_SYNC',
+          cycleSec: adaptiveCycle.cycleSec,
+          restoredCamp: target,
+        });
+        if (operatingMode === 'BASE_CAMP_ONLINE') {
+          syncStateToFirestore({
+            camps: priorCamps,
+            alerts: alertsRef.current.filter((a) => a.id !== alertId),
+            uncertaintyLogs,
+          });
+        }
         showToast(`Restored ${target.name} to prior status`);
       },
     });
@@ -549,6 +626,11 @@ export function App() {
       timestamp: new Date().toISOString(),
     };
     setHazards((prev) => [...prev, newHz]);
+    transceiverRef.current?.broadcast({
+      type: 'MESH_GOSSIP_SYNC',
+      cycleSec: adaptiveCycle.cycleSec,
+      hazards: [newHz],
+    });
     showToast('Added danger 8/10 hazard zone and recalculated safest route');
   };
 
@@ -905,12 +987,88 @@ export function App() {
     setLastResolution(null);
     setLastForecast(null);
     setMessages(INITIAL_MESSAGES);
-    showToast('Demo scenario reset to initial state');
+    if (operatingMode === 'BASE_CAMP_ONLINE') {
+      syncStateToFirestore({
+        camps: INITIAL_AID_CAMPS,
+        alerts: INITIAL_ALERTS,
+        uncertaintyLogs: INITIAL_UNCERTAINTY_LOGS,
+      });
+    }
+    transceiverRef.current?.broadcast({
+      type: 'MESH_GOSSIP_SYNC',
+      cycleSec: adaptiveCycle.cycleSec,
+      camps: INITIAL_AID_CAMPS.map((c) => ({ ...c, version: c.version + 5 })),
+    });
+    showToast('Demo scenario reset across local cache and cloud');
   };
 
   const unsyncedCount = reports.filter((r) => !r.resolved).length;
   const onDeviceCalls = telemetry.filter((t) => t.actualSource === 'ON_DEVICE').length;
   const inCloudCalls = telemetry.filter((t) => t.actualSource === 'IN_CLOUD').length;
+
+  if (isExtensionMode) {
+    return (
+      <>
+        <ExtensionPanelView
+          operatingMode={operatingMode}
+          onToggleMode={(mode) => {
+            setOperatingMode(mode);
+            showToast(
+              mode === 'FIELD_OFFLINE'
+                ? 'Offline mode active: using local cache and on-device AI'
+                : 'Online mode active: cloud fallback and Firestore sync ready'
+            );
+          }}
+          onDownloadFieldPack={handleDownloadFieldPack}
+          downloadingPack={downloadingPack}
+          nanoDownloadProgress={nanoDownloadProgress}
+          snapshot={snapshot}
+          camps={camps}
+          hazards={hazards}
+          workerPos={workerPos}
+          dangerWeight={dangerWeight}
+          protocols={INITIAL_PROTOCOLS}
+          messages={messages}
+          alerts={alerts}
+          onDismissAlert={(id) =>
+            setAlerts((prev) => prev.map((a) => (a.id === id ? { ...a, acknowledged: true } : a)))
+          }
+          onSendMessage={handleSendFieldMessage}
+          onSubmitFieldReport={handleSubmitFieldReport}
+          onMarkCampDestroyed={handleMarkCampDestroyed}
+          onOpenSetup={() => setDiagnosticsOpen(true)}
+          firebaseConfigured={firebaseState.configured}
+        />
+        <FirebaseDiagnosticsModal
+          open={diagnosticsOpen}
+          onClose={() => setDiagnosticsOpen(false)}
+          firebaseState={firebaseState}
+          nanoStatus={nanoStatus}
+          telemetry={telemetry}
+          onRefreshNano={refreshNano}
+          onReinitFirebase={bootstrapFirebase}
+          onResetDemoData={handleResetDemo}
+        />
+        {toast && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="fixed bottom-3 left-3 right-3 z-50 flex items-center justify-between gap-2 rounded-lg border border-control bg-surface px-3 py-2.5 text-xs font-medium text-ink-primary shadow-overlay"
+          >
+            <span className="leading-snug">{toast.message}</span>
+            {toast.actionLabel && toast.onAction && (
+              <button
+                onClick={toast.onAction}
+                className="btn-secondary shrink-0 rounded-md px-2.5 py-1 text-xs font-medium text-ink-primary"
+              >
+                {toast.actionLabel}
+              </button>
+            )}
+          </div>
+        )}
+      </>
+    );
+  }
 
   return (
     <div className="flex min-h-screen flex-col bg-canvas text-ink-primary">

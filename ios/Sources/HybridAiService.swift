@@ -1,30 +1,31 @@
+import Combine
 import Foundation
 import FirebaseCore
 import FirebaseAILogic
-import FirebaseAuth
-import FirebaseFirestore
-import FirebaseRemoteConfig
+@preconcurrency import FirebaseAuth
+@preconcurrency import FirebaseFirestore
+@preconcurrency import FirebaseRemoteConfig
 #if canImport(FoundationModels)
 import FoundationModels
 #endif
 
 public struct HybridFieldResponse: Sendable {
     public let text: String
-    public let modelVersion: String
+    public let sourceLabel: String
     public let ranOnDevice: Bool
-    public let usedLocalFallback: Bool
-    public let latencyMs: Int
 }
 
-/// iOS and macOS Hybrid AI Service bridging Apple's on-device `FoundationModels`
-/// (`SystemLanguageModel.default`) with Cloud Gemini via `FirebaseAILogic` (`geminiLanguageModel`)
-/// over the unified `LanguageModelSession` API, with deterministic offline sandbox fallback.
+/// iOS and macOS Hybrid AI & Firestore Service bridging Apple's on-device `FoundationModels`
+/// (iOS/macOS 26+) with Cloud Gemini via `FirebaseAILogic`, plus deterministic offline fallback
+/// and live Firestore `aidCamps` synchronization when online.
 @MainActor
 public final class HybridAiService: ObservableObject {
     @Published public private(set) var appleFoundationModelsReady: Bool = false
     @Published public private(set) var firebaseConfigured: Bool = false
     @Published public private(set) var cloudModelName: String = "gemini-2.5-flash"
     @Published public private(set) var dangerWeight: Double = 0.45
+
+    private var campsListener: ListenerRegistration?
 
     public init() {
         firebaseConfigured = FirebaseApp.app() != nil
@@ -33,21 +34,34 @@ public final class HybridAiService: ObservableObject {
 
     public func refreshOnDeviceAvailability() {
         #if canImport(FoundationModels)
-        appleFoundationModelsReady = SystemLanguageModel.default.isAvailable
+        if #available(iOS 26.0, macOS 26.0, *) {
+            appleFoundationModelsReady = SystemLanguageModel.default.isAvailable
+        } else {
+            appleFoundationModelsReady = false
+        }
         #else
         appleFoundationModelsReady = false
         #endif
         firebaseConfigured = FirebaseApp.app() != nil
     }
 
+    private func ensureAuthenticated() async -> Bool {
+        guard FirebaseApp.app() != nil else { return false }
+        if Auth.auth().currentUser != nil { return true }
+        do {
+            _ = try await Auth.auth().signInAnonymously()
+            return Auth.auth().currentUser != nil
+        } catch {
+            return false
+        }
+    }
+
     public func bootstrapFirebaseConfig() async {
         firebaseConfigured = FirebaseApp.app() != nil
         guard firebaseConfigured else { return }
 
+        _ = await ensureAuthenticated()
         do {
-            if Auth.auth().currentUser == nil {
-                _ = try await Auth.auth().signInAnonymously()
-            }
             let remoteConfig = RemoteConfig.remoteConfig()
             remoteConfig.setDefaults([
                 "cloud_model_name": "gemini-2.5-flash" as NSObject,
@@ -68,12 +82,43 @@ public final class HybridAiService: ObservableObject {
         }
     }
 
+    /// Starts observing live Firestore `aidCamps` updates when online.
+    public func startObservingCamps(
+        seedCamps: [AidCampRecord],
+        onUpdate: @escaping @MainActor ([AidCampRecord]) -> Void
+    ) {
+        stopObservingCamps()
+        guard FirebaseApp.app() != nil else { return }
+        campsListener = Firestore.firestore().collection("aidCamps").addSnapshotListener { snapshot, error in
+            guard error == nil, let docs = snapshot?.documents, !docs.isEmpty else { return }
+            let byId = Dictionary(uniqueKeysWithValues: docs.map { ($0.documentID, $0.data()) })
+            let merged = seedCamps.map { base -> AidCampRecord in
+                guard let data = byId[base.id] else { return base }
+                var copy = base
+                if let status = data["status"] as? String { copy.status = status }
+                if let beds = data["availableBeds"] as? Int { copy.availableBeds = beds }
+                if let safety = data["safetyLevel"] as? Int { copy.safetyLevel = safety }
+                if let unc = data["uncertaintyScore"] as? Int { copy.uncertaintyScore = unc }
+                if let ver = data["version"] as? Int { copy.version = ver }
+                return copy
+            }
+            Task { @MainActor in
+                onUpdate(merged)
+            }
+        }
+    }
+
+    /// Detaches live Firestore listener (called when entering Offline mode or disappearing).
+    public func stopObservingCamps() {
+        campsListener?.remove()
+        campsListener = nil
+    }
+
     public func askFieldAssistant(
         query: String,
         camps: [AidCampRecord],
         offlineStrict: Bool
     ) async -> HybridFieldResponse {
-        let start = Date()
         let ranked = SafePathRouter.rankOperationalCamps(
             workerX: 450,
             workerY: 265,
@@ -81,67 +126,62 @@ public final class HybridAiService: ObservableObject {
             dangerWeight: dangerWeight
         )
         let campContext = ranked.map { r in
-            "- [\(r.camp.code)] \(r.camp.name): Status=\(r.camp.status), Beds=\(r.camp.availableBeds)/\(r.camp.totalBeds), Safety=\(r.camp.safetyLevel)/10, Dist=\(r.distanceKm)km, Score=\(r.weightedScore)"
+            "- [\(r.camp.code)] \(r.camp.name): Status=\(r.camp.status), Beds=\(r.camp.availableBeds)/\(r.camp.totalBeds), Safety=\(r.camp.safetyLevel)/10, Dist=\(r.distanceKm)km"
         }.joined(separator: "\n")
 
         let instructions = """
         YOU ARE CRISIS CONNECTION APPLE FIELD AI.
-        Answer concisely using the downloaded aid camp database below. Prioritize human safety and CPR/triage accuracy.
-        LOCAL CAMPS (sorted by distance x danger):
+        Answer concisely using the local aid camp database below. Prioritize human safety and CPR/triage accuracy.
+        LOCAL CAMPS (sorted safest first):
         \(campContext)
         """
 
+        // 1. Prefer Apple On-Device Foundation Models on iOS/macOS 26+
         #if canImport(FoundationModels)
-        if SystemLanguageModel.default.isAvailable {
+        if #available(iOS 26.0, macOS 26.0, *), SystemLanguageModel.default.isAvailable {
             do {
                 let localSession = LanguageModelSession(
                     model: SystemLanguageModel.default,
                     instructions: instructions
                 )
                 let response = try await localSession.respond(to: query)
-                let elapsed = Int(Date().timeIntervalSince(start) * 1000)
                 return HybridFieldResponse(
                     text: response.content,
-                    modelVersion: "Apple Foundation Models",
-                    ranOnDevice: true,
-                    usedLocalFallback: false,
-                    latencyMs: elapsed
+                    sourceLabel: "On-device",
+                    ranOnDevice: true
                 )
             } catch {
                 // Fall through to cloud or local deterministic engine
             }
         }
+        #endif
 
+        // 2. Cloud Gemini fallback via Firebase AI Logic (works across iOS 18+ and macOS 15+)
         if !offlineStrict && FirebaseApp.app() != nil {
             do {
                 let ai = FirebaseAI.firebaseAI(backend: .googleAI())
-                let geminiModel = ai.geminiLanguageModel(name: cloudModelName)
-                let cloudSession = LanguageModelSession(
-                    model: geminiModel,
-                    instructions: instructions
+                let model = ai.generativeModel(
+                    modelName: cloudModelName,
+                    systemInstruction: ModelContent(role: "system", parts: instructions)
                 )
-                let response = try await cloudSession.respond(to: query)
-                let elapsed = Int(Date().timeIntervalSince(start) * 1000)
-                return HybridFieldResponse(
-                    text: response.content,
-                    modelVersion: cloudModelName,
-                    ranOnDevice: false,
-                    usedLocalFallback: false,
-                    latencyMs: elapsed
-                )
+                let response = try await model.generateContent(query)
+                if let text = response.text, !text.isEmpty {
+                    return HybridFieldResponse(
+                        text: text,
+                        sourceLabel: "Cloud",
+                        ranOnDevice: false
+                    )
+                }
             } catch {
                 // Fall through to deterministic local fallback
             }
         }
-        #endif
 
-        let elapsed = Int(Date().timeIntervalSince(start) * 1000)
+        // 3. Deterministic offline fallback engine
         return HybridFieldResponse(
             text: buildLocalFallback(query: query, ranked: ranked, camps: camps),
-            modelVersion: "Offline Sandbox Engine",
-            ranOnDevice: true,
-            usedLocalFallback: true,
-            latencyMs: elapsed
+            sourceLabel: "Offline cache",
+            ranOnDevice: true
         )
     }
 
@@ -158,7 +198,7 @@ public final class HybridAiService: ObservableObject {
             let nearest = ranked.first.map { r in
                 "\n\nNearest safe evacuation camp: \(r.camp.name) (\(r.camp.code)), \(r.camp.availableBeds) open beds, safety \(r.camp.safetyLevel)/10, \(r.distanceKm) km (~\(r.etaMinutes) min)."
             } ?? ""
-            return "\(proto.title) (\(proto.severity))\n\(proto.summary)\n\n\(steps)\n\nWarnings: \(proto.warnings.joined(separator: " · "))\(nearest)"
+            return "\(proto.title)\n\(proto.summary)\n\n\(steps)\n\nWarnings: \(proto.warnings.joined(separator: " · "))\(nearest)"
         }
 
         guard let best = ranked.first else {
@@ -173,33 +213,101 @@ public final class HybridAiService: ObservableObject {
         return """
         Recommended safest camp: \(best.camp.name) (\(best.camp.code))
         Distance: \(best.distanceKm) km (~\(best.etaMinutes) min)
-        Availability: \(best.camp.availableBeds)/\(best.camp.totalBeds) open beds · Safety \(best.camp.safetyLevel)/10 · Uncertainty \(best.camp.uncertaintyScore)%
-        Weighted route cost: \(best.weightedScore)\(excluded)
+        Availability: \(best.camp.availableBeds)/\(best.camp.totalBeds) open beds · Safety \(best.camp.safetyLevel)/10\(excluded)
         """
     }
 
-    public func broadcastCampDestroyed(_ camp: AidCampRecord) {
-        guard FirebaseApp.app() != nil else { return }
+    private func campDocumentDictionary(_ camp: AidCampRecord, nowIso: String, updatedBy: String) -> [String: Any] {
+        [
+            "id": camp.id,
+            "code": camp.code,
+            "name": camp.name,
+            "sector": camp.sector,
+            "coords": ["x": camp.x, "y": camp.y],
+            "status": camp.status,
+            "availableBeds": camp.availableBeds,
+            "totalBeds": camp.totalBeds,
+            "safetyLevel": camp.safetyLevel,
+            "dangerLevel": max(1, min(10, 11 - camp.safetyLevel)),
+            "uncertaintyScore": camp.uncertaintyScore,
+            "lastUpdated": nowIso,
+            "lastUpdatedBy": updatedBy,
+            "version": camp.version,
+            "isMainBase": camp.isMainBase
+        ]
+    }
+
+    public func broadcastCampDestroyed(_ camp: AidCampRecord) async {
+        guard await ensureAuthenticated() else { return }
         let firestore = Firestore.firestore()
         let nowIso = ISO8601DateFormatter().string(from: Date())
-        firestore.collection("aidCamps").document(camp.id).setData([
-            "status": "DESTROYED",
-            "availableBeds": 0,
-            "safetyLevel": 1,
-            "lastUpdated": nowIso
-        ], merge: true)
 
-        firestore.collection("emergencyAlerts")
-            .document("alert-ios-\(Int(Date().timeIntervalSince1970))")
-            .setData([
-                "severity": "CRITICAL",
-                "title": "Camp destroyed: \(camp.name) (\(camp.code))",
-                "message": "Reported destroyed via iOS field handset. All nearby routes recalculated.",
-                "campId": camp.id,
-                "timestamp": nowIso,
-                "source": "iOS Field Unit",
-                "acknowledged": false,
-                "propagatedViaMesh": true
-            ])
+        var destroyed = camp
+        destroyed.status = "DESTROYED"
+        destroyed.availableBeds = 0
+        destroyed.safetyLevel = 1
+        destroyed.uncertaintyScore = 15
+        destroyed.version += 3
+
+        let campPayload = campDocumentDictionary(destroyed, nowIso: nowIso, updatedBy: "iOS Field Unit")
+        try? await firestore.collection("aidCamps").document(camp.id).setData(campPayload, merge: true)
+
+        let alertId = "alert-ios-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6))"
+        let alertPayload: [String: Any] = [
+            "id": alertId,
+            "severity": "CRITICAL",
+            "title": "Camp destroyed: \(camp.name) (\(camp.code))",
+            "message": "Reported destroyed via iOS field handset. Evacuation routes recalculated.",
+            "campId": camp.id,
+            "timestamp": nowIso,
+            "source": "iOS Field Unit",
+            "acknowledged": false,
+            "propagatedViaMesh": true
+        ]
+        try? await firestore.collection("emergencyAlerts").document(alertId).setData(alertPayload)
+    }
+
+    public func restoreCamp(_ camp: AidCampRecord) async {
+        guard await ensureAuthenticated() else { return }
+        let firestore = Firestore.firestore()
+        let nowIso = ISO8601DateFormatter().string(from: Date())
+        let payload = campDocumentDictionary(camp, nowIso: nowIso, updatedBy: "iOS Field Unit (Undo)")
+        try? await firestore.collection("aidCamps").document(camp.id).setData(payload, merge: true)
+    }
+
+    public func updateCampBeds(_ camp: AidCampRecord, newBeds: Int) async {
+        guard await ensureAuthenticated() else { return }
+        let firestore = Firestore.firestore()
+        let nowIso = ISO8601DateFormatter().string(from: Date())
+        let clamped = max(0, min(camp.totalBeds, newBeds))
+        let nextStatus = clamped <= 4 ? "OVERCROWDED" : "ACTIVE"
+
+        var updated = camp
+        updated.availableBeds = clamped
+        if camp.status != "DESTROYED" {
+            updated.status = nextStatus
+        }
+        updated.version += 1
+
+        let payload = campDocumentDictionary(updated, nowIso: nowIso, updatedBy: "iOS Field Unit")
+        try? await firestore.collection("aidCamps").document(camp.id).setData(payload, merge: true)
+
+        let reportId = "rep-ios-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(5))"
+        let reportPayload: [String: Any] = [
+            "id": reportId,
+            "campId": camp.id,
+            "campName": camp.name,
+            "workerId": "ios-handset",
+            "workerName": "iOS Field Unit",
+            "timestamp": nowIso,
+            "reportedBeds": clamped,
+            "reportedSafety": camp.safetyLevel,
+            "reportedStatus": updated.status,
+            "notes": "Updated open beds to \(clamped)/\(camp.totalBeds) from iOS handset.",
+            "source": "FIELD_WORKER",
+            "syncedToCloud": true,
+            "resolved": false
+        ]
+        try? await firestore.collection("fieldReports").document(reportId).setData(reportPayload)
     }
 }

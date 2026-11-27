@@ -5,14 +5,16 @@ import {
   ReCaptchaV3Provider,
   AppCheck,
 } from 'firebase/app-check';
+import { getFirestore, Firestore } from 'firebase/firestore';
 import {
-  initializeFirestore,
-  getFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
-  Firestore,
-} from 'firebase/firestore';
-import { getAuth, signInAnonymously, Auth, User } from 'firebase/auth';
+  initializeAuth,
+  getAuth,
+  browserLocalPersistence,
+  inMemoryPersistence,
+  signInAnonymously,
+  Auth,
+  User,
+} from 'firebase/auth';
 import {
   getRemoteConfig,
   fetchAndActivate,
@@ -116,21 +118,23 @@ export function resolveFirebaseConfig(): FirebaseConfigValues | null {
       apiKey,
       authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || `${projectId}.firebaseapp.com`,
       projectId,
-      storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || `${projectId}.firebasestorage.app`,
+      storageBucket:
+        import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || `${projectId}.firebasestorage.app`,
       messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
       appId,
       recaptchaSiteKey: import.meta.env.VITE_RECAPTCHA_SITE_KEY || '',
-      appCheckDebugToken: import.meta.env.VITE_APP_CHECK_DEBUG_TOKEN || 'true',
+      appCheckDebugToken: import.meta.env.VITE_APP_CHECK_DEBUG_TOKEN || '',
     };
   }
 
   return null;
 }
 
-export async function initFirebaseServices(): Promise<FirebaseRuntimeState> {
+export async function initFirebaseServices(
+  onRemoteParamsUpdate?: (params: RemoteConfigParams) => void
+): Promise<FirebaseRuntimeState> {
   const config = resolveFirebaseConfig();
 
-  // Clean up any existing apps on re-init
   for (const existing of getApps()) {
     try {
       await deleteApp(existing);
@@ -139,9 +143,8 @@ export async function initFirebaseServices(): Promise<FirebaseRuntimeState> {
     }
   }
 
-  // Even without cloud credentials, initialize a local FirebaseApp + Firebase AI instance
-  // so `InferenceMode.ONLY_ON_DEVICE` can still execute Chrome's built-in Gemini Nano 4
-  // via the official `firebase/ai` SDK runtime!
+  // Sandbox mode without cloud credentials: still initializes local Firebase AI Logic
+  // so InferenceMode.ONLY_ON_DEVICE can invoke Chrome's built-in Gemini Nano 4.
   if (!config) {
     try {
       const localApp = initializeApp(
@@ -180,66 +183,71 @@ export async function initFirebaseServices(): Promise<FirebaseRuntimeState> {
   }
 
   try {
-    // Configure Firebase App Check Debug Token before initializeAppCheck
-    // (Hackathon rules explicitly accept App Check debug tokens!)
-    const debugTokenSetting = config.appCheckDebugToken ?? 'true';
-    const useDebug = debugTokenSetting !== 'false' && debugTokenSetting !== '';
-    if (useDebug && typeof self !== 'undefined') {
-      (self as unknown as Record<string, unknown>).FIREBASE_APPCHECK_DEBUG_TOKEN =
-        debugTokenSetting === 'true' ? true : debugTokenSetting;
-    }
-
-    const app = initializeApp({
+    const appOptions = {
       apiKey: config.apiKey,
       authDomain: config.authDomain,
       projectId: config.projectId,
       storageBucket: config.storageBucket,
       messagingSenderId: config.messagingSenderId,
       appId: config.appId,
-    });
+    };
 
-    // 1. Firebase App Check (Required for Firebase AI Logic cloud endpoints)
-    let appCheck: AppCheck | null = null;
-    let appCheckActive = false;
+    // 1. Primary FirebaseApp for fast, non-blocking Auth + real-time Firestore cross-device sync.
+    //    Keeping Auth & Firestore on [DEFAULT] ensures an unregistered App Check debug token on a
+    //    new phone, browser, or Chrome Extension never stalls multi-device Firestore connectivity.
+    const app = initializeApp(appOptions);
+
+    let auth: Auth;
     try {
-      const siteKey = config.recaptchaSiteKey || '6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKhI';
-      appCheck = initializeAppCheck(app, {
-        provider: new ReCaptchaV3Provider(siteKey),
-        isTokenAutoRefreshEnabled: true,
-      });
-      appCheckActive = true;
-    } catch (err) {
-      console.warn('[CrisisConnection] App Check warning:', err);
-    }
-
-    // 2. Firebase AI Logic (Hybrid on-device + Cloud Gemini SDK)
-    const ai = getAI(app, { backend: new GoogleAIBackend() });
-
-    // 3. Firestore with Offline Persistent Local Cache (multi-tab ready)
-    let db: Firestore;
-    try {
-      db = initializeFirestore(app, {
-        localCache: persistentLocalCache({
-          tabManager: persistentMultipleTabManager(),
-        }),
+      auth = initializeAuth(app, {
+        persistence: [browserLocalPersistence, inMemoryPersistence],
       });
     } catch {
-      db = getFirestore(app);
+      auth = getAuth(app);
     }
 
-    // 4. Firebase Auth (Anonymous Field Worker / Coordinator session)
-    const auth = getAuth(app);
+    const db = getFirestore(app);
+
     let user: User | null = null;
     try {
       const cred = await signInAnonymously(auth);
       user = cred.user;
     } catch (err) {
-      console.warn('[CrisisConnection] Anonymous Auth skipped/disabled in console:', err);
+      console.warn('[CrisisConnection] Anonymous Auth warning:', err);
     }
 
-    // 5. Firebase Remote Config (Dynamic cloud model, danger weight & mesh cycle control)
+    // 2. Dedicated FirebaseApp ('crisis-ai') for App Check + Firebase AI Logic (Cloud & Hybrid Gemini).
+    const aiApp = initializeApp(appOptions, 'crisis-ai');
+    let appCheck: AppCheck | null = null;
+    let appCheckActive = false;
+    const debugTokenSetting = (config.appCheckDebugToken ?? '').trim();
+    const hasExplicitDebugUuid =
+      debugTokenSetting.length > 8 &&
+      debugTokenSetting !== 'true' &&
+      debugTokenSetting !== 'false';
+    const hasRecaptchaKey = Boolean(config.recaptchaSiteKey && config.recaptchaSiteKey.length > 10);
+
+    if (hasExplicitDebugUuid || hasRecaptchaKey) {
+      try {
+        if (hasExplicitDebugUuid && typeof self !== 'undefined') {
+          (self as unknown as Record<string, unknown>).FIREBASE_APPCHECK_DEBUG_TOKEN =
+            debugTokenSetting;
+        }
+        const siteKey = config.recaptchaSiteKey || '6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKhI';
+        appCheck = initializeAppCheck(aiApp, {
+          provider: new ReCaptchaV3Provider(siteKey),
+          isTokenAutoRefreshEnabled: true,
+        });
+        appCheckActive = true;
+      } catch (err) {
+        console.warn('[CrisisConnection] App Check warning:', err);
+      }
+    }
+
+    const ai = getAI(aiApp, { backend: new GoogleAIBackend() });
+
+    // 3. Remote Config fetched asynchronously in background so Firestore sync starts immediately (<250ms)
     let remoteConfig: RemoteConfig | null = null;
-    let remoteParams: RemoteConfigParams = { ...DEFAULT_REMOTE_CONFIG };
     try {
       remoteConfig = getRemoteConfig(app);
       remoteConfig.settings.minimumFetchIntervalMillis = 60_000;
@@ -250,34 +258,40 @@ export async function initFirebaseServices(): Promise<FirebaseRuntimeState> {
         mesh_base_cycle_sec: DEFAULT_REMOTE_CONFIG.meshBaseCycleSec,
         emergency_bed_threshold: DEFAULT_REMOTE_CONFIG.emergencyBedThreshold,
       };
-      await fetchAndActivate(remoteConfig);
-      const modeVal = getValue(remoteConfig, 'default_inference_mode').asString();
-      const validMode =
-        modeVal === 'prefer_on_device' ||
-        modeVal === 'only_on_device' ||
-        modeVal === 'prefer_in_cloud' ||
-        modeVal === 'only_in_cloud'
-          ? modeVal
-          : DEFAULT_REMOTE_CONFIG.defaultInferenceMode;
+      const rc = remoteConfig;
+      fetchAndActivate(rc)
+        .then(() => {
+          const modeVal = getValue(rc, 'default_inference_mode').asString();
+          const validMode =
+            modeVal === 'prefer_on_device' ||
+            modeVal === 'only_on_device' ||
+            modeVal === 'prefer_in_cloud' ||
+            modeVal === 'only_in_cloud'
+              ? modeVal
+              : DEFAULT_REMOTE_CONFIG.defaultInferenceMode;
 
-      remoteParams = {
-        cloudModelName:
-          getValue(remoteConfig, 'cloud_model_name').asString() ||
-          DEFAULT_REMOTE_CONFIG.cloudModelName,
-        defaultInferenceMode: validMode,
-        dangerWeight:
-          getValue(remoteConfig, 'danger_weight').asNumber() ||
-          DEFAULT_REMOTE_CONFIG.dangerWeight,
-        meshBaseCycleSec:
-          getValue(remoteConfig, 'mesh_base_cycle_sec').asNumber() ||
-          DEFAULT_REMOTE_CONFIG.meshBaseCycleSec,
-        emergencyBedThreshold:
-          getValue(remoteConfig, 'emergency_bed_threshold').asNumber() ||
-          DEFAULT_REMOTE_CONFIG.emergencyBedThreshold,
-        fetchedFromCloud: true,
-      };
-    } catch (err) {
-      console.warn('[CrisisConnection] Remote Config fallback to defaults:', err);
+          const updated: RemoteConfigParams = {
+            cloudModelName:
+              getValue(rc, 'cloud_model_name').asString() || DEFAULT_REMOTE_CONFIG.cloudModelName,
+            defaultInferenceMode: validMode,
+            dangerWeight:
+              getValue(rc, 'danger_weight').asNumber() || DEFAULT_REMOTE_CONFIG.dangerWeight,
+            meshBaseCycleSec:
+              getValue(rc, 'mesh_base_cycle_sec').asNumber() ||
+              DEFAULT_REMOTE_CONFIG.meshBaseCycleSec,
+            emergencyBedThreshold:
+              getValue(rc, 'emergency_bed_threshold').asNumber() ||
+              DEFAULT_REMOTE_CONFIG.emergencyBedThreshold,
+            fetchedFromCloud: true,
+          };
+          runtimeState = { ...runtimeState, remoteParams: updated };
+          onRemoteParamsUpdate?.(updated);
+        })
+        .catch(() => {
+          // Keep resilient local defaults when offline or unconfigured
+        });
+    } catch {
+      // Ignore RemoteConfig init warning
     }
 
     runtimeState = {
@@ -289,9 +303,9 @@ export async function initFirebaseServices(): Promise<FirebaseRuntimeState> {
       user,
       appCheck,
       appCheckActive,
-      appCheckDebugMode: useDebug,
+      appCheckDebugMode: hasExplicitDebugUuid,
       remoteConfig,
-      remoteParams,
+      remoteParams: { ...DEFAULT_REMOTE_CONFIG },
       initError: null,
       projectId: config.projectId,
     };

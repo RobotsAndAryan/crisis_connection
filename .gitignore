@@ -13,3 +13,14 @@ GoogleService-Info.plist
 .firebase
 firebase-debug.log
 firestore-debug.log
+
+# Android & iOS local build outputs (keep gradle-wrapper.jar tracked)
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+android/*.iml
+ios/.build/
+ios/.swiftpm/

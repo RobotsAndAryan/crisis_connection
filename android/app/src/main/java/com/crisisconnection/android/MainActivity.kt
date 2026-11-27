@@ -59,7 +59,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -72,14 +74,11 @@ import androidx.compose.ui.unit.dp
 import com.crisisconnection.android.data.CrisisSeedData
 import com.crisisconnection.android.theme.CrisisConnectionTheme
 import com.crisisconnection.android.theme.LocalCrisisColors
-import com.crisisconnection.android.ui.BedHistoryTrend
 import com.crisisconnection.android.ui.CampStatusIndicator
-import com.crisisconnection.android.ui.SectorMapSchematic
-import com.crisisconnection.android.ui.UncertaintyMeter
 import kotlinx.coroutines.launch
 
 private enum class AndroidTab(val label: String, val icon: ImageVector) {
-    SECTOR("Sector", Icons.Outlined.Map),
+    CAMPS("Camps", Icons.Outlined.Map),
     FIELD_AI("Field AI", Icons.Outlined.QuestionAnswer),
     PROTOCOLS("Protocols", Icons.Outlined.MedicalServices)
 }
@@ -104,30 +103,46 @@ fun CrisisConnectionAndroidApp(repo: HybridAiRepository) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val semantic = LocalCrisisColors.current
+    val dangerWeight by repo.dangerWeight.collectAsState()
 
-    var activeTab by remember { mutableStateOf(AndroidTab.SECTOR) }
+    var activeTab by remember { mutableStateOf(AndroidTab.CAMPS) }
     var offlineMode by remember { mutableStateOf(false) }
-    var nanoReady by remember { mutableStateOf(false) }
+    var packCached by remember { mutableStateOf(false) }
     var camps by remember { mutableStateOf(CrisisSeedData.initialCamps) }
     var selectedCampId by remember { mutableStateOf("camp-east") }
     var campPendingDestroy by remember { mutableStateOf<AidCampRecord?>(null) }
 
-    var query by remember { mutableStateOf("Safest camp with open beds right now") }
+    var query by remember { mutableStateOf("") }
     var answer by remember {
-        mutableStateOf("Download the Field pack before leaving signal range, then ask any routing, bed, or trauma question.")
+        mutableStateOf("Ask for the safest camp with open beds, or tap an emergency prompt below.")
     }
-    var telemetry by remember { mutableStateOf("Standby") }
-    var loading by remember { mutableStateOf(false) }
+    var sourceLabel by remember { mutableStateOf("Ready") }
+    var packing by remember { mutableStateOf(false) }
+    var asking by remember { mutableStateOf(false) }
     var expandedProtocolId by remember { mutableStateOf("proto-cpr") }
 
-    val rankedRoutes = remember(camps) {
-        SafePathRouter.rankOperationalCamps(450.0, 265.0, camps, repo.dangerWeight)
+    val rankedRoutes = remember(camps, dangerWeight) {
+        SafePathRouter.rankOperationalCamps(450.0, 265.0, camps, dangerWeight)
     }
     val optimalRoute = rankedRoutes.firstOrNull()
     val selectedCamp = camps.firstOrNull { it.id == selectedCampId } ?: camps.first()
 
     LaunchedEffect(Unit) {
         repo.bootstrapCloudConfig()
+    }
+
+    // Live Firestore camp sync strictly when online; detached in Offline mode
+    DisposableEffect(offlineMode) {
+        val registration = if (!offlineMode) {
+            repo.observeCamps(CrisisSeedData.initialCamps) { updated ->
+                camps = updated
+            }
+        } else {
+            null
+        }
+        onDispose {
+            registration?.remove()
+        }
     }
 
     // Two-step confirmation dialog for destructive Report Camp Destroyed action
@@ -137,7 +152,7 @@ fun CrisisConnectionAndroidApp(repo: HybridAiRepository) {
             title = { Text("Report ${target.code} destroyed") },
             text = {
                 Text(
-                    "This marks ${target.name} inoperable, zeros available beds, alerts nearby handsets, and diverts evacuation routes."
+                    "This marks ${target.name} inoperable, zeros open beds, and recalculates evacuation routes."
                 )
             },
             confirmButton = {
@@ -150,14 +165,15 @@ fun CrisisConnectionAndroidApp(repo: HybridAiRepository) {
                                     status = "DESTROYED",
                                     availableBeds = 0,
                                     safetyLevel = 1,
-                                    uncertaintyScore = 15,
-                                    latestChangeNote = "Reported destroyed by field handset"
+                                    version = c.version + 3
                                 )
                             } else c
                         }
-                        repo.broadcastCampDestroyed(target)
                         campPendingDestroy = null
                         scope.launch {
+                            if (!offlineMode) {
+                                repo.broadcastCampDestroyed(target)
+                            }
                             val res = snackbarHostState.showSnackbar(
                                 message = "${target.name} marked destroyed. Routes recalculated.",
                                 actionLabel = "Undo",
@@ -165,6 +181,9 @@ fun CrisisConnectionAndroidApp(repo: HybridAiRepository) {
                             )
                             if (res == SnackbarResult.ActionPerformed) {
                                 camps = prior
+                                if (!offlineMode) {
+                                    repo.restoreCamp(target)
+                                }
                             }
                         }
                     },
@@ -204,7 +223,7 @@ fun CrisisConnectionAndroidApp(repo: HybridAiRepository) {
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Text(
-                                text = if (offlineMode) "Field offline · Nano 4 locked" else "Base camp · Hybrid AI",
+                                text = if (offlineMode) "Offline mode" else "Online",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (offlineMode) semantic.caution else MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -268,49 +287,68 @@ fun CrisisConnectionAndroidApp(repo: HybridAiRepository) {
                 }
 
                 when (activeTab) {
-                    AndroidTab.SECTOR -> SectorScreen(
+                    AndroidTab.CAMPS -> CampsScreen(
                         camps = camps,
                         optimalRoute = optimalRoute,
                         selectedCamp = selectedCamp,
-                        nanoReady = nanoReady,
-                        loading = loading,
+                        packCached = packCached,
+                        packing = packing,
                         onSelectCamp = { selectedCampId = it },
                         onWarmUpPack = {
                             scope.launch {
-                                loading = true
-                                nanoReady = repo.warmUpOnDeviceNano()
-                                loading = false
+                                packing = true
+                                val warmed = repo.warmUpOnDeviceNano()
+                                packCached = true
+                                packing = false
                                 snackbarHostState.showSnackbar(
-                                    if (nanoReady) {
-                                        "Field pack cached. Gemini Nano 4 initialized for offline inference."
+                                    if (warmed) {
+                                        "Field pack cached and on-device model warmed."
                                     } else {
-                                        "Offline camp pack cached. Cloud Gemini fallback active when online."
+                                        "Offline camp and protocol pack cached."
                                     }
                                 )
+                            }
+                        },
+                        onAdjustBeds = { target, delta ->
+                            val nextBeds = (target.availableBeds + delta).coerceIn(0, target.totalBeds)
+                            if (nextBeds != target.availableBeds) {
+                                val nextStatus = if (nextBeds <= 4) "OVERCROWDED" else "ACTIVE"
+                                camps = camps.map { c ->
+                                    if (c.id == target.id) {
+                                        c.copy(
+                                            availableBeds = nextBeds,
+                                            status = nextStatus,
+                                            version = c.version + 1
+                                        )
+                                    } else c
+                                }
+                                if (!offlineMode) {
+                                    scope.launch { repo.updateCampBeds(target, nextBeds) }
+                                }
                             }
                         },
                         onRequestDestroy = { campPendingDestroy = it }
                     )
 
                     AndroidTab.FIELD_AI -> FieldAiScreen(
-                        offlineMode = offlineMode,
                         query = query,
                         answer = answer,
-                        telemetry = telemetry,
-                        loading = loading,
+                        sourceLabel = sourceLabel,
+                        asking = asking,
                         onQueryChange = { query = it },
                         onRunQuery = { prompt ->
                             scope.launch {
-                                loading = true
+                                asking = true
                                 query = prompt
                                 runCatching {
                                     val res = repo.askFieldAssistant(prompt, camps, offlineStrict = offlineMode)
                                     answer = res.text
-                                    telemetry = "${res.inferenceSource} · ${res.latencyMs} ms"
+                                    sourceLabel = res.sourceLabel
                                 }.onFailure { err ->
-                                    answer = "Inference unavailable: ${err.message}"
+                                    answer = "Unable to answer right now: ${err.message}"
+                                    sourceLabel = "Offline cache"
                                 }
-                                loading = false
+                                asking = false
                             }
                         }
                     )
@@ -323,13 +361,18 @@ fun CrisisConnectionAndroidApp(repo: HybridAiRepository) {
                         onAskAboutProtocol = { title ->
                             activeTab = AndroidTab.FIELD_AI
                             scope.launch {
-                                loading = true
+                                asking = true
                                 val prompt = "Walk me through $title and give the nearest safe evacuation camp."
                                 query = prompt
-                                val res = repo.askFieldAssistant(prompt, camps, offlineStrict = offlineMode)
-                                answer = res.text
-                                telemetry = "${res.inferenceSource} · ${res.latencyMs} ms"
-                                loading = false
+                                runCatching {
+                                    val res = repo.askFieldAssistant(prompt, camps, offlineStrict = offlineMode)
+                                    answer = res.text
+                                    sourceLabel = res.sourceLabel
+                                }.onFailure { err ->
+                                    answer = "Unable to answer right now: ${err.message}"
+                                    sourceLabel = "Offline cache"
+                                }
+                                asking = false
                             }
                         }
                     )
@@ -340,14 +383,15 @@ fun CrisisConnectionAndroidApp(repo: HybridAiRepository) {
 }
 
 @Composable
-private fun SectorScreen(
+private fun CampsScreen(
     camps: List<AidCampRecord>,
     optimalRoute: RankedCampRoute?,
     selectedCamp: AidCampRecord,
-    nanoReady: Boolean,
-    loading: Boolean,
+    packCached: Boolean,
+    packing: Boolean,
     onSelectCamp: (String) -> Unit,
     onWarmUpPack: () -> Unit,
+    onAdjustBeds: (AidCampRecord, Int) -> Unit,
     onRequestDestroy: (AidCampRecord) -> Unit
 ) {
     val semantic = LocalCrisisColors.current
@@ -357,28 +401,7 @@ private fun SectorScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        item {
-            SectorMapSchematic(
-                camps = camps,
-                optimalCampId = optimalRoute?.camp?.id,
-                selectedCampId = selectedCamp.id
-            )
-        }
-
-        item {
-            Button(
-                onClick = onWarmUpPack,
-                enabled = !loading,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-            ) {
-                Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(if (nanoReady) "Refresh field pack (Nano 4 ready)" else "Download field pack and warm up Nano 4")
-            }
-        }
-
+        // Best Evacuation Camp Card
         optimalRoute?.let { best ->
             item {
                 Surface(
@@ -389,14 +412,14 @@ private fun SectorScreen(
                 ) {
                     Column(
                         modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = "Optimal evacuation route",
+                                text = "Best evacuation camp",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -420,14 +443,14 @@ private fun SectorScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Danger ${best.dangerLevel}/10",
+                                text = "${best.camp.availableBeds} open beds",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = semantic.safe
                             )
                             Text(
-                                text = "Cost ${best.weightedScore}",
+                                text = "Safety ${best.camp.safetyLevel}/10",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = semantic.mutedInk
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
@@ -435,7 +458,21 @@ private fun SectorScreen(
             }
         }
 
-        // Selected camp detail inspector
+        item {
+            Button(
+                onClick = onWarmUpPack,
+                enabled = !packing,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+            ) {
+                Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(if (packCached) "Refresh offline field pack" else "Cache offline field pack")
+            }
+        }
+
+        // Focused Selected Camp Card (no website-only trend charts or version clutter)
         item {
             Surface(
                 color = MaterialTheme.colorScheme.surface,
@@ -452,22 +489,12 @@ private fun SectorScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = selectedCamp.code,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            CampStatusIndicator(selectedCamp.status)
-                        }
                         Text(
-                            text = "v${selectedCamp.version}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = semantic.mutedInk
+                            text = selectedCamp.code,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        CampStatusIndicator(selectedCamp.status)
                     }
 
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -481,8 +508,7 @@ private fun SectorScreen(
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column {
                             Text("Open beds", style = MaterialTheme.typography.bodySmall, color = semantic.mutedInk)
@@ -491,30 +517,40 @@ private fun SectorScreen(
                                 style = MaterialTheme.typography.labelMedium
                             )
                         }
-                        Column {
+                        Column(horizontalAlignment = Alignment.End) {
                             Text("Safety", style = MaterialTheme.typography.bodySmall, color = semantic.mutedInk)
                             Text(
                                 "${selectedCamp.safetyLevel}/10",
                                 style = MaterialTheme.typography.labelMedium
                             )
                         }
-                        Column(horizontalAlignment = Alignment.End) {
-                            Text("Uncertainty", style = MaterialTheme.typography.bodySmall, color = semantic.mutedInk)
-                            UncertaintyMeter(selectedCamp.uncertaintyScore)
-                        }
                     }
 
-                    BedHistoryTrend(
-                        history = selectedCamp.bedHistory6h,
-                        totalBeds = selectedCamp.totalBeds,
-                        latestNote = selectedCamp.latestChangeNote
-                    )
-
-                    Text(
-                        text = selectedCamp.uncertaintyNotes,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    if (selectedCamp.status != "DESTROYED") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { onAdjustBeds(selectedCamp, -1) },
+                                enabled = selectedCamp.availableBeds > 0,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                            ) {
+                                Text("-1 bed")
+                            }
+                            OutlinedButton(
+                                onClick = { onAdjustBeds(selectedCamp, 1) },
+                                enabled = selectedCamp.availableBeds < selectedCamp.totalBeds,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                            ) {
+                                Text("+1 bed")
+                            }
+                        }
+                    }
 
                     if (selectedCamp.status != "DESTROYED" && !selectedCamp.isMainBase) {
                         OutlinedButton(
@@ -560,15 +596,13 @@ private fun SectorScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(camp.name, style = MaterialTheme.typography.titleSmall)
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Text(camp.code, style = MaterialTheme.typography.labelSmall, color = semantic.mutedInk)
-                            UncertaintyMeter(camp.uncertaintyScore)
-                        }
+                        Text(
+                            text = "${camp.code} · Safety ${camp.safetyLevel}/10",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = semantic.mutedInk
+                        )
                     }
                     Text(
                         text = if (camp.status == "DESTROYED") "Destroyed" else "${camp.availableBeds} beds",
@@ -587,11 +621,10 @@ private fun SectorScreen(
 
 @Composable
 private fun FieldAiScreen(
-    offlineMode: Boolean,
     query: String,
     answer: String,
-    telemetry: String,
-    loading: Boolean,
+    sourceLabel: String,
+    asking: Boolean,
     onQueryChange: (String) -> Unit,
     onRunQuery: (String) -> Unit
 ) {
@@ -609,18 +642,6 @@ private fun FieldAiScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        item {
-            Text(
-                text = if (offlineMode) {
-                    "Offline field triage: locked to on-device Gemini Nano 4"
-                } else {
-                    "Hybrid field triage: prefers Nano 4 with Cloud Gemini fallback"
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = if (offlineMode) semantic.caution else MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 quickPrompts.forEach { sample ->
@@ -647,14 +668,14 @@ private fun FieldAiScreen(
         item {
             Button(
                 onClick = { onRunQuery(query) },
-                enabled = !loading && query.isNotBlank(),
+                enabled = !asking && query.isNotBlank(),
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 48.dp)
             ) {
                 Icon(Icons.Outlined.Send, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
-                Text(if (loading) "Running inference..." else "Send query")
+                Text(if (asking) "Working..." else "Send query")
             }
         }
 
@@ -670,7 +691,7 @@ private fun FieldAiScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = telemetry,
+                        text = sourceLabel,
                         style = MaterialTheme.typography.labelSmall,
                         color = semantic.mutedInk
                     )
@@ -699,14 +720,6 @@ private fun ProtocolsScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        item {
-            Text(
-                text = "Cached offline emergency protocols (${CrisisSeedData.protocols.size})",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-
         items(CrisisSeedData.protocols, key = { it.id }) { proto ->
             val expanded = proto.id == expandedProtocolId
             val sevColor = when (proto.severity) {

@@ -89,6 +89,21 @@ const gradleProps = fs.readFileSync(path.join(root, 'android/gradle.properties')
 if (gradleProps.includes('android.useAndroidX=true')) ok('android.useAndroidX=true configured');
 else fail('android/gradle.properties missing android.useAndroidX=true');
 
+const androidGradle = fs.readFileSync(path.join(root, 'android/app/build.gradle.kts'), 'utf8');
+if (androidGradle.includes('kotlinx-coroutines-play-services')) ok('kotlinx-coroutines-play-services declared');
+else fail('android/app/build.gradle.kts missing kotlinx-coroutines-play-services for Tasks.await()');
+
+const androidRepo = fs.readFileSync(
+  path.join(root, 'android/app/src/main/java/com/crisisconnection/android/HybridAiRepository.kt'),
+  'utf8'
+);
+if (androidRepo.includes('com.google.firebase.ai.type.PublicPreviewAPI')) ok('Correct PublicPreviewAPI package');
+else fail('HybridAiRepository.kt must import com.google.firebase.ai.type.PublicPreviewAPI');
+if (!androidRepo.includes('inferenceSource.name')) ok('No invalid InferenceSource.name enum property access');
+else fail('InferenceSource is not an enum and has no .name property');
+if (!androidRepo.includes('.update(')) ok('Firestore writes use merge-set instead of fragile .update()');
+else fail('HybridAiRepository.kt uses .update() which fails on unseeded Firestore documents');
+
 const hasAndroidToolchain = Boolean(process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT);
 if (hasAndroidToolchain && fs.existsSync(path.join(root, 'android/gradlew'))) {
   try {
@@ -134,6 +149,17 @@ if (swiftSources.every((s) => !s.text.includes('.secondarySystemBackground'))) {
 } else {
   fail('UIKit-only Color(.secondarySystemBackground) breaks macOS compilation');
 }
+
+const iosPkg = fs.readFileSync(path.join(root, 'ios/Package.swift'), 'utf8');
+if (!(iosPkg.includes('swift-tools-version: 6.0') && iosPkg.includes('.v26'))) {
+  ok('ios/Package.swift swift-tools-version matches declared platform versions');
+} else {
+  fail('ios/Package.swift uses .v26 with swift-tools-version: 6.0 (invalid manifest)');
+}
+
+const iosService = fs.readFileSync(path.join(root, 'ios/Sources/HybridAiService.swift'), 'utf8');
+if (iosService.includes('import Combine')) ok('HybridAiService.swift imports Combine for ObservableObject/@Published');
+else fail('HybridAiService.swift missing import Combine');
 
 if (process.platform === 'darwin') {
   try {

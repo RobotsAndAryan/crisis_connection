@@ -1,4 +1,4 @@
-import { AidCamp, EmergencyAlert, FieldReport } from '../types/crisis';
+import { AidCamp, EmergencyAlert, FieldReport, HazardZone } from '../types/crisis';
 
 const MESH_CHANNEL_NAME = 'crisis-connection-local-mesh-v1';
 
@@ -11,6 +11,8 @@ export interface MeshPacket {
   camps?: AidCamp[];
   alerts?: EmergencyAlert[];
   reports?: FieldReport[];
+  hazards?: HazardZone[];
+  restoredCamp?: AidCamp;
 }
 
 export interface AdaptiveCycleResult {

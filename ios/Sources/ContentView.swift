@@ -9,13 +9,13 @@ public struct ContentView: View {
     @State private var selectedCampId: String = "camp-east"
     @State private var offlineMode: Bool = false
 
-    @State private var query: String = "Safest camp with open beds right now"
-    @State private var answer: String = "Ready for on-device Apple Foundation Models and Cloud Gemini fallback inference."
-    @State private var telemetry: String = "Standby"
+    @State private var query: String = ""
+    @State private var answer: String = "Ask for the safest camp with open beds, or tap an emergency prompt below."
+    @State private var sourceLabel: String = "Ready"
     @State private var isLoading: Bool = false
 
     @State private var campPendingDestroy: AidCampRecord?
-    @State private var lastDestroyedSnapshot: (campName: String, priorCamps: [AidCampRecord])?
+    @State private var lastDestroyedSnapshot: (camp: AidCampRecord, priorCamps: [AidCampRecord])?
 
     public init() {}
 
@@ -28,14 +28,14 @@ public struct ContentView: View {
         )
     }
 
-    private var selectedCamp: AidCampRecord {
-        camps.first(where: { $0.id == selectedCampId }) ?? camps[0]
+    private var selectedCamp: AidCampRecord? {
+        camps.first(where: { $0.id == selectedCampId }) ?? camps.first
     }
 
     public var body: some View {
         TabView {
-            Tab("Sector", systemImage: "map") {
-                sectorTab
+            Tab("Camps", systemImage: "map") {
+                campsTab
             }
 
             Tab("Field AI", systemImage: "bubble.left.and.text.bubble.right") {
@@ -50,17 +50,34 @@ public struct ContentView: View {
         .tint(offlineMode ? CrisisPalette.caution(colorScheme) : CrisisPalette.accent(colorScheme))
         .task {
             await service.bootstrapFirebaseConfig()
+            syncFirestoreListener()
+        }
+        .onChange(of: offlineMode) { _, _ in
+            syncFirestoreListener()
+        }
+        .onDisappear {
+            service.stopObservingCamps()
         }
     }
 
-    // MARK: - Sector Tab (Optimal Route, Map Overview, Selected Camp, All Camps)
+    private func syncFirestoreListener() {
+        if offlineMode {
+            service.stopObservingCamps()
+        } else {
+            service.startObservingCamps(seedCamps: CrisisSeedData.initialCamps) { updated in
+                camps = updated
+            }
+        }
+    }
 
-    private var sectorTab: some View {
+    // MARK: - Camps Tab (Best Route, Selected Camp Actions, Sector Camps)
+
+    private var campsTab: some View {
         NavigationStack {
             List {
                 if offlineMode {
                     Section {
-                        Label("Field offline mode: locked to on-device inference", systemImage: "wifi.slash")
+                        Label("Offline mode active", systemImage: "wifi.slash")
                             .font(.footnote.weight(.medium))
                             .foregroundStyle(CrisisPalette.caution(colorScheme))
                     }
@@ -69,13 +86,17 @@ public struct ContentView: View {
                 if let undo = lastDestroyedSnapshot {
                     Section {
                         HStack {
-                            Text("\(undo.campName) marked destroyed")
+                            Text("\(undo.camp.name) marked destroyed")
                                 .font(.footnote)
                             Spacer()
                             Button("Undo") {
+                                let restoredCamp = undo.camp
                                 withAnimation(reduceMotion ? nil : .default) {
                                     camps = undo.priorCamps
                                     lastDestroyedSnapshot = nil
+                                }
+                                if !offlineMode {
+                                    Task { await service.restoreCamp(restoredCamp) }
                                 }
                             }
                             .font(.footnote.weight(.semibold))
@@ -83,18 +104,8 @@ public struct ContentView: View {
                     }
                 }
 
-                Section {
-                    SectorMapOverviewView(
-                        camps: camps,
-                        optimalCampId: rankedRoutes.first?.camp.id,
-                        selectedCampId: selectedCamp.id
-                    )
-                    .listRowInsets(EdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0))
-                    .listRowBackground(Color.clear)
-                }
-
                 if let best = rankedRoutes.first {
-                    Section("Optimal evacuation route") {
+                    Section("Best evacuation camp") {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(alignment: .firstTextBaseline) {
                                 Text(best.camp.name)
@@ -106,10 +117,10 @@ public struct ContentView: View {
                             }
                             HStack(spacing: 16) {
                                 Label("\(best.distanceKm) km", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
-                                Label("Danger \(best.dangerLevel)/10", systemImage: "shield")
+                                Text("\(best.camp.availableBeds) open beds")
                                     .foregroundStyle(CrisisPalette.safe(colorScheme))
                                 Spacer()
-                                Text("Cost \(best.weightedScore, format: .number.precision(.fractionLength(2)))")
+                                Text("Safety \(best.camp.safetyLevel)/10")
                                     .foregroundStyle(.secondary)
                             }
                             .font(.caption.monospaced().monospacedDigit())
@@ -118,63 +129,77 @@ public struct ContentView: View {
                     }
                 }
 
-                Section("Selected camp: \(selectedCamp.code)") {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(selectedCamp.name)
-                                    .font(.headline)
-                                Text(selectedCamp.sector)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                if let current = selectedCamp {
+                    Section("Selected camp: \(current.code)") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(current.name)
+                                        .font(.headline)
+                                    Text(current.sector)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                CampStatusBadgeView(status: current.status)
                             }
-                            Spacer()
-                            CampStatusBadgeView(status: selectedCamp.status)
-                        }
 
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Open beds")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                Text("\(selectedCamp.availableBeds)/\(selectedCamp.totalBeds)")
-                                    .font(.subheadline.monospaced().monospacedDigit())
-                            }
-                            Spacer()
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Safety")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                Text("\(selectedCamp.safetyLevel)/10")
-                                    .font(.subheadline.monospaced().monospacedDigit())
-                            }
-                            Spacer()
-                            VStack(alignment: .trailing, spacing: 2) {
-                                Text("Uncertainty")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                UncertaintyMeterView(value: selectedCamp.uncertaintyScore)
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Open beds")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Text("\(current.availableBeds)/\(current.totalBeds)")
+                                        .font(.subheadline.monospaced().monospacedDigit())
+                                }
+                                Spacer()
+                                VStack(alignment: .trailing, spacing: 2) {
+                                    Text("Safety")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Text("\(current.safetyLevel)/10")
+                                        .font(.subheadline.monospaced().monospacedDigit())
+                                }
                             }
                         }
+                        .padding(.vertical, 4)
 
-                        BedHistoryTrendView(
-                            history: selectedCamp.bedHistory6h,
-                            totalBeds: selectedCamp.totalBeds,
-                            latestNote: selectedCamp.latestChangeNote
-                        )
+                        if current.status != "DESTROYED" {
+                            Stepper(
+                                value: Binding(
+                                    get: { current.availableBeds },
+                                    set: { nextBeds in
+                                        let clamped = max(0, min(current.totalBeds, nextBeds))
+                                        guard clamped != current.availableBeds else { return }
+                                        let nextStatus = clamped <= 4 ? "OVERCROWDED" : "ACTIVE"
+                                        camps = camps.map { c in
+                                            guard c.id == current.id else { return c }
+                                            var copy = c
+                                            copy.availableBeds = clamped
+                                            copy.status = nextStatus
+                                            copy.version += 1
+                                            return copy
+                                        }
+                                        if !offlineMode {
+                                            Task { await service.updateCampBeds(current, newBeds: clamped) }
+                                        }
+                                    }
+                                ),
+                                in: 0...current.totalBeds
+                            ) {
+                                Text("Adjust open beds")
+                                    .font(.subheadline)
+                            }
+                            .frame(minHeight: 44)
+                        }
 
-                        Text(selectedCamp.uncertaintyNotes)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 4)
-
-                    if selectedCamp.status != "DESTROYED" && !selectedCamp.isMainBase {
-                        Button(role: .destructive) {
-                            campPendingDestroy = selectedCamp
-                        } label: {
-                            Label("Report camp destroyed", systemImage: "exclamationmark.octagon")
-                                .frame(minHeight: 44)
+                        if current.status != "DESTROYED" && !current.isMainBase {
+                            Button(role: .destructive) {
+                                campPendingDestroy = current
+                            } label: {
+                                Label("Report camp destroyed", systemImage: "exclamationmark.octagon")
+                                    .frame(minHeight: 44)
+                            }
                         }
                     }
                 }
@@ -185,16 +210,13 @@ public struct ContentView: View {
                             selectedCampId = camp.id
                         } label: {
                             HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 4) {
+                                VStack(alignment: .leading, spacing: 2) {
                                     Text(camp.name)
                                         .font(.subheadline.weight(.medium))
                                         .foregroundStyle(.primary)
-                                    HStack(spacing: 10) {
-                                        Text(camp.code)
-                                            .font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
-                                        UncertaintyMeterView(value: camp.uncertaintyScore)
-                                    }
+                                    Text("\(camp.code) · Safety \(camp.safetyLevel)/10")
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
                                 }
                                 Spacer()
                                 Text(camp.status == "DESTROYED" ? "Destroyed" : "\(camp.availableBeds) beds")
@@ -228,7 +250,7 @@ public struct ContentView: View {
                             systemImage: offlineMode ? "wifi.slash" : "wifi"
                         )
                     }
-                    .accessibilityLabel(offlineMode ? "Switch to Base camp online" : "Switch to Field offline")
+                    .accessibilityLabel(offlineMode ? "Switch to Online" : "Switch to Offline")
                 }
             }
             .confirmationDialog(
@@ -248,12 +270,13 @@ public struct ContentView: View {
                             copy.status = "DESTROYED"
                             copy.availableBeds = 0
                             copy.safetyLevel = 1
-                            copy.uncertaintyScore = 15
-                            copy.latestChangeNote = "Reported destroyed by field handset"
+                            copy.version += 3
                             return copy
                         }
-                        service.broadcastCampDestroyed(target)
-                        lastDestroyedSnapshot = (target.name, prior)
+                        if !offlineMode {
+                            Task { await service.broadcastCampDestroyed(target) }
+                        }
+                        lastDestroyedSnapshot = (target, prior)
                         campPendingDestroy = nil
                     }
                 }
@@ -261,37 +284,16 @@ public struct ContentView: View {
                     campPendingDestroy = nil
                 }
             } message: {
-                Text("This marks the camp inoperable, zeros open beds, alerts nearby units, and recalculates evacuation routes.")
+                Text("This marks the camp inoperable, zeros open beds, and recalculates evacuation routes.")
             }
         }
     }
 
-    // MARK: - Field AI Tab
+    // MARK: - Field AI Tab (Clean Triage)
 
     private var fieldAiTab: some View {
         NavigationStack {
             List {
-                Section("Inference runtime") {
-                    Toggle("Field offline (strict on-device)", isOn: $offlineMode)
-                        .tint(CrisisPalette.caution(colorScheme))
-
-                    HStack {
-                        Label(
-                            service.appleFoundationModelsReady
-                                ? "Apple Foundation Models ready"
-                                : (service.firebaseConfigured ? "Cloud Gemini fallback ready" : "Offline sandbox engine"),
-                            systemImage: service.appleFoundationModelsReady ? "cpu" : "cloud"
-                        )
-                        .font(.subheadline)
-                        .foregroundStyle(
-                            service.appleFoundationModelsReady
-                                ? CrisisPalette.safe(colorScheme)
-                                : CrisisPalette.accent(colorScheme)
-                        )
-                        Spacer()
-                    }
-                }
-
                 Section("Quick triage prompts") {
                     ForEach([
                         "Safest camp with open beds right now",
@@ -322,7 +324,7 @@ public struct ContentView: View {
                                 ProgressView()
                                     .padding(.trailing, 6)
                             }
-                            Text(isLoading ? "Running inference..." : "Send query")
+                            Text(isLoading ? "Working..." : "Send query")
                                 .fontWeight(.semibold)
                             Spacer()
                         }
@@ -333,8 +335,8 @@ public struct ContentView: View {
 
                 Section("Response") {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(telemetry)
-                            .font(.caption.monospaced().monospacedDigit())
+                        Text(sourceLabel)
+                            .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                         Text(answer)
                             .font(.body)
@@ -348,6 +350,18 @@ public struct ContentView: View {
             .listStyle(.inset)
             #endif
             .navigationTitle("Field AI")
+            .toolbar {
+                ToolbarItem(placement: .automatic) {
+                    Button {
+                        offlineMode.toggle()
+                    } label: {
+                        Label(
+                            offlineMode ? "Offline" : "Online",
+                            systemImage: offlineMode ? "wifi.slash" : "wifi"
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -431,10 +445,7 @@ public struct ContentView: View {
                 offlineStrict: offlineMode
             )
             answer = res.text
-            let sourceLabel = res.usedLocalFallback
-                ? "Local sandbox"
-                : (res.ranOnDevice ? "On-device" : "In-cloud")
-            telemetry = "\(sourceLabel) · \(res.modelVersion) · \(res.latencyMs) ms"
+            sourceLabel = res.sourceLabel
             isLoading = false
         }
     }

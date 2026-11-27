@@ -1,0 +1,735 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertOctagonIcon,
+  CheckIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
+  CrisisMark,
+  DownloadIcon,
+  ExternalLinkIcon,
+  ImageIcon,
+  MicIcon,
+  MicOffIcon,
+  SendIcon,
+  SettingsIcon,
+  XIcon,
+} from './icons';
+import {
+  AidCamp,
+  CampStatus,
+  ChatMessage,
+  Coordinates,
+  EmergencyAlert,
+  EmergencyProtocol,
+  FieldPackSnapshot,
+  FieldReport,
+  HazardZone,
+  InferenceSourceLabel,
+  OperatingMode,
+} from '../types/crisis';
+import { findBestCampRoutes } from '../services/pathfinding';
+import { FormattedText } from './FormattedText';
+
+type ExtensionTab = 'field' | 'camps';
+
+interface ExtensionPanelViewProps {
+  operatingMode: OperatingMode;
+  onToggleMode: (mode: OperatingMode) => void;
+  onDownloadFieldPack: () => void;
+  downloadingPack: boolean;
+  nanoDownloadProgress: number | null;
+  snapshot: FieldPackSnapshot | null;
+  camps: AidCamp[];
+  hazards: HazardZone[];
+  workerPos: Coordinates;
+  dangerWeight: number;
+  protocols: EmergencyProtocol[];
+  messages: ChatMessage[];
+  alerts: EmergencyAlert[];
+  onDismissAlert: (id: string) => void;
+  onSendMessage: (params: {
+    query: string;
+    imageDataUrl?: string;
+    voiceUsed?: boolean;
+  }) => Promise<void>;
+  onSubmitFieldReport: (report: Omit<FieldReport, 'id' | 'timestamp' | 'syncedToCloud'>) => void;
+  onMarkCampDestroyed: (campId: string) => void;
+  onOpenSetup: () => void;
+  firebaseConfigured: boolean;
+}
+
+interface SpeechRecognitionEventLike {
+  results: ArrayLike<ArrayLike<{ transcript: string }>>;
+}
+
+interface SpeechRecognitionLike {
+  lang: string;
+  interimResults: boolean;
+  maxAlternatives: number;
+  start: () => void;
+  stop: () => void;
+  onresult: ((e: SpeechRecognitionEventLike) => void) | null;
+  onerror: (() => void) | null;
+  onend: (() => void) | null;
+}
+
+const FULL_COMMAND_SITE_URL = 'https://crisis-connection.web.app';
+
+const statusMeta: Record<AidCamp['status'], { dot: string; label: string; tone: string }> = {
+  ACTIVE: { dot: 'bg-safe', label: 'Active', tone: 'text-safe' },
+  OVERCROWDED: { dot: 'bg-caution', label: 'Overcrowded', tone: 'text-caution' },
+  DAMAGED: { dot: 'bg-caution', label: 'Damaged', tone: 'text-caution' },
+  DESTROYED: { dot: 'bg-hazard', label: 'Destroyed', tone: 'text-hazard' },
+};
+
+function cleanSourceLabel(source?: InferenceSourceLabel): { label: string; dot: string } | null {
+  if (!source) return null;
+  if (source === 'ON_DEVICE') return { label: 'On-device', dot: 'bg-safe' };
+  if (source === 'IN_CLOUD') return { label: 'Cloud', dot: 'bg-accent' };
+  return { label: 'Offline cache', dot: 'bg-caution' };
+}
+
+export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
+  operatingMode,
+  onToggleMode,
+  onDownloadFieldPack,
+  downloadingPack,
+  nanoDownloadProgress,
+  snapshot,
+  camps,
+  hazards,
+  workerPos,
+  dangerWeight,
+  protocols,
+  messages,
+  alerts,
+  onDismissAlert,
+  onSendMessage,
+  onSubmitFieldReport,
+  onMarkCampDestroyed,
+  onOpenSetup,
+  firebaseConfigured,
+}) => {
+  const [tab, setTab] = useState<ExtensionTab>('field');
+  const [input, setInput] = useState('');
+  const [attachedImage, setAttachedImage] = useState<string | null>(null);
+  const [voiceUsed, setVoiceUsed] = useState(false);
+  const [listening, setListening] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [expandedProtocolId, setExpandedProtocolId] = useState<string>('');
+  const [selectedCampId, setSelectedCampId] = useState<string>('camp-east');
+  const [confirmDestroyId, setConfirmDestroyId] = useState<string | null>(null);
+  const [updateBeds, setUpdateBeds] = useState<number>(6);
+  const [updateStatus, setUpdateStatus] = useState<CampStatus>('ACTIVE');
+  const [updateNote, setUpdateNote] = useState<string>('');
+  const [editingCampId, setEditingCampId] = useState<string | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const transcriptEndRef = useRef<HTMLDivElement>(null);
+
+  const isOffline = operatingMode === 'FIELD_OFFLINE';
+
+  const routing = useMemo(
+    () => findBestCampRoutes(workerPos, camps, hazards, dangerWeight, 1),
+    [workerPos, camps, hazards, dangerWeight]
+  );
+
+  const unackAlerts = useMemo(
+    () => [
+      ...alerts.filter((a) => !a.acknowledged && a.severity === 'CRITICAL'),
+      ...alerts.filter((a) => !a.acknowledged && a.severity !== 'CRITICAL'),
+    ],
+    [alerts]
+  );
+  const topAlert = unackAlerts[0];
+
+  useEffect(() => {
+    if (messages.length <= 1) return;
+    transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages]);
+
+  const handleSend = async (customText?: string) => {
+    const query = (customText ?? input).trim();
+    if (!query || sending) return;
+    setSending(true);
+    const imgToSend = attachedImage ?? undefined;
+    const usedVoice = voiceUsed;
+    setInput('');
+    setAttachedImage(null);
+    setVoiceUsed(false);
+    try {
+      await onSendMessage({ query, imageDataUrl: imgToSend, voiceUsed: usedVoice });
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const toggleVoice = () => {
+    const w = window as unknown as {
+      SpeechRecognition?: new () => SpeechRecognitionLike;
+      webkitSpeechRecognition?: new () => SpeechRecognitionLike;
+    };
+    const SpeechRec = w.SpeechRecognition ?? w.webkitSpeechRecognition;
+    if (!SpeechRec) return;
+
+    if (listening && recognitionRef.current) {
+      recognitionRef.current.stop();
+      setListening(false);
+      return;
+    }
+
+    const rec = new SpeechRec();
+    rec.lang = 'en-US';
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+    rec.onresult = (event) => {
+      const transcript = event.results[0]?.[0]?.transcript ?? '';
+      if (transcript) {
+        setInput((prev) => (prev ? `${prev} ${transcript}` : transcript));
+        setVoiceUsed(true);
+      }
+    };
+    rec.onerror = () => setListening(false);
+    rec.onend = () => setListening(false);
+    recognitionRef.current = rec;
+    setListening(true);
+    rec.start();
+  };
+
+  const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') setAttachedImage(reader.result);
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
+
+  const startCampEdit = (camp: AidCamp) => {
+    if (editingCampId === camp.id) {
+      setEditingCampId(null);
+      return;
+    }
+    setEditingCampId(camp.id);
+    setUpdateBeds(camp.availableBeds);
+    setUpdateStatus(camp.status);
+    setUpdateNote('');
+  };
+
+  const submitCampUpdate = (camp: AidCamp, e: React.FormEvent) => {
+    e.preventDefault();
+    onSubmitFieldReport({
+      campId: camp.id,
+      campName: camp.name,
+      workerId: 'extension-field',
+      workerName: 'Side Panel Field Unit',
+      reportedBeds: updateStatus === 'DESTROYED' ? 0 : Math.max(0, Math.min(200, updateBeds)),
+      reportedSafety: updateStatus === 'DESTROYED' ? 1 : camp.safetyLevel,
+      reportedStatus: updateStatus,
+      notes: updateNote.trim() || `Field update logged for ${camp.name}.`,
+      source: 'FIELD_WORKER',
+    });
+    setEditingCampId(null);
+    setUpdateNote('');
+  };
+
+  return (
+    <div className="flex min-h-screen flex-col bg-canvas text-ink-primary">
+      {/* Compact Extension Header — Zero Website/Demo Clutter */}
+      <header
+        className={`sticky top-0 z-40 border-b backdrop-blur-sm transition-colors duration-150 ${
+          isOffline ? 'border-caution/45 bg-[#191713]/95' : 'border-hairline bg-surface/95'
+        }`}
+      >
+        <div className="space-y-2 px-3 py-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <CrisisMark
+                className={`h-[17px] w-[17px] shrink-0 ${
+                  isOffline ? 'text-caution' : 'text-ink-primary'
+                }`}
+              />
+              <h1 className="text-[14px] font-semibold tracking-tight text-ink-primary">
+                Crisis Connection
+              </h1>
+            </div>
+            <div className="flex items-center gap-1">
+              <a
+                href={FULL_COMMAND_SITE_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-ink-secondary transition-colors hover:bg-raised hover:text-ink-primary"
+                title="Open full command center website with map, mesh topology, and cloud CCTV"
+              >
+                <span>Full site</span>
+                <ExternalLinkIcon size={12} className="text-ink-muted" />
+              </a>
+              <button
+                onClick={onOpenSetup}
+                aria-label="Configure Firebase and AI access"
+                title="Configure Firebase credentials and check AI status"
+                className="inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-ink-secondary transition-colors hover:bg-raised hover:text-ink-primary"
+              >
+                <SettingsIcon size={13} className="text-ink-muted" />
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    firebaseConfigured ? 'bg-safe' : 'bg-caution'
+                  }`}
+                />
+              </button>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <div
+              role="group"
+              aria-label="Operating mode"
+              className="flex h-8 items-center rounded-lg border border-hairline bg-recessed p-0.5"
+            >
+              <button
+                aria-pressed={!isOffline}
+                onClick={() => onToggleMode('BASE_CAMP_ONLINE')}
+                className={`flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors ${
+                  !isOffline ? 'bg-raised text-ink-primary' : 'text-ink-muted hover:text-ink-secondary'
+                }`}
+              >
+                <span className={`h-1.5 w-1.5 rounded-full ${!isOffline ? 'bg-safe' : 'bg-ink-muted/40'}`} />
+                <span>Online</span>
+              </button>
+              <button
+                aria-pressed={isOffline}
+                onClick={() => onToggleMode('FIELD_OFFLINE')}
+                className={`flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors ${
+                  isOffline
+                    ? 'bg-caution-dim text-ink-primary'
+                    : 'text-ink-muted hover:text-ink-secondary'
+                }`}
+              >
+                <span className={`h-1.5 w-1.5 rounded-full ${isOffline ? 'bg-caution' : 'bg-ink-muted/40'}`} />
+                <span>Offline</span>
+              </button>
+            </div>
+
+            <button
+              onClick={onDownloadFieldPack}
+              disabled={downloadingPack}
+              className="btn-primary flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-medium disabled:opacity-60"
+            >
+              {snapshot && !downloadingPack ? <CheckIcon size={13} /> : <DownloadIcon size={13} />}
+              <span className="truncate">
+                {downloadingPack
+                  ? nanoDownloadProgress !== null
+                    ? `Pack ${nanoDownloadProgress}%`
+                    : 'Caching...'
+                  : snapshot
+                    ? 'Pack ready'
+                    : 'Cache pack'}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {/* Focused 2-Tab Navigation */}
+        <nav
+          aria-label="Extension workspace"
+          role="tablist"
+          className="grid grid-cols-2 border-t border-hairline px-3 py-1.5"
+        >
+          {(
+            [
+              { id: 'field', label: 'Field AI & Protocols' },
+              {
+                id: 'camps',
+                label: `Camps (${camps.filter((c) => c.status !== 'DESTROYED').length}/${camps.length})`,
+              },
+            ] as Array<{ id: ExtensionTab; label: string }>
+          ).map((item) => {
+            const active = tab === item.id;
+            return (
+              <button
+                key={item.id}
+                role="tab"
+                aria-selected={active}
+                onClick={() => setTab(item.id)}
+                className={`h-8 rounded-md text-xs font-medium transition-colors ${
+                  active ? 'bg-raised text-ink-primary' : 'text-ink-secondary hover:text-ink-primary'
+                }`}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Single-Line Emergency Alert Bar */}
+        {topAlert && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-2 border-t border-hazard/30 bg-hazard-dim/85 px-3 py-1.5 text-xs"
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-hazard" />
+              <span className="truncate font-medium text-ink-primary">{topAlert.title}</span>
+            </div>
+            <button
+              onClick={() => onDismissAlert(topAlert.id)}
+              aria-label="Dismiss alert"
+              className="rounded p-1 text-ink-secondary hover:bg-ink-primary/10 hover:text-ink-primary"
+            >
+              <XIcon size={13} />
+            </button>
+          </div>
+        )}
+      </header>
+
+      {/* Main Lean Side Panel Content */}
+      <main className="flex-1 space-y-3 p-3">
+        {tab === 'field' && (
+          <>
+            {/* Compact Triage Chat */}
+            <section className="overflow-hidden rounded-xl border border-hairline bg-surface">
+              <div className="h-[290px] space-y-2.5 overflow-y-auto p-3" aria-live="polite">
+                {messages.map((msg) => {
+                  const src = msg.role === 'assistant' ? cleanSourceLabel(msg.inferenceSource) : null;
+                  return (
+                    <div
+                      key={msg.id}
+                      className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
+                    >
+                      <div
+                        className={`max-w-[92%] rounded-lg border px-3 py-2 text-xs leading-relaxed ${
+                          msg.role === 'user'
+                            ? 'border-accent/35 bg-raised text-ink-primary'
+                            : 'border-hairline bg-recessed text-ink-primary'
+                        }`}
+                      >
+                        {msg.imageDataUrl && (
+                          <img
+                            src={msg.imageDataUrl}
+                            alt="Attached field photo"
+                            className="mb-2 max-h-36 rounded object-cover"
+                          />
+                        )}
+                        {msg.role === 'assistant' ? (
+                          msg.text ? (
+                            <FormattedText text={msg.text} />
+                          ) : (
+                            <span className="text-ink-muted">Generating response...</span>
+                          )
+                        ) : (
+                          <div className="whitespace-pre-line">{msg.text}</div>
+                        )}
+                        {src && (
+                          <div className="mt-2 flex items-center gap-1.5 border-t border-hairline pt-1.5 text-[11px] text-ink-muted">
+                            <span className={`h-1.5 w-1.5 rounded-full ${src.dot}`} />
+                            <span>{src.label}</span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+                <div ref={transcriptEndRef} />
+              </div>
+
+              <div className="space-y-2 border-t border-hairline bg-recessed/70 p-2.5">
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    'Safest camp with open beds right now',
+                    'Adult unresponsive, give CPR steps',
+                    'Severe leg bleeding, tourniquet steps',
+                  ].map((q) => (
+                    <button
+                      key={q}
+                      onClick={() => handleSend(q)}
+                      className="rounded-md border border-hairline bg-surface px-2 py-1 text-[11px] text-ink-secondary transition-colors hover:border-control hover:text-ink-primary"
+                    >
+                      {q}
+                    </button>
+                  ))}
+                </div>
+
+                {attachedImage && (
+                  <div className="inline-flex items-center gap-2 rounded-md border border-control bg-surface p-1 pr-2">
+                    <img src={attachedImage} alt="Preview" className="h-7 w-7 rounded object-cover" />
+                    <span className="text-[11px] text-ink-secondary">Photo attached</span>
+                    <button
+                      onClick={() => setAttachedImage(null)}
+                      aria-label="Remove photo"
+                      className="text-ink-muted hover:text-ink-primary"
+                    >
+                      <XIcon size={12} />
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex items-center gap-1.5">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={handlePhotoUpload}
+                  />
+                  <button
+                    onClick={() => fileInputRef.current?.click()}
+                    aria-label="Attach photo"
+                    className="btn-secondary flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-ink-secondary"
+                  >
+                    <ImageIcon size={15} />
+                  </button>
+                  <button
+                    onClick={toggleVoice}
+                    aria-label={listening ? 'Stop voice input' : 'Start voice input'}
+                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border ${
+                      listening
+                        ? 'border-hazard bg-hazard-dim text-hazard'
+                        : 'border-control bg-raised text-ink-secondary'
+                    }`}
+                  >
+                    {listening ? <MicOffIcon size={15} /> : <MicIcon size={15} />}
+                  </button>
+                  <input
+                    type="text"
+                    aria-label="Ask Field AI"
+                    value={input}
+                    onChange={(e) => setInput(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && handleSend()}
+                    placeholder="Ask camps, beds, CPR, trauma..."
+                    className="h-9 min-w-0 flex-1 rounded-lg border border-control bg-surface px-2.5 text-xs text-ink-primary placeholder:text-ink-muted"
+                  />
+                  <button
+                    onClick={() => handleSend()}
+                    disabled={sending || !input.trim()}
+                    aria-label="Send query"
+                    className="btn-primary flex h-9 w-9 shrink-0 items-center justify-center rounded-lg disabled:opacity-50"
+                  >
+                    <SendIcon size={14} />
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            {/* Offline Protocols Accordion */}
+            <section className="rounded-xl border border-hairline bg-surface p-3">
+              <div className="mb-2 flex items-center justify-between">
+                <h2 className="text-xs font-semibold text-ink-primary">Offline protocols</h2>
+                <span className="font-mono text-[11px] text-ink-muted">{protocols.length}</span>
+              </div>
+              <div className="divide-y divide-hairline overflow-hidden rounded-lg border border-hairline bg-recessed">
+                {protocols.map((proto) => {
+                  const expanded = expandedProtocolId === proto.id;
+                  return (
+                    <div key={proto.id}>
+                      <button
+                        aria-expanded={expanded}
+                        onClick={() => setExpandedProtocolId(expanded ? '' : proto.id)}
+                        className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs hover:bg-raised/60"
+                      >
+                        <span className="truncate font-medium text-ink-primary">{proto.title}</span>
+                        {expanded ? (
+                          <ChevronUpIcon size={14} className="shrink-0 text-ink-muted" />
+                        ) : (
+                          <ChevronDownIcon size={14} className="shrink-0 text-ink-muted" />
+                        )}
+                      </button>
+                      {expanded && (
+                        <div className="space-y-2 border-t border-hairline bg-surface/60 px-3 py-2.5 text-xs">
+                          <ol className="list-decimal space-y-1 pl-4 text-ink-primary">
+                            {proto.steps.map((step, idx) => (
+                              <li key={idx} className="leading-relaxed">
+                                {step}
+                              </li>
+                            ))}
+                          </ol>
+                          {proto.warnings.length > 0 && (
+                            <div className="rounded-md border border-caution/30 bg-caution-dim/60 p-2 text-[11px] text-ink-secondary">
+                              {proto.warnings.join(' · ')}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          </>
+        )}
+
+        {tab === 'camps' && (
+          <>
+            {/* Best Evacuation Route Summary */}
+            <section className="rounded-xl border border-hairline bg-surface p-3.5">
+              <div className="text-[11px] font-medium text-ink-muted">Best evacuation camp</div>
+              {routing.safestOptimalRoute ? (
+                <div className="mt-1.5 space-y-2">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <div className="text-sm font-semibold text-ink-primary">
+                      {routing.safestOptimalRoute.campName}
+                    </div>
+                    <span className="tabular font-mono text-xs font-medium text-safe">
+                      {routing.safestOptimalRoute.etaMinutes} min
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-3 font-mono text-xs text-ink-secondary">
+                    <span className="tabular">{routing.safestOptimalRoute.totalDistanceKm} km</span>
+                    <span className="text-ink-muted">·</span>
+                    <span className="tabular text-safe">
+                      Danger {routing.safestOptimalRoute.avgDangerLevel}/10
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <p className="mt-1.5 text-xs text-hazard">No operational camps with open beds.</p>
+              )}
+            </section>
+
+            {/* Compact Sector Camps List with Inline Quick Actions */}
+            <section className="rounded-xl border border-hairline bg-surface p-3">
+              <div className="mb-2 flex items-center justify-between">
+                <h2 className="text-xs font-semibold text-ink-primary">Sector aid camps</h2>
+                <span className="font-mono text-[11px] text-ink-muted">
+                  Tap to update or report
+                </span>
+              </div>
+
+              <div className="divide-y divide-hairline overflow-hidden rounded-lg border border-hairline bg-recessed">
+                {camps.map((camp) => {
+                  const selected = selectedCampId === camp.id;
+                  const meta = statusMeta[camp.status];
+                  return (
+                    <div key={camp.id} className={selected ? 'bg-raised/60' : ''}>
+                      <button
+                        onClick={() => {
+                          setSelectedCampId(camp.id);
+                          setConfirmDestroyId(null);
+                        }}
+                        className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs hover:bg-raised/50"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${meta.dot}`} />
+                            <span className="truncate font-medium text-ink-primary">{camp.name}</span>
+                          </div>
+                          <div className="mt-0.5 pl-3.5 font-mono text-[11px] text-ink-muted">
+                            {camp.code} · Safety {camp.safetyLevel}/10
+                          </div>
+                        </div>
+                        <span
+                          className={`tabular shrink-0 font-mono text-xs font-medium ${
+                            camp.status === 'DESTROYED'
+                              ? 'text-hazard'
+                              : camp.availableBeds <= 5
+                                ? 'text-caution'
+                                : 'text-safe'
+                          }`}
+                        >
+                          {camp.status === 'DESTROYED' ? 'Destroyed' : `${camp.availableBeds} beds`}
+                        </span>
+                      </button>
+
+                      {selected && (
+                        <div className="space-y-2 border-t border-hairline bg-surface/70 px-3 py-2.5 text-xs">
+                          <div className="flex items-center justify-between text-[11px] text-ink-secondary">
+                            <span>{camp.sector}</span>
+                            <span className={meta.tone}>{meta.label}</span>
+                          </div>
+
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              onClick={() => startCampEdit(camp)}
+                              className="btn-secondary h-8 flex-1 rounded-md px-2.5 text-xs font-medium"
+                            >
+                              {editingCampId === camp.id ? 'Close update' : 'Update beds'}
+                            </button>
+
+                            {camp.status !== 'DESTROYED' && !camp.isMainBase && (
+                              confirmDestroyId === camp.id ? (
+                                <button
+                                  onClick={() => {
+                                    onMarkCampDestroyed(camp.id);
+                                    setConfirmDestroyId(null);
+                                  }}
+                                  className="btn-danger flex h-8 flex-1 items-center justify-center gap-1 rounded-md px-2.5 text-xs font-medium"
+                                >
+                                  <AlertOctagonIcon size={13} />
+                                  <span>Confirm destroy</span>
+                                </button>
+                              ) : (
+                                <button
+                                  onClick={() => setConfirmDestroyId(camp.id)}
+                                  className="btn-danger flex h-8 flex-1 items-center justify-center gap-1 rounded-md px-2.5 text-xs font-medium"
+                                >
+                                  <AlertOctagonIcon size={13} />
+                                  <span>Report destroyed</span>
+                                </button>
+                              )
+                            )}
+                          </div>
+
+                          {editingCampId === camp.id && (
+                            <form
+                              onSubmit={(e) => submitCampUpdate(camp, e)}
+                              className="space-y-2 rounded-lg border border-hairline bg-recessed p-2.5"
+                            >
+                              <div className="grid grid-cols-2 gap-2">
+                                <label className="block">
+                                  <span className="mb-1 block text-[11px] text-ink-muted">
+                                    Open beds
+                                  </span>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    max={200}
+                                    value={updateStatus === 'DESTROYED' ? 0 : updateBeds}
+                                    disabled={updateStatus === 'DESTROYED'}
+                                    onChange={(e) => setUpdateBeds(Number(e.target.value))}
+                                    className="tabular h-8 w-full rounded border border-control bg-surface px-2 font-mono text-xs text-ink-primary"
+                                  />
+                                </label>
+                                <label className="block">
+                                  <span className="mb-1 block text-[11px] text-ink-muted">Status</span>
+                                  <select
+                                    value={updateStatus}
+                                    onChange={(e) => setUpdateStatus(e.target.value as CampStatus)}
+                                    className="h-8 w-full rounded border border-control bg-surface px-2 text-xs text-ink-primary"
+                                  >
+                                    <option value="ACTIVE">Active</option>
+                                    <option value="OVERCROWDED">Overcrowded</option>
+                                    <option value="DAMAGED">Damaged</option>
+                                    <option value="DESTROYED">Destroyed</option>
+                                  </select>
+                                </label>
+                              </div>
+                              <input
+                                type="text"
+                                value={updateNote}
+                                onChange={(e) => setUpdateNote(e.target.value)}
+                                placeholder="Short field note (optional)"
+                                className="h-8 w-full rounded border border-control bg-surface px-2 text-xs text-ink-primary placeholder:text-ink-muted"
+                              />
+                              <button
+                                type="submit"
+                                className="btn-primary h-8 w-full rounded-md text-xs font-medium"
+                              >
+                                {isOffline ? 'Save offline' : 'Save & sync'}
+                              </button>
+                            </form>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          </>
+        )}
+      </main>
+    </div>
+  );
+};
