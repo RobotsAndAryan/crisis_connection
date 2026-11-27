@@ -407,25 +407,56 @@ export async function queryFieldAssistantStream(params: {
         inCloudParams: {
           model: cloudModel,
           generationConfig: {
-            temperature: 0.25,
-            maxOutputTokens: 700,
+            maxOutputTokens: 1200,
           },
         },
       });
 
-      const streamResult = await model.generateContentStream(parts);
-      let accumulated = '';
-      for await (const chunk of streamResult.stream) {
-        const chunkText = chunk.text();
-        if (chunkText) {
-          accumulated += chunkText;
-          params.onChunk?.(accumulated);
+      let finalText = '';
+      let actualSource: InferenceSourceLabel = 'IN_CLOUD';
+
+      try {
+        const streamResult = await model.generateContentStream(parts, { timeout: 25_000 });
+        let accumulated = '';
+        for await (const chunk of streamResult.stream) {
+          const chunkText = chunk.text();
+          if (chunkText) {
+            accumulated += chunkText;
+            params.onChunk?.(accumulated);
+          }
         }
+
+        const finalResponse = await streamResult.response;
+        finalText = (finalResponse.text() || accumulated).trim();
+        if (!finalText) {
+          throw new Error('Firebase AI stream returned an empty response.');
+        }
+        actualSource = mapSdkInferenceSource(finalResponse.inferenceSource);
+      } catch (streamErr) {
+        if (effectiveMode === InferenceMode.ONLY_ON_DEVICE) {
+          throw streamErr;
+        }
+        // Retry once via non-streaming generateContent (trying alternate Flash model if primary had a demand spike).
+        const backupModel =
+          cloudModel === 'gemini-3.5-flash-lite' ? 'gemini-3.8-flash' : 'gemini-3.5-flash-lite';
+        const fallbackModel = getGenerativeModel(ai, {
+          mode: InferenceMode.ONLY_IN_CLOUD,
+          inCloudParams: {
+            model: backupModel,
+            generationConfig: {
+              maxOutputTokens: 1200,
+            },
+          },
+        });
+        const unaryResult = await fallbackModel.generateContent(parts, { timeout: 20_000 });
+        finalText = unaryResult.response.text().trim();
+        if (!finalText) {
+          throw new Error('Firebase AI returned an empty response.');
+        }
+        actualSource = mapSdkInferenceSource(unaryResult.response.inferenceSource);
+        params.onChunk?.(finalText);
       }
 
-      const finalResponse = await streamResult.response;
-      const finalText = finalResponse.text() || accumulated;
-      const actualSource = mapSdkInferenceSource(finalResponse.inferenceSource);
       const latencyMs = Math.round(performance.now() - start);
 
       return {
@@ -525,7 +556,7 @@ export async function analyzeCctvImageCloud(params: {
 Previous database record: ${params.camp.availableBeds}/${params.camp.totalBeds} open beds, safety ${params.camp.safetyLevel}/10, status ${params.camp.status}.
 Count empty/usable beds vs occupied beds carefully, check for structural damage, debris, smoke occlusion, or overcrowding, and estimate your visual uncertainty percentage (0-100).`;
 
-      const res = await model.generateContent([prompt, imgPart]);
+      const res = await model.generateContent([prompt, imgPart], { timeout: 30_000 });
       const parsed = JSON.parse(res.response.text()) as Omit<
         CctvBedAnalysisResult,
         'campId' | 'inferenceSource' | 'latencyMs'
@@ -673,7 +704,7 @@ ${JSON.stringify(params.cctvReadings, null, 2)}
 
 Produce reconciled updates for every affected campId.`;
 
-      const res = await model.generateContent(prompt);
+      const res = await model.generateContent(prompt, { timeout: 30_000 });
       const parsed = JSON.parse(res.response.text()) as {
         summary: string;
         reconciledCamps: ConflictResolutionResult['reconciledCamps'];
@@ -847,7 +878,7 @@ ${JSON.stringify(params.hazards, null, 2)}
 LOGGED UNCERTAINTIES:
 ${JSON.stringify(params.uncertaintyLogs.slice(0, 10), null, 2)}`;
 
-      const res = await model.generateContent(prompt);
+      const res = await model.generateContent(prompt, { timeout: 30_000 });
       const parsed = JSON.parse(res.response.text()) as Omit<
         ShortageForecastResult,
         'inferenceSource' | 'latencyMs' | 'timestamp'

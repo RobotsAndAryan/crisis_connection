@@ -4,6 +4,7 @@ import {
   FirebaseConfigValues,
   FirebaseRuntimeState,
   loadStoredFirebaseConfig,
+  resolveFirebaseConfig,
   saveStoredFirebaseConfig,
 } from '../services/firebase';
 import { OnDeviceCapabilityStatus } from '../services/hybridAI';
@@ -32,15 +33,16 @@ export const FirebaseDiagnosticsModal: React.FC<FirebaseDiagnosticsModalProps> =
   onResetDemoData,
 }) => {
   const stored = loadStoredFirebaseConfig();
+  const activeCfg = resolveFirebaseConfig();
   const [form, setForm] = useState<FirebaseConfigValues>({
-    apiKey: stored?.apiKey || '',
-    authDomain: stored?.authDomain || '',
-    projectId: stored?.projectId || '',
-    storageBucket: stored?.storageBucket || '',
-    messagingSenderId: stored?.messagingSenderId || '',
-    appId: stored?.appId || '',
-    recaptchaSiteKey: stored?.recaptchaSiteKey || '',
-    appCheckDebugToken: stored?.appCheckDebugToken || 'true',
+    apiKey: activeCfg?.apiKey || '',
+    authDomain: activeCfg?.authDomain || '',
+    projectId: activeCfg?.projectId || '',
+    storageBucket: activeCfg?.storageBucket || '',
+    messagingSenderId: activeCfg?.messagingSenderId || '',
+    appId: activeCfg?.appId || '',
+    recaptchaSiteKey: activeCfg?.recaptchaSiteKey || '',
+    appCheckDebugToken: activeCfg?.appCheckDebugToken || 'true',
   });
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -73,7 +75,7 @@ export const FirebaseDiagnosticsModal: React.FC<FirebaseDiagnosticsModalProps> =
         authDomain: form.authDomain || `${form.projectId.trim()}.firebaseapp.com`,
         storageBucket: form.storageBucket || `${form.projectId.trim()}.firebasestorage.app`,
       });
-      await onReinitFirebase();
+      window.location.reload();
     } catch (err) {
       setFormError(
         err instanceof Error ? err.message : 'Unable to initialize Firebase with these values.'
@@ -226,12 +228,10 @@ export const FirebaseDiagnosticsModal: React.FC<FirebaseDiagnosticsModalProps> =
 
             {/* Firestore Persistence */}
             <div className="rounded-lg border border-hairline bg-recessed p-4">
-              <div className="font-medium text-ink-primary">Firestore offline persistence</div>
+              <div className="font-medium text-ink-primary">Firestore sync and field cache</div>
               <p className="mt-2 leading-relaxed text-ink-secondary">
-                Configured with{' '}
-                <code className="font-mono text-ink-primary">persistentLocalCache</code> and{' '}
-                <code className="font-mono text-ink-primary">persistentMultipleTabManager</code>{' '}
-                paired with the pre-departure snapshot in local storage.
+                Real-time Firestore sync runs on the primary Firebase instance while App Check is isolated to{' '}
+                <code className="font-mono text-ink-primary">crisis-ai</code>, paired with the offline departure snapshot in browser storage.
               </p>
               <button
                 onClick={onResetDemoData}

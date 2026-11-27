@@ -22,10 +22,22 @@ public struct HybridFieldResponse: Sendable {
 public final class HybridAiService: ObservableObject {
     @Published public private(set) var appleFoundationModelsReady: Bool = false
     @Published public private(set) var firebaseConfigured: Bool = false
-    @Published public private(set) var cloudModelName: String = "gemini-2.5-flash"
+    @Published public private(set) var cloudModelName: String = "gemini-3.5-flash-lite"
     @Published public private(set) var dangerWeight: Double = 0.45
 
     private var campsListener: ListenerRegistration?
+
+    private static func normalizeCloudModel(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty
+            || trimmed == "gemini-2.5-flash"
+            || trimmed == "gemini-2.5-flash-lite"
+            || trimmed == "gemini-2.0-flash"
+            || trimmed == "gemini-1.5-flash" {
+            return "gemini-3.5-flash-lite"
+        }
+        return trimmed
+    }
 
     public init() {
         firebaseConfigured = FirebaseApp.app() != nil
@@ -64,14 +76,14 @@ public final class HybridAiService: ObservableObject {
         do {
             let remoteConfig = RemoteConfig.remoteConfig()
             remoteConfig.setDefaults([
-                "cloud_model_name": "gemini-2.5-flash" as NSObject,
+                "cloud_model_name": "gemini-3.5-flash-lite" as NSObject,
                 "danger_weight": 0.45 as NSObject,
                 "mesh_base_cycle_sec": 15 as NSObject
             ])
             _ = try await remoteConfig.fetchAndActivate()
             let configuredModel = remoteConfig.configValue(forKey: "cloud_model_name").stringValue
             if !configuredModel.isEmpty {
-                cloudModelName = configuredModel
+                cloudModelName = Self.normalizeCloudModel(configuredModel)
             }
             let configuredWeight = remoteConfig.configValue(forKey: "danger_weight").numberValue.doubleValue
             if configuredWeight >= 0.1 && configuredWeight <= 1.5 {

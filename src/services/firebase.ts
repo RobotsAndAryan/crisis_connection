@@ -2,6 +2,7 @@ import { initializeApp, getApps, deleteApp, FirebaseApp } from 'firebase/app';
 import { getAI, GoogleAIBackend, AI } from 'firebase/ai';
 import {
   initializeAppCheck,
+  CustomProvider,
   ReCaptchaV3Provider,
   AppCheck,
 } from 'firebase/app-check';
@@ -36,8 +37,24 @@ export interface FirebaseConfigValues {
 
 const RUNTIME_CONFIG_STORAGE_KEY = 'crisis_connection_firebase_config_v1';
 
+export const DEFAULT_CLOUD_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+
+export function normalizeCloudModelName(raw?: string | null): string {
+  const trimmed = (raw ?? '').trim();
+  if (
+    !trimmed ||
+    trimmed === 'gemini-2.5-flash' ||
+    trimmed === 'gemini-2.5-flash-lite' ||
+    trimmed === 'gemini-2.0-flash' ||
+    trimmed === 'gemini-1.5-flash'
+  ) {
+    return DEFAULT_CLOUD_GEMINI_MODEL;
+  }
+  return trimmed;
+}
+
 export const DEFAULT_REMOTE_CONFIG: RemoteConfigParams = {
-  cloudModelName: import.meta.env.VITE_CLOUD_GEMINI_MODEL || 'gemini-2.5-flash',
+  cloudModelName: normalizeCloudModelName(import.meta.env.VITE_CLOUD_GEMINI_MODEL),
   defaultInferenceMode: 'prefer_on_device',
   dangerWeight: 0.45,
   meshBaseCycleSec: 15,
@@ -123,7 +140,7 @@ export function resolveFirebaseConfig(): FirebaseConfigValues | null {
       messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
       appId,
       recaptchaSiteKey: import.meta.env.VITE_RECAPTCHA_SITE_KEY || '',
-      appCheckDebugToken: import.meta.env.VITE_APP_CHECK_DEBUG_TOKEN || '',
+      appCheckDebugToken: import.meta.env.VITE_APP_CHECK_DEBUG_TOKEN || 'true',
     };
   }
 
@@ -217,25 +234,41 @@ export async function initFirebaseServices(
     }
 
     // 2. Dedicated FirebaseApp ('crisis-ai') for App Check + Firebase AI Logic (Cloud & Hybrid Gemini).
+    //    Firebase AI Logic requires a valid App Check token on cloud calls:
+    //    - In production, supply `VITE_RECAPTCHA_SITE_KEY` (reCAPTCHA v3).
+    //    - In dev/testing, `FIREBASE_APPCHECK_DEBUG_TOKEN` uses the browser's registered debug UUID
+    //      (or prints a new debug UUID to register in Firebase Console -> App Check) without loading
+    //      an invalid test reCAPTCHA iframe.
     const aiApp = initializeApp(appOptions, 'crisis-ai');
     let appCheck: AppCheck | null = null;
     let appCheckActive = false;
-    const debugTokenSetting = (config.appCheckDebugToken ?? '').trim();
-    const hasExplicitDebugUuid =
-      debugTokenSetting.length > 8 &&
-      debugTokenSetting !== 'true' &&
-      debugTokenSetting !== 'false';
+    const debugTokenSetting = (config.appCheckDebugToken ?? 'true').trim();
     const hasRecaptchaKey = Boolean(config.recaptchaSiteKey && config.recaptchaSiteKey.length > 10);
+    const useDebug = !hasRecaptchaKey && debugTokenSetting !== 'false' && debugTokenSetting !== '';
 
-    if (hasExplicitDebugUuid || hasRecaptchaKey) {
+    if (hasRecaptchaKey || useDebug) {
       try {
-        if (hasExplicitDebugUuid && typeof self !== 'undefined') {
-          (self as unknown as Record<string, unknown>).FIREBASE_APPCHECK_DEBUG_TOKEN =
-            debugTokenSetting;
+        if (useDebug && typeof self !== 'undefined') {
+          const globalObj = self as unknown as Record<string, unknown>;
+          if (debugTokenSetting !== 'true') {
+            globalObj.FIREBASE_APPCHECK_DEBUG_TOKEN = debugTokenSetting;
+          } else if (typeof globalObj.FIREBASE_APPCHECK_DEBUG_TOKEN !== 'string') {
+            globalObj.FIREBASE_APPCHECK_DEBUG_TOKEN = true;
+          }
         }
-        const siteKey = config.recaptchaSiteKey || '6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKhI';
+        const provider = hasRecaptchaKey
+          ? new ReCaptchaV3Provider(config.recaptchaSiteKey!)
+          : new CustomProvider({
+              getToken: () =>
+                Promise.reject(
+                  new Error(
+                    'Register the printed App Check debug token in Firebase Console or set VITE_RECAPTCHA_SITE_KEY.'
+                  )
+                ),
+            });
+
         appCheck = initializeAppCheck(aiApp, {
-          provider: new ReCaptchaV3Provider(siteKey),
+          provider,
           isTokenAutoRefreshEnabled: true,
         });
         appCheckActive = true;
@@ -271,8 +304,7 @@ export async function initFirebaseServices(
               : DEFAULT_REMOTE_CONFIG.defaultInferenceMode;
 
           const updated: RemoteConfigParams = {
-            cloudModelName:
-              getValue(rc, 'cloud_model_name').asString() || DEFAULT_REMOTE_CONFIG.cloudModelName,
+            cloudModelName: normalizeCloudModelName(getValue(rc, 'cloud_model_name').asString()),
             defaultInferenceMode: validMode,
             dangerWeight:
               getValue(rc, 'danger_weight').asNumber() || DEFAULT_REMOTE_CONFIG.dangerWeight,
@@ -303,7 +335,7 @@ export async function initFirebaseServices(
       user,
       appCheck,
       appCheckActive,
-      appCheckDebugMode: hasExplicitDebugUuid,
+      appCheckDebugMode: useDebug,
       remoteConfig,
       remoteParams: { ...DEFAULT_REMOTE_CONFIG },
       initError: null,

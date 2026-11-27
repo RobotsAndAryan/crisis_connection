@@ -46,10 +46,25 @@ class HybridAiRepository {
     private val remoteConfig by lazy { FirebaseRemoteConfig.getInstance() }
     private val auth by lazy { FirebaseAuth.getInstance() }
 
-    private var cloudModelName: String = "gemini-2.5-flash"
+    private var cloudModelName: String = "gemini-3.5-flash-lite"
 
     private val _dangerWeight = MutableStateFlow(0.45)
     val dangerWeight: StateFlow<Double> = _dangerWeight.asStateFlow()
+
+    private fun normalizeCloudModel(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        return if (
+            trimmed.isEmpty() ||
+            trimmed == "gemini-2.5-flash" ||
+            trimmed == "gemini-2.5-flash-lite" ||
+            trimmed == "gemini-2.0-flash" ||
+            trimmed == "gemini-1.5-flash"
+        ) {
+            "gemini-3.5-flash-lite"
+        } else {
+            trimmed
+        }
+    }
 
     suspend fun bootstrapCloudConfig() {
         if (!firebaseAvailable) return
@@ -57,14 +72,14 @@ class HybridAiRepository {
             ensureAuthenticated()
             remoteConfig.setDefaultsAsync(
                 mapOf(
-                    "cloud_model_name" to "gemini-2.5-flash",
+                    "cloud_model_name" to "gemini-3.5-flash-lite",
                     "danger_weight" to 0.45,
                     "mesh_base_cycle_sec" to 15L
                 )
             ).await()
             remoteConfig.fetchAndActivate().await()
             val remoteModel = remoteConfig.getString("cloud_model_name")
-            if (remoteModel.isNotBlank()) cloudModelName = remoteModel
+            if (remoteModel.isNotBlank()) cloudModelName = normalizeCloudModel(remoteModel)
             val remoteWeight = remoteConfig.getDouble("danger_weight")
             if (remoteWeight in 0.1..1.5) _dangerWeight.value = remoteWeight
         }

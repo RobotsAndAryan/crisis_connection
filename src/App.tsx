@@ -6,6 +6,14 @@
  * - Moments: (1) Sector Meridian topographic map with UTM ticks, relief contours, hatched hazard exclusion zones, dual-route comparison, and collision-free labels; (2) Cloud ward CCTV monitor paired with structured reconciliation diff.
  * - Signature: Calibrated 10-tick hairline UncertaintyMeter paired with monospace camp callsigns, Lamport versions, and 6-hour bed depletion history.
  */
+import {
+  deleteAlertFromFirestore,
+  mergeById,
+  pushCampToFirestore,
+  saveHazardToFirestore,
+  subscribeToFirestoreHazards,
+  updateAlertInFirestore,
+} from './services/liveSync';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { InferenceMode } from 'firebase/ai';
 import {
@@ -234,40 +242,46 @@ export function App() {
     }
   }, []);
 
-  // Real-time Firestore listener (active strictly in BASE_CAMP_ONLINE; detached in FIELD_OFFLINE)
+  // Real-time Firestore listeners (active strictly in BASE_CAMP_ONLINE; detached in FIELD_OFFLINE).
+  // Every collection merges updates, additions, AND deletions so all devices always show the latest state.
   useEffect(() => {
     if (!firebaseState.configured || operatingMode !== 'BASE_CAMP_ONLINE') return;
+    const seenAlertIds = new Set<string>();
+    const seenReportIds = new Set<string>();
+    const seenHazardIds = new Set<string>();
     const unsubCamps = subscribeToFirestoreCamps((docs) => {
       setCamps((prev) => mergeCloudCampsIntoLocal(prev, docs));
     });
     const unsubAlerts = subscribeToFirestoreAlerts((cloudAlerts) => {
-      setAlerts((prev) => {
-        const existingIds = new Set(prev.map((a) => a.id));
-        const fresh = cloudAlerts.filter((a) => !existingIds.has(a.id));
-        return fresh.length > 0 ? [...fresh, ...prev] : prev;
-      });
+      setAlerts((prev) => mergeById(prev, cloudAlerts, seenAlertIds, 'start'));
     });
     const unsubReports = subscribeToFirestoreReports((cloudReports) => {
-      setReports((prev) => {
-        const byId = new Map(prev.map((r) => [r.id, r]));
-        let changed = false;
-        for (const cr of cloudReports) {
-          if (!byId.has(cr.id)) {
-            byId.set(cr.id, cr);
-            changed = true;
-          }
-        }
-        return changed
-          ? Array.from(byId.values()).sort((a, b) => b.timestamp.localeCompare(a.timestamp))
-          : prev;
-      });
+      setReports((prev) =>
+        mergeById(prev, cloudReports, seenReportIds, 'start').sort((a, b) =>
+          b.timestamp.localeCompare(a.timestamp)
+        )
+      );
+    });
+    const unsubHazards = subscribeToFirestoreHazards((cloudHazards) => {
+      setHazards((prev) => mergeById(prev, cloudHazards, seenHazardIds, 'end'));
     });
     return () => {
       unsubCamps();
       unsubAlerts();
       unsubReports();
+      unsubHazards();
     };
   }, [firebaseState.configured, operatingMode]);
+
+  const dismissAlert = useCallback(
+    (id: string) => {
+      setAlerts((prev) => prev.map((a) => (a.id === id ? { ...a, acknowledged: true } : a)));
+      if (operatingMode === 'BASE_CAMP_ONLINE') {
+        void updateAlertInFirestore(id, { acknowledged: true });
+      }
+    },
+    [operatingMode]
+  );
 
   const refreshNano = useCallback(async () => {
     const st = await checkOnDeviceNanoStatus();
@@ -601,11 +615,8 @@ export function App() {
           restoredCamp: target,
         });
         if (operatingMode === 'BASE_CAMP_ONLINE') {
-          syncStateToFirestore({
-            camps: priorCamps,
-            alerts: alertsRef.current.filter((a) => a.id !== alertId),
-            uncertaintyLogs,
-          });
+          void pushCampToFirestore({ ...target, version: target.version + 4 });
+          void deleteAlertFromFirestore(alertId);
         }
         showToast(`Restored ${target.name} to prior status`);
       },
@@ -631,6 +642,9 @@ export function App() {
       cycleSec: adaptiveCycle.cycleSec,
       hazards: [newHz],
     });
+    if (operatingMode === 'BASE_CAMP_ONLINE') {
+      void saveHazardToFirestore(newHz);
+    }
     showToast('Added danger 8/10 hazard zone and recalculated safest route');
   };
 
@@ -764,6 +778,30 @@ export function App() {
       cycleSec: adaptiveCycle.cycleSec,
       reports: [newReport],
     });
+
+    // Apply the reported beds/status/safety to the camp immediately so every device sees it now
+    if (existingCamp) {
+      const now = newReport.timestamp;
+      const updatedCamp: AidCamp = {
+        ...existingCamp,
+        availableBeds: Math.max(0, Math.min(existingCamp.totalBeds, payload.reportedBeds)),
+        safetyLevel: payload.reportedSafety,
+        dangerLevel: Math.max(1, 11 - payload.reportedSafety),
+        status: payload.reportedStatus,
+        lastUpdated: now,
+        lastUpdatedBy: payload.workerName,
+        version: existingCamp.version + 1,
+      };
+      setCamps((prev) => prev.map((c) => (c.id === updatedCamp.id ? updatedCamp : c)));
+      transceiverRef.current?.broadcast({
+        type: 'MESH_GOSSIP_SYNC',
+        cycleSec: adaptiveCycle.cycleSec,
+        camps: campsRef.current.map((c) => (c.id === updatedCamp.id ? updatedCamp : c)),
+      });
+      if (operatingMode === 'BASE_CAMP_ONLINE') {
+        void pushCampToFirestore(updatedCamp);
+      }
+    }
 
     if (operatingMode === 'BASE_CAMP_ONLINE') {
       saveFieldReportToFirestore(newReport);
@@ -1030,9 +1068,7 @@ export function App() {
           protocols={INITIAL_PROTOCOLS}
           messages={messages}
           alerts={alerts}
-          onDismissAlert={(id) =>
-            setAlerts((prev) => prev.map((a) => (a.id === id ? { ...a, acknowledged: true } : a)))
-          }
+          onDismissAlert={dismissAlert}
           onSendMessage={handleSendFieldMessage}
           onSubmitFieldReport={handleSubmitFieldReport}
           onMarkCampDestroyed={handleMarkCampDestroyed}
@@ -1098,9 +1134,7 @@ export function App() {
         nanoStatus={nanoStatus}
         firebaseConfigured={firebaseState.configured}
         activeAlerts={alerts}
-        onDismissAlert={(id) =>
-          setAlerts((prev) => prev.map((a) => (a.id === id ? { ...a, acknowledged: true } : a)))
-        }
+        onDismissAlert={dismissAlert}
         onOpenDiagnostics={() => setDiagnosticsOpen(true)}
         onToggleDemoGuide={() => setDemoGuideOpen((v) => !v)}
         demoGuideOpen={demoGuideOpen}

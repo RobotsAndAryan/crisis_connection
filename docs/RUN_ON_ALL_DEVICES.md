@@ -86,7 +86,7 @@ If you create your own Firebase project from scratch in the [Firebase Console](h
    - If you enforce App Check on Firebase AI Logic: register your app under **Build -> App Check -> Apps**, generate a debug token in **Manage debug tokens**, and paste that UUID into **Setup -> App Check Debug Token** (or `.env` `VITE_APP_CHECK_DEBUG_TOKEN=<your-uuid>`).
 6. **Optional: Remote Config Keys:**
    - Under **Engage -> Remote Config**, you can add optional live parameters:
-     - `cloud_model_name` (`gemini-2.5-flash`)
+     - `cloud_model_name` (`gemini-3.5-flash-lite`)
      - `default_inference_mode` (`prefer_on_device`)
      - `danger_weight` (`0.45`)
      - `mesh_base_cycle_sec` (`15`)
@@ -168,4 +168,5 @@ You can build from the command line using the included Gradle Wrapper (`./gradle
 | Laptop and phone changes do not sync | Either device is set to **Offline**, or Anonymous Auth isn't enabled on custom Firebase project | Ensure both devices show **Base camp / Online**, and confirm **Authentication -> Sign-in method -> Anonymous** is enabled in Firebase Console |
 | Camera or Microphone blocked on `http://192.168.x.x` | Browsers restrict `getUserMedia` and Speech API to HTTPS or `localhost` | Open the HTTPS site (`https://crisis-connection.web.app`) when testing camera or voice on mobile |
 | Chrome **Nano 4** shows `Unavailable` | Using non-Chrome browser, mobile browser, or Prompt API flag disabled | Use Chrome Desktop v139+ with `chrome://flags/#prompt-api-for-gemini-nano-multimodal-input` enabled, or rely on automatic Cloud Gemini / offline fallback |
+| Cloud AI shows **`Local sandbox` / `Offline cache`** on a new browser or debug APK | Firebase AI Logic enforces App Check on cloud Gemini calls | Open browser DevTools Console (or Android `adb logcat | grep DebugAppCheckProvider`), copy the printed `Firebase App Check debug token: <uuid>`, and register it in **Firebase Console -> App Check -> Apps -> Manage debug tokens** (or set `VITE_RECAPTCHA_SITE_KEY` for public web traffic) |
 | iPhone says **"Untrusted Developer"** after Xcode install | Free Apple ID development certificate not yet trusted on device | Open iPhone **Settings -> General -> VPN & Device Management** -> select your Apple ID -> tap **Trust** |

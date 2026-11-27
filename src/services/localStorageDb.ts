@@ -280,7 +280,6 @@ export function subscribeToFirestoreAlerts(
     return onSnapshot(
       collection(db, 'emergencyAlerts'),
       (snap) => {
-        if (snap.empty) return;
         const list: EmergencyAlert[] = snap.docs
           .map((d) => {
             const raw = d.data() as Partial<EmergencyAlert>;
@@ -298,7 +297,7 @@ export function subscribeToFirestoreAlerts(
             } as EmergencyAlert;
           })
           .filter((a): a is EmergencyAlert => a !== null);
-        if (list.length > 0) onAlerts(list);
+        onAlerts(list);
       },
       (err) => {
         console.warn('[CrisisConnection] Firestore alerts listener warning:', err.message);
@@ -318,7 +317,6 @@ export function subscribeToFirestoreReports(
     return onSnapshot(
       collection(db, 'fieldReports'),
       (snap) => {
-        if (snap.empty) return;
         const list: FieldReport[] = snap.docs
           .map((d) => {
             const raw = d.data() as Partial<FieldReport>;
@@ -340,7 +338,7 @@ export function subscribeToFirestoreReports(
             } as FieldReport;
           })
           .filter((r): r is FieldReport => r !== null);
-        if (list.length > 0) onReports(list);
+        onReports(list);
       },
       (err) => {
         console.warn('[CrisisConnection] Firestore fieldReports listener warning:', err.message);
