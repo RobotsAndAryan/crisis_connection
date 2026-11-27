@@ -411,6 +411,16 @@ public struct ContentView: View {
                     }
                 }
 
+                Section("Sector map") {
+                    SectorMiniMapView(
+                        camps: camps,
+                        optimalRoute: rankedRoutes.first,
+                        selectedCampId: $selectedCampId,
+                        dangerWeight: service.dangerWeight
+                    )
+                    .listRowInsets(EdgeInsets(top: 8, leading: 10, bottom: 8, trailing: 10))
+                }
+
                 if let best = rankedRoutes.first {
                     Section("Best evacuation camp") {
                         VStack(alignment: .leading, spacing: 8) {

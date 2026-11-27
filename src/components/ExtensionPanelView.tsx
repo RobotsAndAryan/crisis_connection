@@ -30,6 +30,7 @@ import {
 } from '../types/crisis';
 import { BleConnectedPeer } from '../services/bleMeshClient';
 import { findBestCampRoutes } from '../services/pathfinding';
+import { TACTICAL_MAP_EDGES, TACTICAL_MAP_NODES } from '../data/seedData';
 import { FormattedText } from './FormattedText';
 
 type ExtensionTab = 'field' | 'camps';
@@ -83,11 +84,38 @@ interface SpeechRecognitionLike {
 
 const FULL_COMMAND_SITE_URL = 'https://crisis-connection.web.app';
 
-const statusMeta: Record<AidCamp['status'], { dot: string; label: string; tone: string }> = {
-  ACTIVE: { dot: 'bg-safe', label: 'Active', tone: 'text-safe' },
-  OVERCROWDED: { dot: 'bg-caution', label: 'Overcrowded', tone: 'text-caution' },
-  DAMAGED: { dot: 'bg-caution', label: 'Damaged', tone: 'text-caution' },
-  DESTROYED: { dot: 'bg-hazard', label: 'Destroyed', tone: 'text-hazard' },
+const statusMeta: Record<
+  AidCamp['status'],
+  { dot: string; label: string; tone: string; stroke: string; fill: string }
+> = {
+  ACTIVE: {
+    dot: 'bg-safe',
+    label: 'Active',
+    tone: 'text-safe',
+    stroke: '#4cc38a',
+    fill: '#14241c',
+  },
+  OVERCROWDED: {
+    dot: 'bg-caution',
+    label: 'Overcrowded',
+    tone: 'text-caution',
+    stroke: '#e2a43b',
+    fill: '#261e12',
+  },
+  DAMAGED: {
+    dot: 'bg-caution',
+    label: 'Damaged',
+    tone: 'text-caution',
+    stroke: '#e2a43b',
+    fill: '#291c12',
+  },
+  DESTROYED: {
+    dot: 'bg-hazard',
+    label: 'Destroyed',
+    tone: 'text-hazard',
+    stroke: '#e5484d',
+    fill: '#2b1416',
+  },
 };
 
 function cleanSourceLabel(source?: InferenceSourceLabel): { label: string; dot: string } | null {
@@ -141,6 +169,7 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const transcriptEndRef = useRef<HTMLDivElement>(null);
+  const campRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   const isOffline = operatingMode === 'FIELD_OFFLINE';
 
@@ -148,6 +177,35 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
     () => findBestCampRoutes(workerPos, camps, hazards, dangerWeight, 1),
     [workerPos, camps, hazards, dangerWeight]
   );
+
+  const mapNodeById = useMemo(
+    () => new Map(TACTICAL_MAP_NODES.map((n) => [n.id, n])),
+    []
+  );
+
+  const activeHazards = useMemo(() => hazards.filter((h) => h.active), [hazards]);
+
+  const safestRoutePolyline = useMemo(
+    () =>
+      routing.safestOptimalRoute
+        ? routing.safestOptimalRoute.points.map((p) => `${p.x},${p.y}`).join(' ')
+        : '',
+    [routing.safestOptimalRoute]
+  );
+
+  const mapOrderedCamps = useMemo(
+    () =>
+      [...camps].sort(
+        (a, b) => Number(a.id === selectedCampId) - Number(b.id === selectedCampId)
+      ),
+    [camps, selectedCampId]
+  );
+
+  const handleSelectCampFromMap = (campId: string) => {
+    setSelectedCampId(campId);
+    setConfirmDestroyId(null);
+    campRowRefs.current[campId]?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+  };
 
   const unackAlerts = useMemo(
     () => [
@@ -614,6 +672,292 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
 
         {tab === 'camps' && (
           <>
+            {/* Compact Sector Meridian Tactical Mini-Map */}
+            <section
+              aria-label="Sector Meridian tactical mini-map"
+              className="overflow-hidden rounded-xl border border-hairline bg-surface p-2"
+            >
+              <div className="mb-1.5 flex items-center justify-between px-1">
+                <h2 className="text-xs font-semibold text-ink-primary">Sector Meridian</h2>
+                <span className="tabular font-mono text-[10px] text-ink-muted">
+                  {activeHazards.length} {activeHazards.length === 1 ? 'hazard' : 'hazards'}
+                </span>
+              </div>
+              <div className="overflow-hidden rounded-lg border border-hairline bg-[#0e100f]">
+                <svg
+                  viewBox="0 0 1000 580"
+                  role="group"
+                  aria-label="Sector Meridian live tactical mini-map"
+                  className="block aspect-[1000/580] w-full select-none"
+                >
+                  <defs>
+                    <pattern id="extMiniGrid" width="80" height="80" patternUnits="userSpaceOnUse">
+                      <path
+                        d="M 80 0 L 0 0 0 80"
+                        fill="none"
+                        stroke="#ededeb"
+                        strokeOpacity="0.035"
+                        strokeWidth="1.5"
+                      />
+                    </pattern>
+                  </defs>
+
+                  <rect x="0" y="0" width="1000" height="580" fill="url(#extMiniGrid)" />
+
+                  {/* Canal Hydrography */}
+                  <path
+                    d="M 380,558 C 440,455 465,395 500,320 C 535,245 605,170 695,22"
+                    fill="none"
+                    stroke="#182e3b"
+                    strokeWidth="14"
+                    strokeLinecap="round"
+                  />
+
+                  {/* Road Network Corridors */}
+                  {TACTICAL_MAP_EDGES.map((edge) => {
+                    const a = mapNodeById.get(edge.from);
+                    const b = mapNodeById.get(edge.to);
+                    if (!a || !b) return null;
+                    const stroke =
+                      edge.roadCondition === 'COMPROMISED'
+                        ? '#843438'
+                        : edge.roadCondition === 'FLOODED'
+                          ? '#2e5d78'
+                          : edge.roadCondition === 'DEBRIS'
+                            ? '#806433'
+                            : '#3d413d';
+                    return (
+                      <line
+                        key={`${edge.from}-${edge.to}`}
+                        x1={a.coords.x}
+                        y1={a.coords.y}
+                        x2={b.coords.x}
+                        y2={b.coords.y}
+                        stroke={stroke}
+                        strokeWidth={edge.roadCondition === 'CLEAR' ? 4.5 : 4}
+                        strokeDasharray={edge.roadCondition === 'CLEAR' ? undefined : '10 8'}
+                        strokeLinecap="round"
+                      />
+                    );
+                  })}
+
+                  {/* Live Active Hazard Zones */}
+                  {activeHazards.map((hz) => (
+                    <g key={hz.id}>
+                      <title>{`${hz.name} (Danger ${hz.dangerLevel}/10)`}</title>
+                      <circle
+                        cx={hz.coords.x}
+                        cy={hz.coords.y}
+                        r={hz.radius}
+                        fill="#e5484d"
+                        fillOpacity="0.14"
+                        stroke="#e5484d"
+                        strokeOpacity="0.58"
+                        strokeWidth="2.5"
+                        strokeDasharray="10 7"
+                      />
+                      <line
+                        x1={hz.coords.x - 13}
+                        y1={hz.coords.y - 13}
+                        x2={hz.coords.x + 13}
+                        y2={hz.coords.y + 13}
+                        stroke="#e5484d"
+                        strokeWidth="4.5"
+                        strokeLinecap="round"
+                      />
+                      <line
+                        x1={hz.coords.x + 13}
+                        y1={hz.coords.y - 13}
+                        x2={hz.coords.x - 13}
+                        y2={hz.coords.y + 13}
+                        stroke="#e5484d"
+                        strokeWidth="4.5"
+                        strokeLinecap="round"
+                      />
+                    </g>
+                  ))}
+
+                  {/* Live Green Safest Evacuation Path */}
+                  {routing.safestOptimalRoute && safestRoutePolyline && (
+                    <g>
+                      <polyline
+                        points={safestRoutePolyline}
+                        fill="none"
+                        stroke="#4cc38a"
+                        strokeWidth="7"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                      {routing.safestOptimalRoute.points.slice(1, -1).map((pt, idx) => (
+                        <circle
+                          key={`route-wp-${idx}`}
+                          cx={pt.x}
+                          cy={pt.y}
+                          r={5.5}
+                          fill="#0e100f"
+                          stroke="#4cc38a"
+                          strokeWidth="3"
+                        />
+                      ))}
+                    </g>
+                  )}
+
+                  {/* Field Worker Pin */}
+                  <g>
+                    <title>{`Field unit (${workerPos.x}, ${workerPos.y})`}</title>
+                    <circle
+                      cx={workerPos.x}
+                      cy={workerPos.y}
+                      r={22}
+                      fill="#4ea1f3"
+                      fillOpacity="0.18"
+                      stroke="#4ea1f3"
+                      strokeOpacity="0.8"
+                      strokeWidth="2.5"
+                    />
+                    <circle
+                      cx={workerPos.x}
+                      cy={workerPos.y}
+                      r={10}
+                      fill="#4ea1f3"
+                      stroke="#ededeb"
+                      strokeWidth="3.5"
+                    />
+                  </g>
+
+                  {/* Clickable Live Aid Camps */}
+                  {mapOrderedCamps.map((camp) => {
+                    const meta = statusMeta[camp.status];
+                    const isSelected = selectedCampId === camp.id;
+                    const isRecommended = routing.safestOptimalRoute?.campId === camp.id;
+                    const isDestroyed = camp.status === 'DESTROYED';
+                    const labelText = isDestroyed
+                      ? `${camp.code} OUT`
+                      : `${camp.code} · ${camp.availableBeds}b`;
+                    const pillW = Math.max(156, Math.round(labelText.length * 14.5 + 24));
+                    const pillH = 38;
+                    const labelBelow = camp.coords.y > 400;
+                    const anchorX = camp.id === 'camp-east' ? camp.coords.x + 30 : camp.coords.x;
+                    const pillX = Math.max(16, Math.min(984 - pillW, anchorX - pillW / 2));
+                    const pillY = labelBelow ? camp.coords.y + 30 : camp.coords.y - 30 - pillH;
+
+                    return (
+                      <g
+                        key={camp.id}
+                        role="button"
+                        tabIndex={0}
+                        aria-pressed={isSelected}
+                        aria-label={`${camp.name} (${camp.code}), ${
+                          isDestroyed
+                            ? 'Destroyed'
+                            : `${camp.availableBeds} open beds, ${meta.label.toLowerCase()}`
+                        }`}
+                        onClick={() => handleSelectCampFromMap(camp.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            handleSelectCampFromMap(camp.id);
+                          }
+                        }}
+                        className="cursor-pointer"
+                      >
+                        <circle cx={camp.coords.x} cy={camp.coords.y} r={44} fill="transparent" />
+
+                        {isRecommended && !isSelected && (
+                          <circle
+                            cx={camp.coords.x}
+                            cy={camp.coords.y}
+                            r={24}
+                            fill="none"
+                            stroke="#4cc38a"
+                            strokeOpacity="0.65"
+                            strokeWidth="3"
+                          />
+                        )}
+
+                        {isSelected && (
+                          <circle
+                            cx={camp.coords.x}
+                            cy={camp.coords.y}
+                            r={26}
+                            fill="none"
+                            stroke="#4ea1f3"
+                            strokeWidth="4"
+                          />
+                        )}
+
+                        {isDestroyed ? (
+                          <>
+                            <circle
+                              cx={camp.coords.x}
+                              cy={camp.coords.y}
+                              r={17}
+                              fill={meta.fill}
+                              stroke={meta.stroke}
+                              strokeWidth="3.5"
+                            />
+                            <line
+                              x1={camp.coords.x - 8}
+                              y1={camp.coords.y - 8}
+                              x2={camp.coords.x + 8}
+                              y2={camp.coords.y + 8}
+                              stroke="#e5484d"
+                              strokeWidth="4.5"
+                              strokeLinecap="round"
+                            />
+                            <line
+                              x1={camp.coords.x + 8}
+                              y1={camp.coords.y - 8}
+                              x2={camp.coords.x - 8}
+                              y2={camp.coords.y + 8}
+                              stroke="#e5484d"
+                              strokeWidth="4.5"
+                              strokeLinecap="round"
+                            />
+                          </>
+                        ) : (
+                          <>
+                            <circle
+                              cx={camp.coords.x}
+                              cy={camp.coords.y}
+                              r={16}
+                              fill={meta.fill}
+                              stroke={meta.stroke}
+                              strokeWidth="4.5"
+                            />
+                            <circle cx={camp.coords.x} cy={camp.coords.y} r={6} fill={meta.stroke} />
+                          </>
+                        )}
+
+                        <rect
+                          x={pillX}
+                          y={pillY}
+                          width={pillW}
+                          height={pillH}
+                          rx="8"
+                          fill="#141514"
+                          fillOpacity="0.94"
+                          stroke={isSelected ? '#4ea1f3' : isRecommended ? '#4cc38a' : '#323532'}
+                          strokeWidth={isSelected ? 2.5 : 1.75}
+                        />
+                        <text
+                          x={pillX + pillW / 2}
+                          y={pillY + 27}
+                          fill={isDestroyed ? '#f3a6a8' : '#ededeb'}
+                          fontSize="23"
+                          fontWeight="600"
+                          fontFamily="'IBM Plex Mono', monospace"
+                          textAnchor="middle"
+                        >
+                          {labelText}
+                        </text>
+                      </g>
+                    );
+                  })}
+                </svg>
+              </div>
+            </section>
+
             {/* Connected BLE Mesh Peers Strip (shown only when paired) */}
             {blePeers.length > 0 && (
               <section className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-safe/30 bg-surface px-3 py-2 text-xs">
@@ -678,7 +1022,13 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
                   const selected = selectedCampId === camp.id;
                   const meta = statusMeta[camp.status];
                   return (
-                    <div key={camp.id} className={selected ? 'bg-raised/60' : ''}>
+                    <div
+                      key={camp.id}
+                      ref={(el) => {
+                        campRowRefs.current[camp.id] = el;
+                      }}
+                      className={selected ? 'bg-raised/60' : ''}
+                    >
                       <button
                         onClick={() => {
                           setSelectedCampId(camp.id);

@@ -85,6 +85,7 @@ import com.crisisconnection.android.data.CrisisSeedData
 import com.crisisconnection.android.theme.CrisisConnectionTheme
 import com.crisisconnection.android.theme.LocalCrisisColors
 import com.crisisconnection.android.ui.CampStatusIndicator
+import com.crisisconnection.android.ui.SectorMiniMapCard
 import kotlinx.coroutines.launch
 
 private enum class AndroidTab(val label: String, val icon: ImageVector) {
@@ -432,6 +433,8 @@ fun CrisisConnectionAndroidApp(
                         camps = camps,
                         optimalRoute = optimalRoute,
                         selectedCamp = selectedCamp,
+                        dangerWeight = dangerWeight,
+                        useRail = useRail,
                         packCached = packCached,
                         packing = packing,
                         bleStatus = bleStatus,
@@ -639,10 +642,74 @@ private fun BleMeshStatusPill(
 }
 
 @Composable
+private fun BestEvacuationCampCard(
+    best: RankedCampRoute,
+    onSelect: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val semantic = LocalCrisisColors.current
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = MaterialTheme.shapes.large,
+        border = BorderStroke(1.dp, semantic.hairline),
+        modifier = modifier
+            .fillMaxWidth()
+            .clickable(onClick = onSelect)
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Best evacuation camp",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "${best.etaMinutes} min",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = semantic.safe
+                )
+            }
+            Text(
+                text = best.camp.name,
+                style = MaterialTheme.typography.titleMedium
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "${best.distanceKm} km",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "${best.camp.availableBeds} open beds",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = semantic.safe
+                )
+                Text(
+                    text = "Safety ${best.camp.safetyLevel}/10",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun CampsScreen(
     camps: List<AidCampRecord>,
     optimalRoute: RankedCampRoute?,
     selectedCamp: AidCampRecord,
+    dangerWeight: Double,
+    useRail: Boolean,
     packCached: Boolean,
     packing: Boolean,
     bleStatus: BleMeshStatus,
@@ -672,59 +739,46 @@ private fun CampsScreen(
             )
         }
 
-        // Best Evacuation Camp Card
-        optimalRoute?.let { best ->
+        // Sector Meridian mini-map alongside (tablet) or right above (phone) Best Evacuation Camp card
+        if (useRail && optimalRoute != null) {
             item {
-                Surface(
-                    color = MaterialTheme.colorScheme.surface,
-                    shape = MaterialTheme.shapes.large,
-                    border = BorderStroke(1.dp, semantic.hairline),
-                    modifier = Modifier.fillMaxWidth()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.Top
                 ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = "Best evacuation camp",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = "${best.etaMinutes} min",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = semantic.safe
-                            )
-                        }
-                        Text(
-                            text = best.camp.name,
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = "${best.distanceKm} km",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = "${best.camp.availableBeds} open beds",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = semantic.safe
-                            )
-                            Text(
-                                text = "Safety ${best.camp.safetyLevel}/10",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
+                    SectorMiniMapCard(
+                        camps = camps,
+                        optimalRoute = optimalRoute,
+                        selectedCampId = selectedCamp.id,
+                        dangerWeight = dangerWeight,
+                        onSelectCamp = onSelectCamp,
+                        modifier = Modifier.weight(1.35f)
+                    )
+                    BestEvacuationCampCard(
+                        best = optimalRoute,
+                        onSelect = { onSelectCamp(optimalRoute.camp.id) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        } else {
+            item {
+                SectorMiniMapCard(
+                    camps = camps,
+                    optimalRoute = optimalRoute,
+                    selectedCampId = selectedCamp.id,
+                    dangerWeight = dangerWeight,
+                    onSelectCamp = onSelectCamp
+                )
+            }
+
+            optimalRoute?.let { best ->
+                item {
+                    BestEvacuationCampCard(
+                        best = best,
+                        onSelect = { onSelectCamp(best.camp.id) }
+                    )
                 }
             }
         }

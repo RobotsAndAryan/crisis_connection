@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import XCTest
 @testable import CrisisConnectionCore
@@ -400,5 +401,44 @@ final class SafePathRouterTests: XCTestCase {
             XCTAssertEqual(response.sourceLabel, "On-device · Apple Intelligence")
             XCTAssertTrue(response.ranOnDevice)
         }
+    }
+
+    func testSectorMiniMapGeometryAndSafestCorridorDetoursAroundHazards() {
+        XCTAssertEqual(SectorMeridianMapData.mapWidth, 1000.0)
+        XCTAssertEqual(SectorMeridianMapData.mapHeight, 580.0)
+        XCTAssertEqual(SectorMeridianMapData.workerPoint, SectorMapPoint(x: 450.0, y: 265.0))
+        XCTAssertEqual(SectorMeridianMapData.roadNodes.count, 13)
+        XCTAssertEqual(SectorMeridianMapData.roadEdges.count, 19)
+        XCTAssertEqual(SectorMeridianMapData.defaultHazards.count, 3)
+
+        // Exact coordinate scaling into view space
+        let scaledWorker = SectorMeridianMapData.scaledPoint(
+            x: 450.0,
+            y: 265.0,
+            width: CGFloat(500.0),
+            height: CGFloat(290.0)
+        )
+        XCTAssertEqual(Double(scaledWorker.x), 225.0, accuracy: 0.001)
+        XCTAssertEqual(Double(scaledWorker.y), 132.5, accuracy: 0.001)
+
+        // Direct clear corridor to camp-north
+        let northIds = SectorMeridianMapData.safestCorridorNodeIds(toCampId: "camp-north", dangerWeight: 0.45)
+        XCTAssertEqual(northIds, ["j-center", "camp-north"])
+
+        // East route must take North Bypass around Collapsed Hwy-4 Overpass (j-east-direct)
+        let eastIds = SectorMeridianMapData.safestCorridorNodeIds(toCampId: "camp-east", dangerWeight: 0.45)
+        XCTAssertEqual(eastIds, ["j-center", "camp-north", "j-north-east", "camp-east"])
+        XCTAssertFalse(eastIds.contains("j-east-direct"))
+
+        // West route must detour via West Ridge Rd around Flash Flood Canal Crossing (j-canal)
+        let westIds = SectorMeridianMapData.safestCorridorNodeIds(toCampId: "camp-west", dangerWeight: 0.45)
+        XCTAssertEqual(westIds, ["j-center", "j-west-mid", "camp-west"])
+        XCTAssertFalse(westIds.contains("j-canal"))
+
+        // South route must avoid both Canal Crossing flood (j-canal) and Gas Leak spur (j-south-east)
+        let southIds = SectorMeridianMapData.safestCorridorNodeIds(toCampId: "camp-south", dangerWeight: 0.45)
+        XCTAssertEqual(southIds, ["j-center", "j-west-mid", "camp-west", "j-south-west", "camp-south"])
+        XCTAssertFalse(southIds.contains("j-canal"))
+        XCTAssertFalse(southIds.contains("j-south-east"))
     }
 }
