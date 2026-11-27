@@ -73,24 +73,29 @@ public final class HybridAiService: ObservableObject {
         guard firebaseConfigured else { return }
 
         _ = await ensureAuthenticated()
-        do {
-            let remoteConfig = RemoteConfig.remoteConfig()
-            remoteConfig.setDefaults([
-                "cloud_model_name": "gemini-3.5-flash-lite" as NSObject,
-                "danger_weight": 0.45 as NSObject,
-                "mesh_base_cycle_sec": 15 as NSObject
-            ])
-            _ = try await remoteConfig.fetchAndActivate()
-            let configuredModel = remoteConfig.configValue(forKey: "cloud_model_name").stringValue
-            if !configuredModel.isEmpty {
-                cloudModelName = Self.normalizeCloudModel(configuredModel)
+
+        // Fetch Remote Config asynchronously so live Firestore sync starts immediately without blocking.
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let remoteConfig = RemoteConfig.remoteConfig()
+                remoteConfig.setDefaults([
+                    "cloud_model_name": "gemini-3.5-flash-lite" as NSObject,
+                    "danger_weight": 0.45 as NSObject,
+                    "mesh_base_cycle_sec": 15 as NSObject
+                ])
+                _ = try await remoteConfig.fetchAndActivate()
+                let configuredModel = remoteConfig.configValue(forKey: "cloud_model_name").stringValue
+                if !configuredModel.isEmpty {
+                    self.cloudModelName = Self.normalizeCloudModel(configuredModel)
+                }
+                let configuredWeight = remoteConfig.configValue(forKey: "danger_weight").numberValue.doubleValue
+                if configuredWeight >= 0.1 && configuredWeight <= 1.5 {
+                    self.dangerWeight = configuredWeight
+                }
+            } catch {
+                // Offline or sandbox: keep resilient local defaults
             }
-            let configuredWeight = remoteConfig.configValue(forKey: "danger_weight").numberValue.doubleValue
-            if configuredWeight >= 0.1 && configuredWeight <= 1.5 {
-                dangerWeight = configuredWeight
-            }
-        } catch {
-            // Offline or sandbox: keep resilient local defaults
         }
     }
 
@@ -283,7 +288,9 @@ public final class HybridAiService: ObservableObject {
         guard await ensureAuthenticated() else { return }
         let firestore = Firestore.firestore()
         let nowIso = ISO8601DateFormatter().string(from: Date())
-        let payload = campDocumentDictionary(camp, nowIso: nowIso, updatedBy: "iOS Field Unit (Undo)")
+        var restored = camp
+        restored.version += 4
+        let payload = campDocumentDictionary(restored, nowIso: nowIso, updatedBy: "iOS Field Unit (Undo)")
         firestore.collection("aidCamps").document(camp.id).setData(payload, merge: true) { _ in }
     }
 

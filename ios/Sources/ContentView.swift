@@ -1,10 +1,20 @@
 import SwiftUI
 
+/// Unambiguous alias so host Xcode App targets never collide with Xcode's boilerplate `ContentView.swift`.
+public typealias CrisisConnectionRootView = ContentView
+
+private enum CrisisTab: Hashable {
+    case camps
+    case fieldAi
+    case protocols
+}
+
 public struct ContentView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @StateObject private var service = HybridAiService()
+    @State private var selectedTab: CrisisTab = .camps
     @State private var camps: [AidCampRecord] = CrisisSeedData.initialCamps
     @State private var selectedCampId: String = "camp-east"
     @State private var offlineMode: Bool = false
@@ -33,20 +43,25 @@ public struct ContentView: View {
     }
 
     public var body: some View {
-        TabView {
-            Tab("Camps", systemImage: "map") {
-                campsTab
-            }
+        TabView(selection: $selectedTab) {
+            campsTab
+                .tabItem {
+                    Label("Camps", systemImage: "map")
+                }
+                .tag(CrisisTab.camps)
 
-            Tab("Field AI", systemImage: "bubble.left.and.text.bubble.right") {
-                fieldAiTab
-            }
+            fieldAiTab
+                .tabItem {
+                    Label("Field AI", systemImage: "bubble.left.and.text.bubble.right")
+                }
+                .tag(CrisisTab.fieldAi)
 
-            Tab("Protocols", systemImage: "cross.case") {
-                protocolsTab
-            }
+            protocolsTab
+                .tabItem {
+                    Label("Protocols", systemImage: "cross.case")
+                }
+                .tag(CrisisTab.protocols)
         }
-        .tabViewStyle(.sidebarAdaptable)
         .tint(offlineMode ? CrisisPalette.caution(colorScheme) : CrisisPalette.accent(colorScheme))
         .task {
             await service.bootstrapFirebaseConfig()
@@ -236,6 +251,7 @@ public struct ContentView: View {
             }
             #if os(iOS)
             .listStyle(.insetGrouped)
+            .navigationBarTitleDisplayMode(.inline)
             #else
             .listStyle(.inset)
             #endif
@@ -346,6 +362,7 @@ public struct ContentView: View {
             }
             #if os(iOS)
             .listStyle(.insetGrouped)
+            .navigationBarTitleDisplayMode(.inline)
             #else
             .listStyle(.inset)
             #endif
@@ -426,6 +443,7 @@ public struct ContentView: View {
             }
             #if os(iOS)
             .listStyle(.insetGrouped)
+            .navigationBarTitleDisplayMode(.inline)
             #else
             .listStyle(.inset)
             #endif
