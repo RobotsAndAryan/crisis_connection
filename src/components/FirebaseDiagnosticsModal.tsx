@@ -349,7 +349,12 @@ export const FirebaseDiagnosticsModal: React.FC<FirebaseDiagnosticsModalProps> =
                         </span>
                       )}
                     </div>
-                    <InferenceBadge source={t.actualSource} latencyMs={t.latencyMs} compact />
+                    <InferenceBadge
+                      source={t.actualSource}
+                      latencyMs={t.latencyMs}
+                      fallbackReason={t.fallbackReason}
+                      compact
+                    />
                   </div>
                 ))}
               </div>

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertOctagonIcon,
+  BluetoothIcon,
   CheckIcon,
   ChevronDownIcon,
   ChevronUpIcon,
@@ -27,6 +28,7 @@ import {
   InferenceSourceLabel,
   OperatingMode,
 } from '../types/crisis';
+import { BleConnectedPeer } from '../services/bleMeshClient';
 import { findBestCampRoutes } from '../services/pathfinding';
 import { FormattedText } from './FormattedText';
 
@@ -56,6 +58,12 @@ interface ExtensionPanelViewProps {
   onMarkCampDestroyed: (campId: string) => void;
   onOpenSetup: () => void;
   firebaseConfigured: boolean;
+  bleSupported: boolean;
+  bleConnecting: boolean;
+  blePeers: BleConnectedPeer[];
+  bleLastError: string | null;
+  onConnectBlePeer: () => void;
+  onDisconnectBlePeer: (peerId: string) => void;
 }
 
 interface SpeechRecognitionEventLike {
@@ -84,9 +92,9 @@ const statusMeta: Record<AidCamp['status'], { dot: string; label: string; tone: 
 
 function cleanSourceLabel(source?: InferenceSourceLabel): { label: string; dot: string } | null {
   if (!source) return null;
-  if (source === 'ON_DEVICE') return { label: 'On-device', dot: 'bg-safe' };
-  if (source === 'IN_CLOUD') return { label: 'Cloud', dot: 'bg-accent' };
-  return { label: 'Offline cache', dot: 'bg-caution' };
+  if (source === 'ON_DEVICE') return { label: 'On-device · Nano 4', dot: 'bg-safe' };
+  if (source === 'IN_CLOUD') return { label: 'Cloud · Gemini', dot: 'bg-accent' };
+  return { label: 'Offline rules', dot: 'bg-caution' };
 }
 
 export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
@@ -109,6 +117,12 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
   onMarkCampDestroyed,
   onOpenSetup,
   firebaseConfigured,
+  bleSupported,
+  bleConnecting,
+  blePeers,
+  bleLastError,
+  onConnectBlePeer,
+  onDisconnectBlePeer,
 }) => {
   const [tab, setTab] = useState<ExtensionTab>('field');
   const [input, setInput] = useState('');
@@ -238,7 +252,7 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
 
   return (
     <div className="flex min-h-screen flex-col bg-canvas text-ink-primary">
-      {/* Compact Extension Header — Zero Website/Demo Clutter */}
+      {/* Compact Extension Header: Zero Website/Demo Clutter */}
       <header
         className={`sticky top-0 z-40 border-b backdrop-blur-sm transition-colors duration-150 ${
           isOffline ? 'border-caution/45 bg-[#191713]/95' : 'border-hairline bg-surface/95'
@@ -283,16 +297,16 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <div
               role="group"
               aria-label="Operating mode"
-              className="flex h-8 items-center rounded-lg border border-hairline bg-recessed p-0.5"
+              className="flex h-8 shrink-0 items-center rounded-lg border border-hairline bg-recessed p-0.5"
             >
               <button
                 aria-pressed={!isOffline}
                 onClick={() => onToggleMode('BASE_CAMP_ONLINE')}
-                className={`flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors ${
+                className={`flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium transition-colors ${
                   !isOffline ? 'bg-raised text-ink-primary' : 'text-ink-muted hover:text-ink-secondary'
                 }`}
               >
@@ -302,7 +316,7 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
               <button
                 aria-pressed={isOffline}
                 onClick={() => onToggleMode('FIELD_OFFLINE')}
-                className={`flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors ${
+                className={`flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium transition-colors ${
                   isOffline
                     ? 'bg-caution-dim text-ink-primary'
                     : 'text-ink-muted hover:text-ink-secondary'
@@ -314,9 +328,40 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
             </div>
 
             <button
+              onClick={onConnectBlePeer}
+              disabled={bleConnecting || !bleSupported}
+              title={
+                !bleSupported
+                  ? 'Web Bluetooth requires Chrome, Brave, or Edge'
+                  : bleLastError
+                    ? `Pair BLE phone peer (${bleLastError})`
+                    : blePeers.length > 0
+                      ? `BLE mesh active with ${blePeers.map((p) => p.callsign).join(', ')}. Click to pair another phone.`
+                      : 'Pair a nearby Android or iOS phone over BLE mesh (works online and offline)'
+              }
+              className={`flex h-8 shrink-0 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors disabled:opacity-50 ${
+                blePeers.length > 0
+                  ? 'border-safe/40 bg-safe-dim/55 text-ink-primary hover:bg-safe-dim/75'
+                  : 'border-control bg-raised text-ink-secondary hover:bg-raised-hover hover:text-ink-primary'
+              }`}
+            >
+              <BluetoothIcon
+                size={13}
+                className={blePeers.length > 0 ? 'text-safe' : 'text-ink-muted'}
+              />
+              <span className="tabular font-mono text-[11px]">
+                {bleConnecting
+                  ? 'Pairing...'
+                  : blePeers.length > 0
+                    ? `BLE ${blePeers.length}`
+                    : 'Pair BLE'}
+              </span>
+            </button>
+
+            <button
               onClick={onDownloadFieldPack}
               disabled={downloadingPack}
-              className="btn-primary flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-medium disabled:opacity-60"
+              className="btn-primary flex h-8 min-w-0 flex-1 items-center justify-center gap-1 rounded-lg px-2 text-xs font-medium disabled:opacity-60"
             >
               {snapshot && !downloadingPack ? <CheckIcon size={13} /> : <DownloadIcon size={13} />}
               <span className="truncate">
@@ -423,9 +468,16 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
                           <div className="whitespace-pre-line">{msg.text}</div>
                         )}
                         {src && (
-                          <div className="mt-2 flex items-center gap-1.5 border-t border-hairline pt-1.5 text-[11px] text-ink-muted">
-                            <span className={`h-1.5 w-1.5 rounded-full ${src.dot}`} />
-                            <span>{src.label}</span>
+                          <div className="mt-2 border-t border-hairline pt-1.5 text-[11px] text-ink-muted">
+                            <div className="flex items-center gap-1.5">
+                              <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${src.dot}`} />
+                              <span className="font-medium text-ink-secondary">{src.label}</span>
+                            </div>
+                            {msg.inferenceSource === 'LOCAL_FALLBACK_ENGINE' && msg.fallbackReason && (
+                              <div className="mt-0.5 text-[10px] leading-snug text-ink-muted">
+                                {msg.fallbackReason}
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>
@@ -562,6 +614,30 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
 
         {tab === 'camps' && (
           <>
+            {/* Connected BLE Mesh Peers Strip (shown only when paired) */}
+            {blePeers.length > 0 && (
+              <section className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-safe/30 bg-surface px-3 py-2 text-xs">
+                <div className="flex min-w-0 items-center gap-2">
+                  <BluetoothIcon size={13} className="shrink-0 text-safe" />
+                  <span className="truncate font-mono text-[11px] text-ink-primary">
+                    BLE mesh: {blePeers.map((p) => p.callsign).join(', ')}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {blePeers.map((peer) => (
+                    <button
+                      key={peer.id}
+                      onClick={() => onDisconnectBlePeer(peer.id)}
+                      title={`Disconnect ${peer.callsign}`}
+                      className="rounded border border-hairline bg-recessed px-1.5 py-0.5 font-mono text-[10px] text-ink-muted hover:text-ink-primary"
+                    >
+                      Drop {peer.callsign}
+                    </button>
+                  ))}
+                </div>
+              </section>
+            )}
+
             {/* Best Evacuation Route Summary */}
             <section className="rounded-xl border border-hairline bg-surface p-3.5">
               <div className="text-[11px] font-medium text-ink-muted">Best evacuation camp</div>

@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   BatteryIcon,
+  BluetoothIcon,
   ClockIcon,
   ExternalLinkIcon,
   RefreshIcon,
@@ -8,6 +9,7 @@ import {
   ZapIcon,
 } from './icons';
 import { AidCamp, MeshPeer, MeshSyncEvent, OperatingMode } from '../types/crisis';
+import { BleConnectedPeer } from '../services/bleMeshClient';
 import { AdaptiveCycleResult } from '../services/meshSync';
 import { UncertaintyMeter } from './UncertaintyMeter';
 
@@ -21,6 +23,12 @@ interface LocalMeshViewProps {
   camps: AidCamp[];
   onTriggerManualGossip: () => void;
   onSimulateIncomingPeerReport: () => void;
+  bleSupported: boolean;
+  bleConnecting: boolean;
+  blePeers: BleConnectedPeer[];
+  bleLastError: string | null;
+  onConnectBlePeer: () => void;
+  onDisconnectBlePeer: (peerId: string) => void;
 }
 
 const regimeMeta: Record<
@@ -43,6 +51,12 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
   camps,
   onTriggerManualGossip,
   onSimulateIncomingPeerReport,
+  bleSupported,
+  bleConnecting,
+  blePeers,
+  bleLastError,
+  onConnectBlePeer,
+  onDisconnectBlePeer,
 }) => {
   const regime = regimeMeta[adaptiveCycle.regime];
 
@@ -111,7 +125,62 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
               <ExternalLinkIcon size={14} className="text-ink-muted" />
               <span>Open 2nd handset tab</span>
             </button>
+            <button
+              onClick={onConnectBlePeer}
+              disabled={bleConnecting || !bleSupported}
+              className={`flex h-10 w-full items-center justify-center gap-1.5 rounded-lg border px-3.5 text-xs font-medium transition-colors disabled:opacity-50 sm:h-9 sm:w-auto ${
+                blePeers.length > 0
+                  ? 'border-safe/40 bg-safe-dim/55 text-ink-primary hover:bg-safe-dim/75'
+                  : 'border-control bg-raised text-ink-secondary hover:bg-raised-hover hover:text-ink-primary'
+              }`}
+              title={
+                !bleSupported
+                  ? 'Web Bluetooth is unavailable in this browser (use Chrome, Brave, or Edge)'
+                  : 'Pair a nearby Android or iOS handset running Crisis Connection BLE Mesh'
+              }
+            >
+              <BluetoothIcon
+                size={14}
+                className={blePeers.length > 0 ? 'text-safe' : 'text-ink-muted'}
+              />
+              <span>
+                {bleConnecting
+                  ? 'Pairing BLE...'
+                  : blePeers.length > 0
+                    ? `Pair BLE (${blePeers.length} paired)`
+                    : 'Pair BLE'}
+              </span>
+            </button>
           </div>
+          {bleLastError && (
+            <p className="mt-2 text-[11px] text-caution">{bleLastError}</p>
+          )}
+          {blePeers.length > 0 && (
+            <div className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-hairline pt-2.5 text-xs">
+              <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-safe">
+                <span className="h-1.5 w-1.5 rounded-full bg-safe" />
+                BLE mesh active ({blePeers.length})
+              </span>
+              {blePeers.map((bp) => (
+                <span
+                  key={bp.id}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-hairline bg-recessed px-2 py-0.5 font-mono text-[11px] text-ink-secondary"
+                >
+                  <span>{bp.callsign}</span>
+                  <span className="text-ink-muted">
+                    rx {bp.packetsReceived} / tx {bp.packetsSent}
+                  </span>
+                  <button
+                    onClick={() => onDisconnectBlePeer(bp.id)}
+                    className="text-ink-muted hover:text-ink-primary"
+                    title={`Disconnect ${bp.callsign}`}
+                  >
+                    x
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
         </section>
 
         {/* Peer Topology Schematic */}
@@ -122,6 +191,7 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
               <span className="tabular font-mono text-[11px] text-ink-muted">
                 {peers.length + 1} nodes ·{' '}
                 {operatingMode === 'FIELD_OFFLINE' ? 'No cloud uplink' : 'Cloud and mesh'}
+                {blePeers.length > 0 ? ` · BLE ${blePeers.length}` : ''}
               </span>
             </div>
             <span className="font-mono text-[11px] text-ink-secondary">
@@ -160,7 +230,8 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
                 const pt = positions[idx % positions.length];
                 const midX = (340 + pt.x) / 2;
                 const midY = (150 + pt.y) / 2;
-                const linkColor = peer.isLiveTab ? '#4cc38a' : '#4ea1f3';
+                const isLive = Boolean(peer.isLiveTab || peer.isBlePeer);
+                const linkColor = isLive ? '#4cc38a' : '#4ea1f3';
 
                 return (
                   <g key={peer.id}>
@@ -170,8 +241,8 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
                       x2={pt.x}
                       y2={pt.y}
                       stroke={linkColor}
-                      strokeOpacity={peer.isLiveTab ? 0.75 : 0.45}
-                      strokeWidth={peer.isLiveTab ? 2 : 1.5}
+                      strokeOpacity={isLive ? 0.75 : 0.45}
+                      strokeWidth={isLive ? 2 : 1.5}
                       strokeDasharray="5 4"
                     />
                     <rect
@@ -191,7 +262,7 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
                       fontFamily="'IBM Plex Mono', monospace"
                       textAnchor="middle"
                     >
-                      {peer.signalStrength}% RSSI
+                      {peer.isBlePeer ? 'BLE GATT' : `${peer.signalStrength}% RSSI`}
                     </text>
 
                     <rect
@@ -201,7 +272,7 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
                       height="52"
                       rx="6"
                       fill="#171817"
-                      stroke={peer.isLiveTab ? '#4cc38a' : '#353835'}
+                      stroke={isLive ? '#4cc38a' : '#353835'}
                       strokeWidth="1.5"
                     />
                     <text
@@ -222,7 +293,7 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
                       fontSize="9.5"
                       textAnchor="middle"
                     >
-                      {peer.isLiveTab ? 'Live tab handset' : peer.role}
+                      {peer.isBlePeer ? 'BLE phone peer' : peer.isLiveTab ? 'Live tab handset' : peer.role}
                     </text>
                     <text
                       x={pt.x}
@@ -349,7 +420,11 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
                         {ev.fromPeer} ⇄ {ev.toPeer}
                       </span>
                       <span className="font-mono text-[11px] text-ink-muted">
-                        {ev.channel === 'BROADCAST_CHANNEL' ? 'Live tab' : 'Mesh relay'}
+                        {ev.channel === 'BLE_MESH'
+                          ? 'BLE mesh'
+                          : ev.channel === 'BROADCAST_CHANNEL'
+                            ? 'Live tab'
+                            : 'Mesh relay'}
                       </span>
                     </div>
                     <p className="mt-1 leading-relaxed text-ink-secondary">{ev.summary}</p>

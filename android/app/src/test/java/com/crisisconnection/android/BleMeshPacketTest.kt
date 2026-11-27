@@ -1,0 +1,322 @@
+package com.crisisconnection.android
+
+import com.crisisconnection.android.data.CrisisSeedData
+import java.nio.charset.StandardCharsets
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class BleMeshPacketTest {
+    @Test
+    fun wireSpecUuidAndSizeConstantsMatchCrossPlatformContract() {
+        assertEquals("7C1D0001-4B52-4953-4953-434F4E4E4543", BleMeshSpec.SERVICE_UUID_STRING)
+        assertEquals("7C1D0002-4B52-4953-4953-434F4E4E4543", BleMeshSpec.CHARACTERISTIC_UUID_STRING)
+        assertEquals(180, BleMeshSpec.MAX_PAYLOAD_BYTES)
+    }
+
+    @Test
+    fun encodeAndDecodeRoundTripWithinByteLimit() {
+        val packet = BleMeshPacket(
+            v = 1,
+            m = "m4f2a9c01",
+            s = "AND-4F2A",
+            id = "camp-east",
+            b = 12,
+            st = "A",
+            sf = 7,
+            ver = 15,
+            t = 1764282454123L,
+            h = 3,
+            u = 0
+        )
+
+        val json = BleMeshCodec.encodeToJson(packet)
+        assertEquals(
+            """{"v":1,"m":"m4f2a9c01","s":"AND-4F2A","id":"camp-east","b":12,"st":"A","sf":7,"ver":15,"t":1764282454123,"h":3,"u":0}""",
+            json
+        )
+
+        val encoded = BleMeshCodec.encode(packet)
+        assertTrue("Expected <= 180 bytes, got ${encoded.size}", encoded.size <= BleMeshSpec.MAX_PAYLOAD_BYTES)
+
+        val decoded = BleMeshCodec.decode(encoded)
+        assertEquals(packet, decoded)
+    }
+
+    @Test
+    fun decodesCrossPlatformJsonRegardlessOfKeyOrderAndWhitespace() {
+        val iosStyleJson =
+            """{ "u": 1, "h": 2, "t": 1764282999000, "ver": 9, "sf": 5, "st": "D", "b": 4, "id": "camp-south", "s": "IOS-9B1C", "m": "ios8812", "v": 1 }"""
+        val decoded = BleMeshCodec.decode(iosStyleJson.toByteArray(StandardCharsets.UTF_8))
+        assertNotNull(decoded)
+        assertEquals("IOS-9B1C", decoded!!.s)
+        assertEquals("camp-south", decoded.id)
+        assertEquals("D", decoded.st)
+        assertEquals(4, decoded.b)
+        assertEquals(2, decoded.h)
+        assertTrue(decoded.undoOverride)
+    }
+
+    @Test
+    fun statusMappingCoversAllFourWireCodes() {
+        assertEquals("A", BleMeshCodec.statusToCode("ACTIVE"))
+        assertEquals("O", BleMeshCodec.statusToCode("OVERCROWDED"))
+        assertEquals("D", BleMeshCodec.statusToCode("DAMAGED"))
+        assertEquals("X", BleMeshCodec.statusToCode("DESTROYED"))
+
+        assertEquals("ACTIVE", BleMeshCodec.statusFromCode("A"))
+        assertEquals("OVERCROWDED", BleMeshCodec.statusFromCode("O"))
+        assertEquals("DAMAGED", BleMeshCodec.statusFromCode("D"))
+        assertEquals("DESTROYED", BleMeshCodec.statusFromCode("X"))
+        assertNull(BleMeshCodec.statusFromCode("Z"))
+    }
+
+    @Test
+    fun decodeRejectsMalformedOrInvalidPackets() {
+        assertNull(BleMeshCodec.decode(ByteArray(0)))
+        assertNull(BleMeshCodec.decodeFromJson("""{"v":2,"m":"x","s":"AND-1","id":"camp-hq","b":5,"st":"A","sf":8,"ver":1,"t":100,"h":2,"u":0}"""))
+        assertNull(BleMeshCodec.decodeFromJson("""{"v":1,"m":"x","s":"AND-1","id":"camp-hq","b":5,"st":"Q","sf":8,"ver":1,"t":100,"h":2,"u":0}"""))
+        assertNull(BleMeshCodec.decodeFromJson("""{"v":1,"m":"","s":"AND-1","id":"camp-hq","b":5,"st":"A","sf":8,"ver":1,"t":100,"h":2,"u":0}"""))
+        assertNull(BleMeshCodec.decodeFromJson("""{"v":1,"m":"x","s":"AND-1","id":"camp-hq","b":5,"st":"A","sf":11,"ver":1,"t":100,"h":2,"u":0}"""))
+        assertNull(BleMeshCodec.decodeFromJson("""{"v":1,"m":"x","s":"AND-1","id":"camp-hq","b":5,"st":"A","sf":8,"ver":1,"t":100,"h":4,"u":0}"""))
+        assertNull(BleMeshCodec.decodeFromJson("""{"v":1,"m":"x","s":"AND-1","id":"camp-hq","b":5,"st":"A","sf":8,"ver":1,"t":0,"h":2,"u":0}"""))
+        assertNull(BleMeshCodec.decodeFromJson("not json"))
+
+        val zeroTimestamp = BleMeshPacket(
+            m = "bad-ts",
+            s = "AND-1",
+            id = "camp-hq",
+            b = 5,
+            st = "A",
+            sf = 8,
+            ver = 1,
+            t = 0L,
+            h = 2,
+            u = 0
+        )
+        assertTrue(runCatching { BleMeshCodec.encode(zeroTimestamp) }.isFailure)
+    }
+
+    @Test
+    fun deduplicatorDropsDuplicatesAndEvictsOldestBeyondCapacity() {
+        val dedupe = BleMessageDeduplicator(maxSize = 3)
+        assertTrue(dedupe.tryRecord("m1"))
+        assertTrue(dedupe.tryRecord("m2"))
+        assertTrue(dedupe.tryRecord("m3"))
+        assertFalse(dedupe.tryRecord("m2")) // duplicate also refreshes m2 recency
+
+        // Inserting m4 should evict m1 (oldest), keeping m2, m3, m4
+        assertTrue(dedupe.tryRecord("m4"))
+        assertEquals(3, dedupe.size())
+        assertFalse(dedupe.hasSeen("m1"))
+        assertTrue(dedupe.hasSeen("m2"))
+        assertTrue(dedupe.hasSeen("m3"))
+        assertTrue(dedupe.hasSeen("m4"))
+        assertTrue(dedupe.tryRecord("m1"))
+    }
+
+    @Test
+    fun hopDecrementPreservesMessageIdAndStopsAtZero() {
+        val p3 = BleMeshPacket(
+            m = "relay-99",
+            s = "WEB-1A2B",
+            id = "camp-north",
+            b = 6,
+            st = "A",
+            sf = 8,
+            ver = 12,
+            t = 1764282500000L,
+            h = 3,
+            u = 0
+        )
+        val p2 = p3.forRelay()
+        assertNotNull(p2)
+        assertEquals("relay-99", p2!!.m)
+        assertEquals(2, p2.h)
+
+        val p1 = p2.forRelay()
+        assertEquals(1, p1!!.h)
+
+        val p0 = p1.forRelay()
+        assertEquals(0, p0!!.h)
+
+        assertNull(p0.forRelay())
+    }
+
+    @Test
+    fun mergeAcceptsHigherVersionAndRejectsStaleVersion() {
+        val local = CrisisSeedData.initialCamps.first { it.id == "camp-east" }.copy(
+            version = 10,
+            availableBeds = 14,
+            status = "ACTIVE",
+            lastUpdatedMs = 2000L
+        )
+
+        val stale = BleMeshPacket(
+            m = "old-1",
+            s = "IOS-1111",
+            id = "camp-east",
+            b = 8,
+            st = "A",
+            sf = 5,
+            ver = 9,
+            t = 5000L,
+            h = 2,
+            u = 0
+        )
+        val staleResult = BleMeshMerger.mergeCamp(local, stale)
+        assertFalse(staleResult.accepted)
+        assertNull(staleResult.relayPacket)
+        assertEquals(14, staleResult.updatedCamp.availableBeds)
+
+        val newer = stale.copy(m = "new-1", ver = 11, b = 3, st = "O", t = 2500L, h = 2)
+        val newerResult = BleMeshMerger.mergeCamp(local, newer)
+        assertTrue(newerResult.accepted)
+        assertTrue(newerResult.stateChanged)
+        assertEquals(3, newerResult.updatedCamp.availableBeds)
+        assertEquals("OVERCROWDED", newerResult.updatedCamp.status)
+        assertEquals(11, newerResult.updatedCamp.version)
+        val relay = newerResult.relayPacket
+        assertNotNull(relay)
+        assertEquals(1, relay!!.h)
+        assertEquals("new-1", relay.m)
+    }
+
+    @Test
+    fun mergeBreaksEqualVersionTieByTimestamp() {
+        val local = CrisisSeedData.initialCamps.first { it.id == "camp-north" }.copy(
+            version = 11,
+            availableBeds = 9,
+            status = "ACTIVE",
+            lastUpdatedMs = 5000L
+        )
+
+        val olderSameVer = BleMeshPacket(
+            m = "eq-old",
+            s = "WEB-AAAA",
+            id = "camp-north",
+            b = 4,
+            st = "O",
+            sf = 8,
+            ver = 11,
+            t = 5000L,
+            h = 2,
+            u = 0
+        )
+        assertFalse(BleMeshMerger.mergeCamp(local, olderSameVer).accepted)
+
+        val newerSameVer = olderSameVer.copy(m = "eq-new", t = 5100L)
+        val res = BleMeshMerger.mergeCamp(local, newerSameVer)
+        assertTrue(res.accepted)
+        assertTrue(res.stateChanged)
+        assertEquals(4, res.updatedCamp.availableBeds)
+        assertEquals("OVERCROWDED", res.updatedCamp.status)
+        assertEquals(5100L, res.updatedCamp.lastUpdatedMs)
+    }
+
+    @Test
+    fun undoOverrideRevertsHigherVersionDestroyedCamp() {
+        val destroyedLocal = CrisisSeedData.initialCamps.first { it.id == "camp-east" }.copy(
+            status = "DESTROYED",
+            availableBeds = 0,
+            safetyLevel = 1,
+            version = 14,
+            lastUpdatedMs = 9000L
+        )
+
+        val undoPacket = BleMeshPacket(
+            m = "undo-77",
+            s = "IOS-2222",
+            id = "camp-east",
+            b = 14,
+            st = "A",
+            sf = 5,
+            ver = 11,
+            t = 9500L,
+            h = 3,
+            u = 1
+        )
+
+        val listResult = BleMeshMerger.mergeIntoList(
+            CrisisSeedData.initialCamps.map { if (it.id == "camp-east") destroyedLocal else it },
+            undoPacket
+        )
+
+        assertTrue(listResult.accepted)
+        assertTrue(listResult.stateChanged)
+        val restored = listResult.camps.first { it.id == "camp-east" }
+        assertEquals("ACTIVE", restored.status)
+        assertEquals(14, restored.availableBeds)
+        assertEquals(5, restored.safetyLevel)
+        assertEquals(14, restored.version)
+        val undoRelay = listResult.relayPacket
+        assertNotNull(undoRelay)
+        assertEquals(2, undoRelay!!.h)
+        assertTrue(undoRelay.undoOverride)
+
+        val monotonicUndo = undoPacket.copy(m = "undo-78", ver = 15, t = 9600L)
+        val monotonicRes = BleMeshMerger.mergeCamp(destroyedLocal, monotonicUndo)
+        assertTrue(monotonicRes.accepted)
+        assertEquals(15, monotonicRes.updatedCamp.version)
+    }
+
+    @Test
+    fun preparedWriteBufferReassemblesAttLongWriteChunksAndClearsOnCancel() {
+        val packet = BleMeshPacket(
+            m = "long-write-1",
+            s = "WEB-4F2A",
+            id = "camp-east",
+            b = 11,
+            st = "A",
+            sf = 7,
+            ver = 16,
+            t = 1764282777000L,
+            h = 3,
+            u = 0
+        )
+        val fullBytes = BleMeshCodec.encode(packet)
+        val buffer = BlePreparedWriteBuffer()
+
+        // Simulate 18-byte ATT Prepare Write chunks over a 23-byte MTU link
+        var offset = 0
+        while (offset < fullBytes.size) {
+            val end = minOf(offset + 18, fullBytes.size)
+            assertTrue(buffer.append(offset, fullBytes.copyOfRange(offset, end)))
+            offset = end
+        }
+        val assembled = buffer.assembleAndClear()
+        assertEquals(packet, BleMeshCodec.decode(assembled))
+
+        // Out-of-bounds offset rejected and cancel clears cleanly
+        assertFalse(buffer.append(BleMeshSpec.MAX_DECODE_BYTES, byteArrayOf(1)))
+        assertTrue(buffer.append(0, byteArrayOf(1, 2, 3)))
+        buffer.clear()
+        assertEquals(0, buffer.assembleAndClear().size)
+    }
+
+    @Test
+    fun offlineFallbackAnswersWaterSuppliesCampAndProtocolQueries() {
+        val repo = HybridAiRepository()
+        val camps = CrisisSeedData.initialCamps
+        val ranked = SafePathRouter.rankOperationalCamps(450.0, 265.0, camps)
+
+        val waterAns = repo.buildLocalFallback("Which camp has the most water reserves?", ranked, camps)
+        assertTrue(waterAns.contains("Meridian Central Base Camp"))
+        assertTrue(waterAns.contains("4200 L"))
+
+        val supplyAns = repo.buildLocalFallback("Show trauma kits and generator power hours", ranked, camps)
+        assertTrue(supplyAns.contains("trauma kits"))
+        assertTrue(supplyAns.contains("power"))
+
+        val campAns = repo.buildLocalFallback("What is the status of Valley Clinic Annex?", ranked, camps)
+        assertTrue(campAns.contains("Valley Clinic Annex"))
+        assertTrue(campAns.contains("DAMAGED"))
+
+        val cprAns = repo.buildLocalFallback("Unresponsive adult not breathing CPR", ranked, camps)
+        assertTrue(cprAns.contains("Adult and Child CPR"))
+        assertTrue(cprAns.contains("Nearest safe evacuation camp"))
+    }
+}

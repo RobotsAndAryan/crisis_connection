@@ -318,22 +318,30 @@ export const FieldAssistantView: React.FC<FieldAssistantViewProps> = ({
                 )}
 
                 {msg.role === 'assistant' && msg.inferenceSource && (
-                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-2.5">
-                    <InferenceBadge
-                      source={msg.inferenceSource}
-                      latencyMs={msg.latencyMs}
-                      requestedMode={msg.requestedMode}
-                    />
-                    {msg.sourcesCited && msg.sourcesCited.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5">
-                        {msg.sourcesCited.map((src) => (
-                          <span
-                            key={src}
-                            className="rounded border border-hairline bg-surface px-1.5 py-0.5 font-mono text-[11px] text-ink-muted"
-                          >
-                            {src}
-                          </span>
-                        ))}
+                  <div className="mt-3 space-y-1.5 border-t border-hairline pt-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <InferenceBadge
+                        source={msg.inferenceSource}
+                        latencyMs={msg.latencyMs}
+                        requestedMode={msg.requestedMode}
+                        fallbackReason={msg.fallbackReason}
+                      />
+                      {msg.sourcesCited && msg.sourcesCited.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {msg.sourcesCited.map((src) => (
+                            <span
+                              key={src}
+                              className="rounded border border-hairline bg-surface px-1.5 py-0.5 font-mono text-[11px] text-ink-muted"
+                            >
+                              {src}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    {msg.inferenceSource === 'LOCAL_FALLBACK_ENGINE' && msg.fallbackReason && (
+                      <div className="text-[11px] leading-snug text-ink-muted">
+                        {msg.fallbackReason}
                       </div>
                     )}
                   </div>

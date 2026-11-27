@@ -132,4 +132,273 @@ final class SafePathRouterTests: XCTestCase {
             XCTAssertNil(CrisisConnectionBootstrap.aiApp)
         }
     }
+
+    func testBleMeshPacketEncodeDecodeWireParityAndSizeLimit() throws {
+        XCTAssertEqual(BleMeshSpec.serviceUUIDString, "7C1D0001-4B52-4953-4953-434F4E4E4543")
+        XCTAssertEqual(BleMeshSpec.characteristicUUIDString, "7C1D0002-4B52-4953-4953-434F4E4E4543")
+
+        let camp = CrisisSeedData.initialCamps.first { $0.id == "camp-east" }!
+        let packet = BleMeshPacket.fromCamp(
+            camp,
+            senderCallsign: "IOS-4F2A",
+            messageId: "msg9a8b7c",
+            timestampMs: 1_795_732_055_000,
+            hopsRemaining: 3,
+            isUndo: false
+        )
+
+        let data = try XCTUnwrap(packet.encode())
+        XCTAssertLessThanOrEqual(data.count, BleMeshSpec.maxPayloadBytes)
+
+        let jsonObject = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(Set(jsonObject.keys), Set(["v", "m", "s", "id", "b", "st", "sf", "ver", "t", "h", "u"]))
+        XCTAssertEqual(jsonObject["v"] as? Int, 1)
+        XCTAssertEqual(jsonObject["m"] as? String, "msg9a8b7c")
+        XCTAssertEqual(jsonObject["s"] as? String, "IOS-4F2A")
+        XCTAssertEqual(jsonObject["id"] as? String, "camp-east")
+        XCTAssertEqual(jsonObject["b"] as? Int, camp.availableBeds)
+        XCTAssertEqual(jsonObject["st"] as? String, "A")
+        XCTAssertEqual(jsonObject["sf"] as? Int, camp.safetyLevel)
+        XCTAssertEqual(jsonObject["ver"] as? Int, camp.version)
+        XCTAssertEqual((jsonObject["t"] as? NSNumber)?.int64Value, 1_795_732_055_000)
+        XCTAssertEqual(jsonObject["h"] as? Int, 3)
+        XCTAssertEqual(jsonObject["u"] as? Int, 0)
+
+        let decoded = try XCTUnwrap(BleMeshPacket.decode(data))
+        XCTAssertEqual(decoded, packet)
+
+        // Decode raw cross-platform wire JSON produced by Android/Web peers
+        let peerJson = #"{"v":1,"m":"and-9f2a1c","s":"AND-4F2A","id":"camp-east","b":11,"st":"O","sf":6,"ver":12,"t":1795732055123,"h":2,"u":0}"#
+        let peerDecoded = try XCTUnwrap(BleMeshPacket.decode(Data(peerJson.utf8)))
+        XCTAssertEqual(peerDecoded.s, "AND-4F2A")
+        XCTAssertEqual(peerDecoded.b, 11)
+        XCTAssertEqual(peerDecoded.st, "O")
+        XCTAssertEqual(peerDecoded.ver, 12)
+        XCTAssertEqual(peerDecoded.h, 2)
+        XCTAssertEqual(peerDecoded.u, 0)
+
+        // Reject malformed / unsupported wire payloads
+        let badVersion = #"{"v":2,"m":"m1","s":"IOS-1","id":"camp-east","b":5,"st":"A","sf":5,"ver":9,"t":1000,"h":2,"u":0}"#
+        let badStatus = #"{"v":1,"m":"m1","s":"IOS-1","id":"camp-east","b":5,"st":"Z","sf":5,"ver":9,"t":1000,"h":2,"u":0}"#
+        let badUndo = #"{"v":1,"m":"m1","s":"IOS-1","id":"camp-east","b":5,"st":"A","sf":5,"ver":9,"t":1000,"h":2,"u":2}"#
+        XCTAssertNil(BleMeshPacket.decode(Data(badVersion.utf8)))
+        XCTAssertNil(BleMeshPacket.decode(Data(badStatus.utf8)))
+        XCTAssertNil(BleMeshPacket.decode(Data(badUndo.utf8)))
+    }
+
+    func testBleMeshStatusCodeMapping() {
+        XCTAssertEqual(BleMeshPacket.statusCode(for: "ACTIVE"), "A")
+        XCTAssertEqual(BleMeshPacket.statusCode(for: "OVERCROWDED"), "O")
+        XCTAssertEqual(BleMeshPacket.statusCode(for: "DAMAGED"), "D")
+        XCTAssertEqual(BleMeshPacket.statusCode(for: "DESTROYED"), "X")
+
+        XCTAssertEqual(BleMeshPacket.campStatus(for: "A"), "ACTIVE")
+        XCTAssertEqual(BleMeshPacket.campStatus(for: "O"), "OVERCROWDED")
+        XCTAssertEqual(BleMeshPacket.campStatus(for: "D"), "DAMAGED")
+        XCTAssertEqual(BleMeshPacket.campStatus(for: "X"), "DESTROYED")
+        XCTAssertNil(BleMeshPacket.campStatus(for: "Q"))
+    }
+
+    func testBleSeenMessageCacheDeduplicationAndEviction() {
+        var cache = BleSeenMessageCache(capacity: 3)
+        XCTAssertTrue(cache.markIfNew("m1"))
+        XCTAssertFalse(cache.markIfNew("m1"))
+        XCTAssertTrue(cache.markIfNew("m2"))
+        XCTAssertTrue(cache.markIfNew("m3"))
+        XCTAssertEqual(cache.count, 3)
+
+        // Inserting 4th evicts oldest ("m1")
+        XCTAssertTrue(cache.markIfNew("m4"))
+        XCTAssertEqual(cache.count, 3)
+        XCTAssertFalse(cache.contains("m1"))
+        XCTAssertTrue(cache.contains("m2"))
+        XCTAssertTrue(cache.contains("m4"))
+
+        // Default capacity matches shared spec (256)
+        let defaultCache = BleSeenMessageCache()
+        XCTAssertEqual(defaultCache.capacity, 256)
+    }
+
+    func testBleMeshHopDecrementRelayAndStopAtZero() throws {
+        let initial = BleMeshPacket(
+            v: 1, m: "hop-1", s: "IOS-1234", id: "camp-north",
+            b: 7, st: "A", sf: 8, ver: 12, t: 1_795_732_000_000, h: 2, u: 0
+        )
+        let hop1 = try XCTUnwrap(initial.relayed())
+        XCTAssertEqual(hop1.h, 1)
+        XCTAssertEqual(hop1.m, initial.m)
+        XCTAssertEqual(hop1.s, initial.s)
+
+        let hop0 = try XCTUnwrap(hop1.relayed())
+        XCTAssertEqual(hop0.h, 0)
+        XCTAssertEqual(hop0.m, initial.m)
+
+        XCTAssertNil(hop0.relayed())
+    }
+
+    func testBleMeshMergeRulesVersionTimestampAndUndoOverride() {
+        let base = CrisisSeedData.initialCamps.first { $0.id == "camp-east" }! // ver 8, beds 14, ACTIVE, safety 5
+
+        // 1. Higher version accepted and relays with h - 1
+        let newerVer = BleMeshPacket(
+            v: 1, m: "m-new", s: "AND-99AA", id: base.id,
+            b: 3, st: "O", sf: 6, ver: base.version + 1, t: 2_000, h: 3, u: 0
+        )
+        let r1 = BleMeshMergeEngine.merge(packet: newerVer, into: base, localLastUpdatedMs: 1_000)
+        XCTAssertTrue(r1.accepted)
+        XCTAssertTrue(r1.stateChanged)
+        XCTAssertEqual(r1.updatedCamp.availableBeds, 3)
+        XCTAssertEqual(r1.updatedCamp.status, "OVERCROWDED")
+        XCTAssertEqual(r1.updatedCamp.safetyLevel, 6)
+        XCTAssertEqual(r1.updatedCamp.version, base.version + 1)
+        XCTAssertEqual(r1.relayPacket?.h, 2)
+        XCTAssertEqual(r1.relayPacket?.m, "m-new")
+
+        // 2. Stale lower version rejected when u == 0
+        let olderVer = BleMeshPacket(
+            v: 1, m: "m-old", s: "AND-99AA", id: base.id,
+            b: 18, st: "A", sf: 7, ver: base.version, t: 3_000, h: 3, u: 0
+        )
+        let r2 = BleMeshMergeEngine.merge(packet: olderVer, into: r1.updatedCamp, localLastUpdatedMs: 2_000)
+        XCTAssertFalse(r2.accepted)
+        XCTAssertNil(r2.relayPacket)
+
+        // 3. Same version accepted when incoming timestamp is newer
+        let sameVerNewerTs = BleMeshPacket(
+            v: 1, m: "m-same-new", s: "EXT-1020", id: base.id,
+            b: 0, st: "X", sf: 1, ver: r1.updatedCamp.version, t: 2_500, h: 1, u: 0
+        )
+        let r3 = BleMeshMergeEngine.merge(packet: sameVerNewerTs, into: r1.updatedCamp, localLastUpdatedMs: 2_000)
+        XCTAssertTrue(r3.accepted)
+        XCTAssertEqual(r3.updatedCamp.status, "DESTROYED")
+        XCTAssertEqual(r3.updatedCamp.availableBeds, 0)
+        XCTAssertEqual(r3.updatedCamp.uncertaintyScore, 15)
+        XCTAssertEqual(r3.relayPacket?.h, 0)
+
+        // 4. Same version rejected when incoming timestamp is older and u == 0
+        let sameVerOlderTs = BleMeshPacket(
+            v: 1, m: "m-same-old", s: "EXT-1020", id: base.id,
+            b: 10, st: "A", sf: 5, ver: r3.updatedCamp.version, t: 2_100, h: 2, u: 0
+        )
+        let r4 = BleMeshMergeEngine.merge(packet: sameVerOlderTs, into: r3.updatedCamp, localLastUpdatedMs: 2_500)
+        XCTAssertFalse(r4.accepted)
+
+        // 5. Undo override (u == 1) accepted even with lower/equal version and older timestamp
+        let undoOverride = BleMeshPacket(
+            v: 1, m: "m-undo", s: "IOS-4F2A", id: base.id,
+            b: 14, st: "A", sf: 5, ver: base.version, t: 2_200, h: 3, u: 1
+        )
+        let r5 = BleMeshMergeEngine.merge(packet: undoOverride, into: r3.updatedCamp, localLastUpdatedMs: 2_500)
+        XCTAssertTrue(r5.accepted)
+        XCTAssertTrue(r5.stateChanged)
+        XCTAssertEqual(r5.updatedCamp.status, "ACTIVE")
+        XCTAssertEqual(r5.updatedCamp.availableBeds, 14)
+        XCTAssertEqual(r5.updatedCamp.safetyLevel, 5)
+        XCTAssertEqual(r5.relayPacket?.h, 2)
+        XCTAssertEqual(r5.relayPacket?.u, 1)
+    }
+
+    func testLocalFallbackAnswersLiveCampSupplyAndProtocolQueries() {
+        let camps = CrisisSeedData.initialCamps
+        let ranked = SafePathRouter.rankOperationalCamps(workerX: 450, workerY: 265, camps: camps)
+
+        let waterReply = HybridAiService.buildLocalFallback(
+            query: "Which camp has the most water reserves?",
+            ranked: ranked,
+            camps: camps
+        )
+        XCTAssertTrue(waterReply.contains("Meridian Central Base Camp"))
+        XCTAssertTrue(waterReply.contains("4200 L"))
+
+        let campReply = HybridAiService.buildLocalFallback(
+            query: "Status of St. Jude Field Hospital?",
+            ranked: ranked,
+            camps: camps
+        )
+        XCTAssertTrue(campReply.contains("CAMP-01"))
+        XCTAssertTrue(campReply.contains("24 trauma kits"))
+
+        let powerReply = HybridAiService.buildLocalFallback(
+            query: "How many generator power hours are left?",
+            ranked: ranked,
+            camps: camps
+        )
+        XCTAssertTrue(powerReply.contains("48 h"))
+        XCTAssertTrue(powerReply.contains("Valley Clinic Annex"))
+
+        let cprReply = HybridAiService.buildLocalFallback(
+            query: "Adult unresponsive and not breathing, CPR steps",
+            ranked: ranked,
+            camps: camps
+        )
+        XCTAssertTrue(cprReply.contains("100 to 120 compressions"))
+    }
+
+    func testBleMeshManagerDeduplicatesOwnBroadcastAndHandlesMissingUsageDescriptionSafely() async throws {
+        try await MainActor.run {
+            let manager = BleMeshManager(localCallsign: "IOS-TEST")
+            var received: [BleMeshPacket] = []
+            manager.onPacketReceived = { packet in
+                received.append(packet)
+            }
+
+            // Safely starts in headless XCTest without Info.plist Bluetooth key (never crashes)
+            manager.start(initialCamps: CrisisSeedData.initialCamps)
+            XCTAssertFalse(manager.bleStatus.isEmpty)
+
+            // Broadcast marks m as seen so echoed relay with same m is dropped
+            let camp = CrisisSeedData.initialCamps.first { $0.id == "camp-east" }!
+            let sent = try XCTUnwrap(manager.broadcastCamp(camp, isUndo: false))
+            let sentData = try XCTUnwrap(sent.encode())
+            XCTAssertNil(manager.handleIncomingRawData(sentData))
+            XCTAssertTrue(received.isEmpty)
+
+            // Self-originated callsign is always dropped even with a fresh message ID
+            let selfOriginFreshMsg = BleMeshPacket(
+                v: 1, m: "fresh-self-msg", s: "IOS-TEST", id: camp.id,
+                b: 9, st: "A", sf: 6, ver: camp.version + 2, t: 1_795_732_056_000, h: 1, u: 0
+            )
+            let selfOriginData = try XCTUnwrap(selfOriginFreshMsg.encode())
+            XCTAssertNil(manager.handleIncomingRawData(selfOriginData))
+            XCTAssertTrue(received.isEmpty)
+
+            // updateReadCache defaults to h=0 and marks m as seen
+            let cached = try XCTUnwrap(manager.updateReadCache(for: camp))
+            XCTAssertEqual(cached.h, 0)
+            let cachedData = try XCTUnwrap(cached.encode())
+            XCTAssertNil(manager.handleIncomingRawData(cachedData))
+
+            // Unseen peer packet is accepted once and dropped on duplicate
+            let peerPacket = BleMeshPacket(
+                v: 1, m: "peer-msg-01", s: "AND-4F2A", id: camp.id,
+                b: 10, st: "A", sf: 6, ver: camp.version + 1, t: 1_795_732_055_000, h: 2, u: 0
+            )
+            let peerData = try XCTUnwrap(peerPacket.encode())
+            XCTAssertEqual(manager.handleIncomingRawData(peerData), peerPacket)
+            XCTAssertNil(manager.handleIncomingRawData(peerData))
+            XCTAssertEqual(received, [peerPacket])
+
+            manager.stop()
+        }
+    }
+
+    @MainActor
+    func testOfflineRulesFallbackSetsRanOnDeviceFalseAndExplainsReason() async {
+        let service = HybridAiService()
+        let response = await service.askFieldAssistant(
+            query: "Which camp has the most water reserves?",
+            camps: CrisisSeedData.initialCamps,
+            offlineStrict: true
+        )
+
+        if response.sourceLabel == "Offline rules fallback" {
+            XCTAssertFalse(response.ranOnDevice)
+            XCTAssertFalse(response.engineNote.isEmpty)
+            XCTAssertTrue(response.text.contains("Meridian Central Base Camp"))
+        } else {
+            // If running on an Apple Intelligence-enabled macOS 26 runner, real FoundationModels ran
+            XCTAssertEqual(response.sourceLabel, "On-device · Apple Intelligence")
+            XCTAssertTrue(response.ranOnDevice)
+        }
+    }
 }

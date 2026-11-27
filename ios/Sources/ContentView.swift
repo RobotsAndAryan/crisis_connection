@@ -19,14 +19,21 @@ public struct ContentView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @StateObject private var service = HybridAiService()
+    @StateObject private var bleMesh = BleMeshManager()
     @State private var selectedTab: CrisisTab = .camps
     @State private var camps: [AidCampRecord] = CrisisSeedData.initialCamps
     @State private var selectedCampId: String = "camp-east"
     @State private var offlineMode: Bool = false
 
+    @State private var lastCampUpdatedMs: [String: Int64] = [:]
+    @State private var lastBroadcastSignatureByCamp: [String: BleCampStateSignature] = [:]
+    @State private var pendingOfflineSyncCampIds: Set<String> = []
+    @State private var didReceiveInitialCloudSnapshot: Bool = false
+
     @State private var query: String = ""
-    @State private var answer: String = "Ask for the safest camp with open beds, or tap an emergency prompt below."
+    @State private var answer: String = "Ask for the safest camp with open beds, supplies, or tap an emergency prompt below."
     @State private var sourceLabel: String = "Ready"
+    @State private var engineNote: String = ""
     @State private var isLoading: Bool = false
 
     @State private var campPendingDestroy: AidCampRecord?
@@ -78,24 +85,142 @@ public struct ContentView: View {
                 .tag(CrisisTab.protocols)
         }
         .tint(offlineMode ? CrisisPalette.caution(colorScheme) : CrisisPalette.accent(colorScheme))
+        .onAppear {
+            service.refreshOnDeviceAvailability()
+            startBleMesh()
+        }
         .task(id: offlineMode) {
             await syncCloudConnection()
         }
         .onDisappear {
             service.stopObservingCamps(reasonOffline: offlineMode)
+            bleMesh.stop()
         }
+    }
+
+    private func startBleMesh() {
+        bleMesh.onPacketReceived = { packet in
+            handleIncomingBlePacket(packet)
+        }
+        bleMesh.start(initialCamps: camps)
     }
 
     private func syncCloudConnection() async {
         if offlineMode {
+            didReceiveInitialCloudSnapshot = false
             service.stopObservingCamps(reasonOffline: true)
             return
         }
         await service.bootstrapFirebaseConfig()
         guard !Task.isCancelled, !offlineMode else { return }
         await service.startObservingCamps(seedCamps: CrisisSeedData.initialCamps) { updated in
-            if camps != updated {
-                camps = updated
+            applyCloudSnapshot(updated)
+        }
+    }
+
+    private func applyCloudSnapshot(_ cloudCamps: [AidCampRecord]) {
+        let localById = Dictionary(uniqueKeysWithValues: camps.map { ($0.id, $0) })
+        let nowMs = BleMeshPacket.nowEpochMs()
+        var merged: [AidCampRecord] = []
+        var campsToBridgeToCloud: [AidCampRecord] = []
+        var campsToBroadcastOverBle: [(camp: AidCampRecord, isUndo: Bool)] = []
+
+        for remote in cloudCamps {
+            guard let local = localById[remote.id] else {
+                merged.append(remote)
+                lastBroadcastSignatureByCamp[remote.id] = BleCampStateSignature(camp: remote)
+                continue
+            }
+
+            let isRemoteUndo = (local.status == "DESTROYED" && remote.status != "DESTROYED")
+                || remote.latestChangeNote.localizedCaseInsensitiveContains("Undo")
+
+            if pendingOfflineSyncCampIds.contains(remote.id) && local.version >= remote.version && !isRemoteUndo {
+                // Keep offline local/BLE mutation and bridge it up to Firestore now that we are online.
+                merged.append(local)
+                pendingOfflineSyncCampIds.remove(remote.id)
+                campsToBridgeToCloud.append(local)
+                continue
+            }
+
+            if didReceiveInitialCloudSnapshot && remote.version < local.version && !isRemoteUndo {
+                // Guard against stale snapshots overwriting an in-flight local edit or BLE bridge write.
+                merged.append(local)
+                continue
+            }
+
+            pendingOfflineSyncCampIds.remove(remote.id)
+            merged.append(remote)
+
+            let remoteSig = BleCampStateSignature(camp: remote)
+            let localSig = BleCampStateSignature(camp: local)
+            let lastSentSig = lastBroadcastSignatureByCamp[remote.id]
+
+            if remoteSig != localSig {
+                if didReceiveInitialCloudSnapshot && remoteSig != lastSentSig {
+                    campsToBroadcastOverBle.append((camp: remote, isUndo: isRemoteUndo))
+                } else {
+                    _ = bleMesh.updateReadCache(for: remote, hopsRemaining: 0)
+                }
+                lastCampUpdatedMs[remote.id] = max(lastCampUpdatedMs[remote.id] ?? 0, nowMs)
+            }
+
+            lastBroadcastSignatureByCamp[remote.id] = remoteSig
+        }
+
+        if camps != merged {
+            camps = merged
+        }
+        didReceiveInitialCloudSnapshot = true
+
+        for camp in campsToBridgeToCloud {
+            Task {
+                await service.bridgeMeshCampUpdate(
+                    camp,
+                    sourceCallsign: bleMesh.localCallsign,
+                    isUndo: false
+                )
+            }
+        }
+
+        for item in campsToBroadcastOverBle {
+            _ = bleMesh.broadcastCamp(item.camp, isUndo: item.isUndo)
+        }
+    }
+
+    private func handleIncomingBlePacket(_ packet: BleMeshPacket) {
+        guard let idx = camps.firstIndex(where: { $0.id == packet.id }) else { return }
+        let current = camps[idx]
+        let result = BleMeshMergeEngine.merge(
+            packet: packet,
+            into: current,
+            localLastUpdatedMs: lastCampUpdatedMs[packet.id] ?? 0
+        )
+        guard result.accepted else { return }
+
+        camps[idx] = result.updatedCamp
+        lastCampUpdatedMs[packet.id] = result.updatedTimestampMs
+        lastBroadcastSignatureByCamp[packet.id] = BleCampStateSignature(camp: result.updatedCamp)
+
+        if let relay = result.relayPacket {
+            // relayPacket already updates latestReadPayload on the radio driver
+            bleMesh.relayPacket(relay)
+        } else {
+            // h == 0: cache latest state with h=0 and mark m seen without minting a synthetic h=3 packet
+            _ = bleMesh.updateReadCache(for: result.updatedCamp, hopsRemaining: 0)
+        }
+
+        if offlineMode {
+            if result.stateChanged {
+                pendingOfflineSyncCampIds.insert(packet.id)
+            }
+        } else if result.stateChanged {
+            Task {
+                await service.bridgeMeshCampUpdate(
+                    result.updatedCamp,
+                    sourceCallsign: packet.s,
+                    isUndo: packet.u == 1
+                )
             }
         }
     }
@@ -109,8 +234,15 @@ public struct ContentView: View {
 
         let updated = HybridAiService.applyingBedChange(to: latest, newBeds: clamped)
         camps[idx] = updated
+        lastCampUpdatedMs[updated.id] = BleMeshPacket.nowEpochMs()
+        lastBroadcastSignatureByCamp[updated.id] = BleCampStateSignature(camp: updated)
 
-        if !offlineMode {
+        // Always broadcast over BLE mesh (both online and offline)
+        _ = bleMesh.broadcastCamp(updated, isUndo: false)
+
+        if offlineMode {
+            pendingOfflineSyncCampIds.insert(updated.id)
+        } else {
             Task { await service.updateCampBeds(updated, newBeds: updated.availableBeds) }
         }
     }
@@ -126,8 +258,15 @@ public struct ContentView: View {
         camps[idx] = destroyed
         lastDestroyedUndo = DestroyedCampUndo(camp: latest, alertId: alertId)
         campPendingDestroy = nil
+        lastCampUpdatedMs[destroyed.id] = BleMeshPacket.nowEpochMs()
+        lastBroadcastSignatureByCamp[destroyed.id] = BleCampStateSignature(camp: destroyed)
 
-        if !offlineMode {
+        // Always broadcast over BLE mesh (both online and offline)
+        _ = bleMesh.broadcastCamp(destroyed, isUndo: false)
+
+        if offlineMode {
+            pendingOfflineSyncCampIds.insert(destroyed.id)
+        } else {
             Task { await service.broadcastCampDestroyed(destroyed, alertId: alertId) }
         }
     }
@@ -146,7 +285,15 @@ public struct ContentView: View {
             lastDestroyedUndo = nil
         }
 
-        if !offlineMode {
+        lastCampUpdatedMs[restored.id] = BleMeshPacket.nowEpochMs()
+        lastBroadcastSignatureByCamp[restored.id] = BleCampStateSignature(camp: restored)
+
+        // Always broadcast undo override (u=1) over BLE mesh (both online and offline)
+        _ = bleMesh.broadcastCamp(restored, isUndo: true)
+
+        if offlineMode {
+            pendingOfflineSyncCampIds.insert(restored.id)
+        } else {
             Task { await service.restoreCamp(restored, alertId: undo.alertId) }
         }
     }
@@ -208,6 +355,38 @@ public struct ContentView: View {
         }
     }
 
+    @ViewBuilder
+    private var bleMeshStatusRow: some View {
+        let tone: Color = {
+            if bleMesh.peerCount > 0 {
+                return CrisisPalette.safe(colorScheme)
+            }
+            if bleMesh.isActive {
+                return CrisisPalette.accent(colorScheme)
+            }
+            if bleMesh.bleStatus.contains("unauthorized") || bleMesh.bleStatus.contains("off") {
+                return CrisisPalette.caution(colorScheme)
+            }
+            return .secondary
+        }()
+
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                Image(systemName: bleMesh.isActive ? "dot.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash")
+                    .font(.footnote)
+                    .foregroundStyle(tone)
+                Text(bleMesh.bleStatus)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(tone)
+            }
+            if let event = bleMesh.lastMeshEvent {
+                Text(event)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
     // MARK: - Camps Tab (Best Route, Selected Camp Actions, Sector Camps)
 
     private var campsTab: some View {
@@ -215,6 +394,7 @@ public struct ContentView: View {
             List {
                 Section {
                     syncStatusBannerRow
+                    bleMeshStatusRow
                 }
 
                 if let undo = lastDestroyedUndo {
@@ -436,9 +616,29 @@ public struct ContentView: View {
 
                 Section("Response") {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(sourceLabel)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(
+                                    sourceLabel.hasPrefix("On-device")
+                                        ? CrisisPalette.safe(colorScheme)
+                                        : (sourceLabel.hasPrefix("Cloud")
+                                            ? CrisisPalette.accent(colorScheme)
+                                            : CrisisPalette.caution(colorScheme))
+                                )
+                                .frame(width: 7, height: 7)
+                            Text(sourceLabel)
+                                .font(.caption.monospaced().weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        if !engineNote.isEmpty {
+                            Text(engineNote)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text(service.localAiStatusDetail)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                         Text(answer)
                             .font(.body)
                     }
@@ -546,6 +746,7 @@ public struct ContentView: View {
             )
             answer = res.text
             sourceLabel = res.sourceLabel
+            engineNote = res.engineNote
             isLoading = false
         }
     }

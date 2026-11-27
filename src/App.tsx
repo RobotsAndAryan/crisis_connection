@@ -75,6 +75,15 @@ import {
   mergeMeshCamps,
   MeshPacket,
 } from './services/meshSync';
+import {
+  applyBleCampUpdate,
+  BleBridgeSnapshot,
+  BleMeshBridge,
+  BleMeshPacket,
+  campBleFingerprint,
+  generateBleCallsign,
+  isWebBluetoothSupported,
+} from './services/bleMeshClient';
 import { SampleCctvPreset } from './utils/cctvGenerator';
 import { ActiveTab, TopCommandBar } from './components/TopCommandBar';
 import { TacticalMapView } from './components/TacticalMapView';
@@ -168,13 +177,40 @@ export function App() {
 
   const transceiverRef = useRef<LocalMeshTransceiver | null>(null);
   const [deviceCallsign, setDeviceCallsign] = useState<string>('ALPHA-01');
+  const bleBridgeRef = useRef<BleMeshBridge | null>(null);
+  const bleCallsign = useMemo(
+    () => generateBleCallsign(isExtensionMode ? 'EXT' : 'WEB'),
+    [isExtensionMode]
+  );
+  const [bleState, setBleState] = useState<BleBridgeSnapshot>(() => ({
+    supported: isWebBluetoothSupported(),
+    connecting: false,
+    peers: [],
+    lastError: null,
+    lastEvent: null,
+  }));
 
   const campsRef = useRef(camps);
   const alertsRef = useRef(alerts);
   const reportsRef = useRef(reports);
+  const operatingModeRef = useRef(operatingMode);
+  const lastBleFingerprintByCampRef = useRef<Map<string, string>>(
+    new Map(camps.map((c) => [c.id, campBleFingerprint(c)]))
+  );
+  const firestoreHydratedRef = useRef<boolean>(false);
+
   campsRef.current = camps;
   alertsRef.current = alerts;
   reportsRef.current = reports;
+  operatingModeRef.current = operatingMode;
+
+  const broadcastCampOverBle = useCallback(
+    (camp: AidCamp, opts?: { undoOverride?: boolean }) => {
+      lastBleFingerprintByCampRef.current.set(camp.id, campBleFingerprint(camp));
+      void bleBridgeRef.current?.broadcastCamp(camp, opts);
+    },
+    []
+  );
 
   const showToast = useCallback(
     (
@@ -244,13 +280,41 @@ export function App() {
 
   // Real-time Firestore listeners (active strictly in BASE_CAMP_ONLINE; detached in FIELD_OFFLINE).
   // Every collection merges updates, additions, AND deletions so all devices always show the latest state.
+  // Genuine subsequent remote camp changes also bridge out to any paired BLE phone peers without echo loops.
   useEffect(() => {
     if (!firebaseState.configured || operatingMode !== 'BASE_CAMP_ONLINE') return;
+    firestoreHydratedRef.current = false;
     const seenAlertIds = new Set<string>();
     const seenReportIds = new Set<string>();
     const seenHazardIds = new Set<string>();
     const unsubCamps = subscribeToFirestoreCamps((docs) => {
-      setCamps((prev) => mergeCloudCampsIntoLocal(prev, docs));
+      const prevCamps = campsRef.current;
+      const nextCamps = mergeCloudCampsIntoLocal(prevCamps, docs);
+      setCamps(nextCamps);
+
+      const hydrated = firestoreHydratedRef.current;
+      firestoreHydratedRef.current = true;
+
+      for (const nextCamp of nextCamps) {
+        const fp = campBleFingerprint(nextCamp);
+        const lastFp = lastBleFingerprintByCampRef.current.get(nextCamp.id);
+        if (fp === lastFp) continue;
+        lastBleFingerprintByCampRef.current.set(nextCamp.id, fp);
+
+        if (!hydrated) continue;
+        const prevCamp = prevCamps.find((c) => c.id === nextCamp.id);
+        if (
+          prevCamp &&
+          (nextCamp.version > prevCamp.version ||
+            nextCamp.status !== prevCamp.status ||
+            nextCamp.availableBeds !== prevCamp.availableBeds ||
+            nextCamp.safetyLevel !== prevCamp.safetyLevel)
+        ) {
+          const isUndoRestore =
+            prevCamp.status === 'DESTROYED' && nextCamp.status !== 'DESTROYED';
+          void bleBridgeRef.current?.broadcastCamp(nextCamp, { undoOverride: isUndoRestore });
+        }
+      }
     });
     const unsubAlerts = subscribeToFirestoreAlerts((cloudAlerts) => {
       setAlerts((prev) => mergeById(prev, cloudAlerts, seenAlertIds, 'start'));
@@ -272,6 +336,129 @@ export function App() {
       unsubHazards();
     };
   }, [firebaseState.configured, operatingMode]);
+
+  // Always-on Web Bluetooth BLE Mesh bridge (runs both Online AND Offline alongside BroadcastChannel + Firestore).
+  useEffect(() => {
+    const bridge = new BleMeshBridge({
+      callsign: bleCallsign,
+      onStateChange: (snap) => {
+        setBleState(snap);
+        setPeers((prev) => {
+          const nonBle = prev.filter((p) => !p.isBlePeer);
+          const liveBlePeers: MeshPeer[] = snap.peers.map((bp, idx) => ({
+            id: `ble-${bp.id}`,
+            callsign: bp.callsign,
+            role: 'BLE phone peer',
+            coords: { x: 420 + (idx % 3) * 75, y: 190 + Math.floor(idx / 3) * 85 },
+            lastSyncTime: bp.lastPacketAt ?? bp.connectedAt,
+            dbVersion: Math.max(...campsRef.current.map((c) => c.version), 14),
+            signalStrength: 94,
+            batteryPct: 88,
+            isBlePeer: true,
+            pendingUpdates: 0,
+          }));
+          return [...liveBlePeers, ...nonBle];
+        });
+      },
+      onPacket: (packet: BleMeshPacket, peer) => {
+        const mergeRes = applyBleCampUpdate(campsRef.current, packet);
+        if (!mergeRes.accepted || !mergeRes.updatedCamp) return;
+
+        // Multi-hop relay only accepted packets (`h - 1`, same `m`) to other BLE peers, excluding sender.
+        if (mergeRes.relayPacket) {
+          void bleBridgeRef.current?.relayPacket(mergeRes.relayPacket, peer.id);
+        }
+
+        const updated = mergeRes.updatedCamp;
+        // Record fingerprint before updating state/Firestore so the cloud snapshot echo does not bounce back to BLE.
+        lastBleFingerprintByCampRef.current.set(updated.id, campBleFingerprint(updated));
+        setCamps(mergeRes.camps);
+
+        let bleAlert: EmergencyAlert | undefined;
+        if (mergeRes.newlyDestroyed) {
+          bleAlert = {
+            id: `alert-ble-${updated.id}-${packet.m}`,
+            severity: 'CRITICAL',
+            title: `Camp destroyed: ${updated.name} (${updated.code})`,
+            message: `Received over BLE mesh from ${packet.s}. Routes diverted to remaining active camps.`,
+            campId: updated.id,
+            timestamp: updated.lastUpdated,
+            source: `BLE Mesh (${packet.s})`,
+            acknowledged: false,
+            propagatedViaMesh: true,
+          };
+          setAlerts((prev) =>
+            prev.some((a) => a.id === bleAlert!.id) ? prev : [bleAlert!, ...prev]
+          );
+        }
+
+        // Rebroadcast to same-device tabs over BroadcastChannel (viaBle prevents cross-tab BLE echo).
+        transceiverRef.current?.broadcast({
+          type: 'MESH_GOSSIP_SYNC',
+          cycleSec: mergeRes.newlyDestroyed ? 4 : 15,
+          camps: packet.u === 1 ? undefined : mergeRes.camps,
+          restoredCamp: packet.u === 1 ? updated : undefined,
+          alerts: bleAlert ? [bleAlert] : undefined,
+          viaBle: true,
+        });
+
+        // Bridge accepted BLE updates to Firestore when online so offline Android/iOS peers reach base camp.
+        if (operatingModeRef.current === 'BASE_CAMP_ONLINE') {
+          void pushCampToFirestore(updated);
+        }
+
+        setSyncEvents((prev) => [
+          {
+            id: `ble-${Date.now()}-${packet.m.slice(0, 6)}`,
+            timestamp: new Date().toISOString(),
+            fromPeer: packet.s,
+            toPeer: bleCallsign,
+            cycleIntervalSec: mergeRes.newlyDestroyed ? 4 : 15,
+            recordsExchanged: 1,
+            summary: mergeRes.newlyDestroyed
+              ? `BLE emergency relay: ${updated.name} marked destroyed by ${packet.s}.`
+              : packet.u === 1
+                ? `BLE undo restore: ${updated.name} set to ${updated.status} (${updated.availableBeds} beds) by ${packet.s}.`
+                : `BLE mesh sync: ${updated.name} updated to ${updated.availableBeds} beds (${updated.status}, v${updated.version}).`,
+            channel: 'BLE_MESH',
+          },
+          ...prev.slice(0, 29),
+        ]);
+
+        showToast(
+          `BLE mesh synced ${updated.name} (${
+            updated.status === 'DESTROYED' ? 'DESTROYED' : `${updated.availableBeds} beds`
+          }) from ${packet.s}`
+        );
+      },
+    });
+
+    bleBridgeRef.current = bridge;
+    setBleState(bridge.getSnapshot());
+
+    return () => {
+      bridge.close();
+      bleBridgeRef.current = null;
+    };
+  }, [bleCallsign, showToast]);
+
+  const handleConnectBlePeer = useCallback(async () => {
+    const res = await bleBridgeRef.current?.connectPeer();
+    if (!res || res.cancelled) return;
+    if (res.ok && res.peer) {
+      showToast(`Paired BLE phone peer ${res.peer.name} (online and offline sync active)`);
+    } else if (res.error) {
+      showToast(res.error);
+    }
+  }, [showToast]);
+
+  const handleDisconnectBlePeer = useCallback(
+    (peerId: string) => {
+      bleBridgeRef.current?.disconnectPeer(peerId);
+      showToast('Disconnected BLE mesh peer');
+    },
+    [showToast]
+  );
 
   const dismissAlert = useCallback(
     (id: string) => {
@@ -365,12 +552,29 @@ export function App() {
       });
 
       if (packet.camps && packet.camps.length > 0) {
+        const prevById = new Map(campsRef.current.map((c) => [c.id, c]));
         const { merged, updatedCount, newlyDestroyed } = mergeMeshCamps(
           campsRef.current,
           packet.camps
         );
         if (updatedCount > 0) {
           setCamps(merged);
+          for (const camp of merged) {
+            const before = prevById.get(camp.id);
+            const fp = campBleFingerprint(camp);
+            const changed =
+              before &&
+              (before.version !== camp.version ||
+                before.status !== camp.status ||
+                before.availableBeds !== camp.availableBeds ||
+                before.safetyLevel !== camp.safetyLevel);
+            if (changed) {
+              lastBleFingerprintByCampRef.current.set(camp.id, fp);
+              if (!packet.viaBle) {
+                void bleBridgeRef.current?.broadcastCamp(camp);
+              }
+            }
+          }
           setSyncEvents((prev) => [
             {
               id: `mesh-${Date.now()}`,
@@ -419,7 +623,11 @@ export function App() {
 
       if (packet.restoredCamp) {
         const restored = packet.restoredCamp;
+        lastBleFingerprintByCampRef.current.set(restored.id, campBleFingerprint(restored));
         setCamps((prev) => prev.map((c) => (c.id === restored.id ? restored : c)));
+        if (!packet.viaBle) {
+          void bleBridgeRef.current?.broadcastCamp(restored, { undoOverride: true });
+        }
       }
     };
 
@@ -473,11 +681,29 @@ export function App() {
         ...prev.slice(0, 29),
       ]);
 
+      if (manual && bleBridgeRef.current && bleState.peers.length > 0) {
+        for (const camp of campsRef.current) {
+          broadcastCampOverBle(camp);
+        }
+      }
+
       if (manual) {
-        showToast(`Local mesh gossip sent to ${peers.length} peer handsets`);
+        showToast(
+          bleState.peers.length > 0
+            ? `Mesh gossip sent to ${peers.length} peers (${bleState.peers.length} over BLE)`
+            : `Local mesh gossip sent to ${peers.length} peer handsets`
+        );
       }
     },
-    [adaptiveCycle.cycleSec, adaptiveCycle.regime, deviceCallsign, peers, showToast]
+    [
+      adaptiveCycle.cycleSec,
+      adaptiveCycle.regime,
+      bleState.peers.length,
+      broadcastCampOverBle,
+      deviceCallsign,
+      peers,
+      showToast,
+    ]
   );
 
   useEffect(() => {
@@ -586,6 +812,11 @@ export function App() {
     setAlerts((prev) => [emergencyAlert, ...prev]);
     setReports((prev) => [destructionReport, ...prev]);
 
+    const destroyedCamp = updatedCamps.find((c) => c.id === campId);
+    if (destroyedCamp) {
+      broadcastCampOverBle(destroyedCamp);
+    }
+
     transceiverRef.current?.broadcast({
       type: 'MESH_GOSSIP_SYNC',
       cycleSec: 4,
@@ -606,16 +837,23 @@ export function App() {
       durationMs: 10000,
       actionLabel: 'Undo',
       onAction: () => {
-        setCamps(priorCamps);
+        const restoredCamp: AidCamp = {
+          ...target,
+          version: target.version + 4,
+          lastUpdated: new Date().toISOString(),
+          lastUpdatedBy: `${deviceCallsign} (Undo)`,
+        };
+        setCamps(priorCamps.map((c) => (c.id === target.id ? restoredCamp : c)));
         setAlerts((prev) => prev.filter((a) => a.id !== alertId));
         setReports((prev) => prev.filter((r) => r.id !== reportId));
         transceiverRef.current?.broadcast({
           type: 'MESH_GOSSIP_SYNC',
           cycleSec: adaptiveCycle.cycleSec,
-          restoredCamp: target,
+          restoredCamp,
         });
-        if (operatingMode === 'BASE_CAMP_ONLINE') {
-          void pushCampToFirestore({ ...target, version: target.version + 4 });
+        broadcastCampOverBle(restoredCamp, { undoOverride: true });
+        if (operatingModeRef.current === 'BASE_CAMP_ONLINE') {
+          void pushCampToFirestore(restoredCamp);
           void deleteAlertFromFirestore(alertId);
         }
         showToast(`Restored ${target.name} to prior status`);
@@ -665,6 +903,7 @@ export function App() {
       modelName: res.modelName,
       latencyMs: res.latencyMs,
       multimodal: false,
+      fallbackReason: res.fallbackReason,
     });
     return res;
   };
@@ -718,6 +957,8 @@ export function App() {
               ...m,
               text: res.text,
               inferenceSource: res.inferenceSource,
+              modelName: res.modelName,
+              fallbackReason: res.fallbackReason,
               requestedMode: res.requestedMode,
               latencyMs: res.latencyMs,
               sourcesCited: res.sourcesCited,
@@ -735,6 +976,7 @@ export function App() {
       modelName: res.modelName,
       latencyMs: res.latencyMs,
       multimodal: Boolean(params.imageDataUrl),
+      fallbackReason: res.fallbackReason,
     });
   };
 
@@ -793,6 +1035,7 @@ export function App() {
         version: existingCamp.version + 1,
       };
       setCamps((prev) => prev.map((c) => (c.id === updatedCamp.id ? updatedCamp : c)));
+      broadcastCampOverBle(updatedCamp);
       transceiverRef.current?.broadcast({
         type: 'MESH_GOSSIP_SYNC',
         cycleSec: adaptiveCycle.cycleSec,
@@ -987,6 +1230,11 @@ export function App() {
       camps: nextCamps,
       alerts: newAlerts,
     });
+    for (const c of nextCamps) {
+      if (updateMap.has(c.id)) {
+        broadcastCampOverBle(c);
+      }
+    }
 
     showToast(
       syncRes.synced
@@ -1032,11 +1280,15 @@ export function App() {
         uncertaintyLogs: INITIAL_UNCERTAINTY_LOGS,
       });
     }
+    const resetCamps = INITIAL_AID_CAMPS.map((c) => ({ ...c, version: c.version + 5 }));
     transceiverRef.current?.broadcast({
       type: 'MESH_GOSSIP_SYNC',
       cycleSec: adaptiveCycle.cycleSec,
-      camps: INITIAL_AID_CAMPS.map((c) => ({ ...c, version: c.version + 5 })),
+      camps: resetCamps,
     });
+    for (const c of resetCamps) {
+      broadcastCampOverBle(c, { undoOverride: true });
+    }
     showToast('Demo scenario reset across local cache and cloud');
   };
 
@@ -1074,6 +1326,12 @@ export function App() {
           onMarkCampDestroyed={handleMarkCampDestroyed}
           onOpenSetup={() => setDiagnosticsOpen(true)}
           firebaseConfigured={firebaseState.configured}
+          bleSupported={bleState.supported}
+          bleConnecting={bleState.connecting}
+          blePeers={bleState.peers}
+          bleLastError={bleState.lastError}
+          onConnectBlePeer={handleConnectBlePeer}
+          onDisconnectBlePeer={handleDisconnectBlePeer}
         />
         <FirebaseDiagnosticsModal
           open={diagnosticsOpen}
@@ -1198,6 +1456,12 @@ export function App() {
             camps={camps}
             onTriggerManualGossip={() => triggerMeshGossip(true)}
             onSimulateIncomingPeerReport={handleSimulateIncomingPeerReport}
+            bleSupported={bleState.supported}
+            bleConnecting={bleState.connecting}
+            blePeers={bleState.peers}
+            bleLastError={bleState.lastError}
+            onConnectBlePeer={handleConnectBlePeer}
+            onDisconnectBlePeer={handleDisconnectBlePeer}
           />
         )}
 

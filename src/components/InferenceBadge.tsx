@@ -5,6 +5,7 @@ interface InferenceBadgeProps {
   source: InferenceSourceLabel;
   latencyMs?: number;
   requestedMode?: string;
+  fallbackReason?: string;
   compact?: boolean;
 }
 
@@ -12,6 +13,7 @@ export const InferenceBadge: React.FC<InferenceBadgeProps> = ({
   source,
   latencyMs,
   requestedMode,
+  fallbackReason,
   compact = false,
 }) => {
   const config =
@@ -24,13 +26,15 @@ export const InferenceBadge: React.FC<InferenceBadgeProps> = ({
       : source === 'IN_CLOUD'
         ? {
             dot: 'bg-accent',
-            label: compact ? 'In-cloud' : 'In-cloud · Gemini fallback',
+            label: compact ? 'In-cloud' : 'In-cloud · Cloud Gemini',
             title: 'Executed in cloud via Firebase AI Logic',
           }
         : {
             dot: 'bg-caution',
-            label: compact ? 'Local sandbox' : 'Offline sandbox (connect Firebase or Nano 4)',
-            title: `Requested Firebase AI Logic mode: ${requestedMode ?? 'hybrid'}. Enable Chrome Gemini Nano 4 or add Firebase credentials in Diagnostics for live model inference.`,
+            label: compact ? 'Offline rules' : 'Offline rules fallback',
+            title:
+              fallbackReason ??
+              `Deterministic local rules engine (requested mode: ${requestedMode ?? 'hybrid'}). Enable Chrome Gemini Nano 4 or configure Firebase Cloud access for neural inference.`,
           };
 
   return (

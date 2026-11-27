@@ -2,11 +2,15 @@ package com.crisisconnection.android
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -23,8 +27,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.BluetoothSearching
 import androidx.compose.material.icons.automirrored.outlined.Send
+import androidx.compose.material.icons.outlined.Bluetooth
+import androidx.compose.material.icons.outlined.BluetoothDisabled
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Download
@@ -66,9 +74,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import com.crisisconnection.android.data.CrisisSeedData
@@ -85,25 +95,38 @@ private enum class AndroidTab(val label: String, val icon: ImageVector) {
 
 class MainActivity : ComponentActivity() {
     private val repo by lazy { HybridAiRepository() }
+    private val bleMesh by lazy { BleMeshManager(applicationContext) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
             CrisisConnectionTheme {
-                CrisisConnectionAndroidApp(repo)
+                CrisisConnectionAndroidApp(repo = repo, bleMesh = bleMesh)
             }
         }
+    }
+
+    override fun onDestroy() {
+        bleMesh.stop()
+        super.onDestroy()
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun CrisisConnectionAndroidApp(repo: HybridAiRepository) {
+fun CrisisConnectionAndroidApp(
+    repo: HybridAiRepository,
+    bleMesh: BleMeshManager
+) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val semantic = LocalCrisisColors.current
     val dangerWeight by repo.dangerWeight.collectAsState()
+    val aiEngineStatus by repo.aiEngineStatus.collectAsState()
+    val bleStatus by bleMesh.bleStatus.collectAsState()
+    val blePeerCount by bleMesh.peerCount.collectAsState()
+    val lastMeshEvent by bleMesh.lastMeshEvent.collectAsState()
 
     var activeTab by remember { mutableStateOf(AndroidTab.CAMPS) }
     var offlineMode by remember { mutableStateOf(false) }
@@ -114,12 +137,24 @@ fun CrisisConnectionAndroidApp(repo: HybridAiRepository) {
 
     var query by remember { mutableStateOf("") }
     var answer by remember {
-        mutableStateOf("Ask for the safest camp with open beds, or tap an emergency prompt below.")
+        mutableStateOf("Ask for the safest camp with open beds, water reserves, or trauma protocols.")
     }
     var sourceLabel by remember { mutableStateOf("Ready") }
+    var engineDetail by remember { mutableStateOf("") }
+    var responseTier by remember { mutableStateOf<AiInferenceTier?>(null) }
     var packing by remember { mutableStateOf(false) }
     var asking by remember { mutableStateOf(false) }
     var expandedProtocolId by remember { mutableStateOf("proto-cpr") }
+    var permissionPrompted by remember { mutableStateOf(false) }
+
+    val latestCamps by rememberUpdatedState(camps)
+    val latestOfflineMode by rememberUpdatedState(offlineMode)
+
+    val blePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        bleMesh.refreshState()
+    }
 
     val rankedRoutes = remember(camps, dangerWeight) {
         SafePathRouter.rankOperationalCamps(450.0, 265.0, camps, dangerWeight)
@@ -129,13 +164,107 @@ fun CrisisConnectionAndroidApp(repo: HybridAiRepository) {
 
     LaunchedEffect(Unit) {
         repo.bootstrapCloudConfig()
+        repo.probeOnDeviceStatus()
+        if (!permissionPrompted && bleMesh.isBleHardwareSupported() && !bleMesh.hasRequiredPermissions()) {
+            permissionPrompted = true
+            blePermissionLauncher.launch(BleMeshManager.requiredPermissions())
+        }
     }
 
-    // Live Firestore camp sync strictly when online; detached in Offline mode
+    // Always-on BLE Mesh lifecycle (runs both when Online and when Offline)
+    DisposableEffect(bleMesh) {
+        bleMesh.setOnPacketReceived { packet, sourceAddress ->
+            scope.launch {
+                val merge = BleMeshMerger.mergeIntoList(latestCamps, packet)
+                if (merge.accepted && merge.updatedCamp != null) {
+                    camps = merge.camps
+                    merge.relayPacket?.let { relay ->
+                        bleMesh.relayPacket(relay, excludeAddress = sourceAddress)
+                    }
+                    if (!latestOfflineMode && merge.stateChanged) {
+                        repo.bridgeBleCampUpdate(
+                            updatedCamp = merge.updatedCamp,
+                            sourceCallsign = packet.s,
+                            isUndo = packet.undoOverride
+                        )
+                    }
+                }
+            }
+        }
+        bleMesh.start()
+        onDispose {
+            bleMesh.setOnPacketReceived(null)
+            bleMesh.stop()
+        }
+    }
+
+    // Live Firestore camp sync when online; detached in Offline mode while BLE continues running
     DisposableEffect(offlineMode) {
+        var initialHydrated = false
         val registration = if (!offlineMode) {
-            repo.observeCamps(CrisisSeedData.initialCamps) { updated ->
-                camps = updated
+            repo.observeCamps { remoteSnapshots, hasPendingWrites ->
+                val current = latestCamps
+                val remoteById = remoteSnapshots.associateBy { it.id }
+                val relayToBle = mutableListOf<Pair<AidCampRecord, Boolean>>()
+                var anyChanged = false
+
+                val merged = current.map { base ->
+                    val remote = remoteById[base.id] ?: return@map base
+                    val nextStatus = remote.status ?: base.status
+                    val nextBeds = (remote.availableBeds ?: base.availableBeds).coerceIn(0, remote.totalBeds ?: base.totalBeds)
+                    val nextTotalBeds = remote.totalBeds ?: base.totalBeds
+                    val nextSafety = (remote.safetyLevel ?: base.safetyLevel).coerceIn(1, 10)
+                    val nextUncertainty = remote.uncertaintyScore ?: base.uncertaintyScore
+                    val nextVersion = remote.version ?: base.version
+                    val nextUpdatedMs = remote.lastUpdatedMs
+                    val isRemoteUndo = remote.lastUpdatedBy.contains("Undo", ignoreCase = true)
+
+                    val fieldsDiffer = nextStatus != base.status ||
+                        nextBeds != base.availableBeds ||
+                        nextSafety != base.safetyLevel ||
+                        nextTotalBeds != base.totalBeds
+
+                    val shouldAccept = (!initialHydrated && base.lastUpdatedMs == 0L && (nextVersion >= base.version || fieldsDiffer)) ||
+                        nextVersion > base.version ||
+                        (nextVersion == base.version && nextUpdatedMs > base.lastUpdatedMs && fieldsDiffer) ||
+                        (isRemoteUndo && nextUpdatedMs > base.lastUpdatedMs && fieldsDiffer)
+
+                    if (!shouldAccept) return@map base
+
+                    anyChanged = true
+                    val updated = base.copy(
+                        status = nextStatus,
+                        availableBeds = nextBeds,
+                        totalBeds = nextTotalBeds,
+                        safetyLevel = nextSafety,
+                        uncertaintyScore = nextUncertainty,
+                        version = nextVersion,
+                        lastUpdatedMs = if (nextUpdatedMs > 0L) nextUpdatedMs else base.lastUpdatedMs
+                    )
+
+                    // Guard against echoing Firestore snapshots back to BLE: only relay genuine
+                    // remote new-version or remote undo updates after initial hydration.
+                    val originatedLocally = hasPendingWrites ||
+                        remote.lastUpdatedBy.contains("Android BLE Bridge", ignoreCase = true) ||
+                        remote.lastUpdatedBy.contains(bleMesh.callsign, ignoreCase = true)
+                    if (initialHydrated && !originatedLocally && (nextVersion > base.version || (isRemoteUndo && fieldsDiffer))) {
+                        relayToBle.add(updated to isRemoteUndo)
+                    }
+                    updated
+                }
+
+                initialHydrated = true
+                if (anyChanged) {
+                    camps = merged
+                }
+                relayToBle.forEach { (camp, isUndo) ->
+                    bleMesh.broadcastCamp(
+                        camp = camp,
+                        undoOverride = isUndo,
+                        hops = 2,
+                        timestampMs = camp.lastUpdatedMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+                    )
+                }
             }
         } else {
             null
@@ -152,27 +281,29 @@ fun CrisisConnectionAndroidApp(repo: HybridAiRepository) {
             title = { Text("Report ${target.code} destroyed") },
             text = {
                 Text(
-                    "This marks ${target.name} inoperable, zeros open beds, and recalculates evacuation routes."
+                    "This marks ${target.name} inoperable, zeros open beds, broadcasts over BLE mesh, and recalculates evacuation routes."
                 )
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        val prior = camps
+                        val nowMs = System.currentTimeMillis()
+                        val destroyedCamp = target.copy(
+                            status = "DESTROYED",
+                            availableBeds = 0,
+                            safetyLevel = 1,
+                            uncertaintyScore = 15,
+                            version = target.version + 3,
+                            lastUpdatedMs = nowMs
+                        )
                         camps = camps.map { c ->
-                            if (c.id == target.id) {
-                                c.copy(
-                                    status = "DESTROYED",
-                                    availableBeds = 0,
-                                    safetyLevel = 1,
-                                    version = c.version + 3
-                                )
-                            } else c
+                            if (c.id == target.id) destroyedCamp else c
                         }
                         campPendingDestroy = null
+                        bleMesh.broadcastCamp(destroyedCamp, undoOverride = false, timestampMs = nowMs)
                         scope.launch {
                             if (!offlineMode) {
-                                repo.broadcastCampDestroyed(target)
+                                repo.broadcastCampDestroyed(destroyedCamp)
                             }
                             val res = snackbarHostState.showSnackbar(
                                 message = "${target.name} marked destroyed. Routes recalculated.",
@@ -180,9 +311,19 @@ fun CrisisConnectionAndroidApp(repo: HybridAiRepository) {
                                 duration = SnackbarDuration.Long
                             )
                             if (res == SnackbarResult.ActionPerformed) {
-                                camps = prior
-                                if (!offlineMode) {
-                                    repo.restoreCamp(target)
+                                val undoMs = System.currentTimeMillis()
+                                val currentVer = latestCamps.firstOrNull { it.id == target.id }?.version
+                                    ?: destroyedCamp.version
+                                val restoredCamp = target.copy(
+                                    version = maxOf(currentVer + 1, target.version + 4),
+                                    lastUpdatedMs = undoMs
+                                )
+                                camps = latestCamps.map { c ->
+                                    if (c.id == target.id) restoredCamp else c
+                                }
+                                bleMesh.broadcastCamp(restoredCamp, undoOverride = true, timestampMs = undoMs)
+                                if (!latestOfflineMode) {
+                                    repo.restoreCamp(restoredCamp)
                                 }
                             }
                         }
@@ -223,7 +364,7 @@ fun CrisisConnectionAndroidApp(repo: HybridAiRepository) {
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Text(
-                                text = if (offlineMode) "Offline mode" else "Online",
+                                text = if (offlineMode) "Offline mode · BLE mesh on" else "Online · Dual sync",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (offlineMode) semantic.caution else MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -293,37 +434,48 @@ fun CrisisConnectionAndroidApp(repo: HybridAiRepository) {
                         selectedCamp = selectedCamp,
                         packCached = packCached,
                         packing = packing,
+                        bleStatus = bleStatus,
+                        blePeerCount = blePeerCount,
+                        bleCallsign = bleMesh.callsign,
+                        lastMeshEvent = lastMeshEvent,
+                        onBlePillClick = {
+                            when (bleStatus) {
+                                BleMeshStatus.PERMISSION_REQUIRED -> {
+                                    blePermissionLauncher.launch(BleMeshManager.requiredPermissions())
+                                }
+                                BleMeshStatus.BLUETOOTH_OFF, BleMeshStatus.IDLE -> {
+                                    bleMesh.refreshState()
+                                }
+                                else -> Unit
+                            }
+                        },
                         onSelectCamp = { selectedCampId = it },
                         onWarmUpPack = {
                             scope.launch {
                                 packing = true
-                                val warmed = repo.warmUpOnDeviceNano()
+                                val result = repo.warmUpOnDeviceNano()
                                 packCached = true
                                 packing = false
-                                snackbarHostState.showSnackbar(
-                                    if (warmed) {
-                                        "Field pack cached and on-device model warmed."
-                                    } else {
-                                        "Offline camp and protocol pack cached."
-                                    }
-                                )
+                                snackbarHostState.showSnackbar(result.summary)
                             }
                         },
                         onAdjustBeds = { target, delta ->
                             val nextBeds = (target.availableBeds + delta).coerceIn(0, target.totalBeds)
                             if (nextBeds != target.availableBeds) {
                                 val nextStatus = if (nextBeds <= 4) "OVERCROWDED" else "ACTIVE"
+                                val nowMs = System.currentTimeMillis()
+                                val updatedCamp = target.copy(
+                                    availableBeds = nextBeds,
+                                    status = nextStatus,
+                                    version = target.version + 1,
+                                    lastUpdatedMs = nowMs
+                                )
                                 camps = camps.map { c ->
-                                    if (c.id == target.id) {
-                                        c.copy(
-                                            availableBeds = nextBeds,
-                                            status = nextStatus,
-                                            version = c.version + 1
-                                        )
-                                    } else c
+                                    if (c.id == target.id) updatedCamp else c
                                 }
+                                bleMesh.broadcastCamp(updatedCamp, undoOverride = false, timestampMs = nowMs)
                                 if (!offlineMode) {
-                                    scope.launch { repo.updateCampBeds(target, nextBeds) }
+                                    scope.launch { repo.updateCampBeds(updatedCamp) }
                                 }
                             }
                         },
@@ -334,6 +486,10 @@ fun CrisisConnectionAndroidApp(repo: HybridAiRepository) {
                         query = query,
                         answer = answer,
                         sourceLabel = sourceLabel,
+                        engineDetail = engineDetail,
+                        responseTier = responseTier,
+                        aiEngineStatus = aiEngineStatus,
+                        offlineMode = offlineMode,
                         asking = asking,
                         onQueryChange = { query = it },
                         onRunQuery = { prompt ->
@@ -344,9 +500,13 @@ fun CrisisConnectionAndroidApp(repo: HybridAiRepository) {
                                     val res = repo.askFieldAssistant(prompt, camps, offlineStrict = offlineMode)
                                     answer = res.text
                                     sourceLabel = res.sourceLabel
+                                    engineDetail = res.engineDetail
+                                    responseTier = res.tier
                                 }.onFailure { err ->
                                     answer = "Unable to answer right now: ${err.message}"
-                                    sourceLabel = "Offline cache"
+                                    sourceLabel = HybridAiRepository.SOURCE_OFFLINE_RULES
+                                    engineDetail = err.message ?: "Unexpected query error"
+                                    responseTier = AiInferenceTier.OFFLINE_RULES
                                 }
                                 asking = false
                             }
@@ -368,9 +528,13 @@ fun CrisisConnectionAndroidApp(repo: HybridAiRepository) {
                                     val res = repo.askFieldAssistant(prompt, camps, offlineStrict = offlineMode)
                                     answer = res.text
                                     sourceLabel = res.sourceLabel
+                                    engineDetail = res.engineDetail
+                                    responseTier = res.tier
                                 }.onFailure { err ->
                                     answer = "Unable to answer right now: ${err.message}"
-                                    sourceLabel = "Offline cache"
+                                    sourceLabel = HybridAiRepository.SOURCE_OFFLINE_RULES
+                                    engineDetail = err.message ?: "Unexpected query error"
+                                    responseTier = AiInferenceTier.OFFLINE_RULES
                                 }
                                 asking = false
                             }
@@ -383,12 +547,109 @@ fun CrisisConnectionAndroidApp(repo: HybridAiRepository) {
 }
 
 @Composable
+private fun BleMeshStatusPill(
+    bleStatus: BleMeshStatus,
+    peerCount: Int,
+    callsign: String,
+    lastMeshEvent: String?,
+    onClick: () -> Unit
+) {
+    val semantic = LocalCrisisColors.current
+    val peerSuffix = if (peerCount == 1) "1 peer" else "$peerCount peers"
+    val (icon, tint, label) = when (bleStatus) {
+        BleMeshStatus.ACTIVE -> Triple(
+            if (peerCount > 0) Icons.Outlined.Bluetooth else Icons.AutoMirrored.Outlined.BluetoothSearching,
+            if (peerCount > 0) semantic.safe else MaterialTheme.colorScheme.secondary,
+            "BLE mesh · $peerSuffix"
+        )
+        BleMeshStatus.PERMISSION_REQUIRED -> Triple(
+            Icons.Outlined.BluetoothDisabled,
+            semantic.caution,
+            "BLE mesh · Tap to enable"
+        )
+        BleMeshStatus.BLUETOOTH_OFF -> Triple(
+            Icons.Outlined.BluetoothDisabled,
+            semantic.caution,
+            "BLE mesh · Bluetooth off"
+        )
+        BleMeshStatus.UNAVAILABLE -> Triple(
+            Icons.Outlined.BluetoothDisabled,
+            semantic.mutedInk,
+            "BLE unavailable"
+        )
+        BleMeshStatus.IDLE -> Triple(
+            Icons.AutoMirrored.Outlined.BluetoothSearching,
+            semantic.mutedInk,
+            "BLE mesh idle"
+        )
+    }
+
+    val clickable = bleStatus == BleMeshStatus.PERMISSION_REQUIRED ||
+        bleStatus == BleMeshStatus.BLUETOOTH_OFF ||
+        bleStatus == BleMeshStatus.IDLE
+
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = MaterialTheme.shapes.medium,
+        border = BorderStroke(1.dp, semantic.hairline),
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (clickable) Modifier.clickable(onClick = onClick) else Modifier)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = tint
+                    )
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                Text(
+                    text = callsign,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = semantic.mutedInk
+                )
+            }
+            if (!lastMeshEvent.isNullOrBlank()) {
+                Text(
+                    text = lastMeshEvent,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = semantic.mutedInk
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun CampsScreen(
     camps: List<AidCampRecord>,
     optimalRoute: RankedCampRoute?,
     selectedCamp: AidCampRecord,
     packCached: Boolean,
     packing: Boolean,
+    bleStatus: BleMeshStatus,
+    blePeerCount: Int,
+    bleCallsign: String,
+    lastMeshEvent: String?,
+    onBlePillClick: () -> Unit,
     onSelectCamp: (String) -> Unit,
     onWarmUpPack: () -> Unit,
     onAdjustBeds: (AidCampRecord, Int) -> Unit,
@@ -401,6 +662,16 @@ private fun CampsScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        item {
+            BleMeshStatusPill(
+                bleStatus = bleStatus,
+                peerCount = blePeerCount,
+                callsign = bleCallsign,
+                lastMeshEvent = lastMeshEvent,
+                onClick = onBlePillClick
+            )
+        }
+
         // Best Evacuation Camp Card
         optimalRoute?.let { best ->
             item {
@@ -472,7 +743,7 @@ private fun CampsScreen(
             }
         }
 
-        // Focused Selected Camp Card (no website-only trend charts or version clutter)
+        // Focused Selected Camp Card
         item {
             Surface(
                 color = MaterialTheme.colorScheme.surface,
@@ -624,6 +895,10 @@ private fun FieldAiScreen(
     query: String,
     answer: String,
     sourceLabel: String,
+    engineDetail: String,
+    responseTier: AiInferenceTier?,
+    aiEngineStatus: AiEngineStatus,
+    offlineMode: Boolean,
     asking: Boolean,
     onQueryChange: (String) -> Unit,
     onRunQuery: (String) -> Unit
@@ -631,8 +906,8 @@ private fun FieldAiScreen(
     val semantic = LocalCrisisColors.current
     val quickPrompts = listOf(
         "Safest camp with open beds right now",
-        "Adult unresponsive and not breathing, give CPR steps",
-        "Severe leg bleeding, tourniquet steps and trauma camp"
+        "Which camps have the most water and trauma kits?",
+        "Adult unresponsive and not breathing, give CPR steps"
     )
 
     LazyColumn(
@@ -642,6 +917,53 @@ private fun FieldAiScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        item {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = MaterialTheme.shapes.medium,
+                border = BorderStroke(1.dp, semantic.hairline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (aiEngineStatus.onDeviceReady) semantic.safe else semantic.caution)
+                            )
+                            Text(
+                                text = aiEngineStatus.onDeviceStatusLabel,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        Text(
+                            text = if (offlineMode) "Offline strict" else aiEngineStatus.cloudModelLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (offlineMode) semantic.caution else MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                    Text(
+                        text = aiEngineStatus.detail,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = semantic.mutedInk
+                    )
+                }
+            }
+        }
+
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 quickPrompts.forEach { sample ->
@@ -659,7 +981,7 @@ private fun FieldAiScreen(
             OutlinedTextField(
                 value = query,
                 onValueChange = onQueryChange,
-                label = { Text("Ask about camps, beds, CPR, or trauma") },
+                label = { Text("Ask about camps, supplies, water, CPR, or trauma") },
                 modifier = Modifier.fillMaxWidth(),
                 minLines = 2
             )
@@ -680,6 +1002,13 @@ private fun FieldAiScreen(
         }
 
         item {
+            val tierColor = when (responseTier) {
+                AiInferenceTier.ON_DEVICE_NANO -> semantic.safe
+                AiInferenceTier.CLOUD_GEMINI -> MaterialTheme.colorScheme.secondary
+                AiInferenceTier.OFFLINE_RULES -> semantic.caution
+                null -> semantic.mutedInk
+            }
+
             Surface(
                 color = MaterialTheme.colorScheme.surface,
                 shape = MaterialTheme.shapes.large,
@@ -690,11 +1019,29 @@ private fun FieldAiScreen(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(
-                        text = sourceLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = semantic.mutedInk
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(tierColor)
+                        )
+                        Text(
+                            text = sourceLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = tierColor
+                        )
+                    }
+                    if (engineDetail.isNotBlank()) {
+                        Text(
+                            text = engineDetail,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = semantic.mutedInk
+                        )
+                    }
                     HorizontalDivider(color = semantic.hairline)
                     Text(
                         text = answer,

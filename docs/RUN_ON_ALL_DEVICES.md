@@ -1,6 +1,6 @@
 # Running, Installing & Configuring Crisis Connection on Every Device
 
-This step-by-step guide covers **copy-and-install pre-built packages**, **configuring Firebase & AI access**, **connecting devices together (5G / Wi-Fi / LAN / Offline)**, and **building from source** across **Web (Desktop & Mobile PWA)**, **Chrome Extension (MV3 Side Panel)**, **Android (Kotlin + Compose)**, and **iOS / macOS (SwiftUI)**.
+This step-by-step guide covers **copy-and-install pre-built packages**, **configuring Firebase & AI access**, **connecting devices together (5G / Wi-Fi / BLE Mesh / Offline)**, and **building from source** across **Web (Desktop & Mobile PWA)**, **Chrome Extension (MV3 Side Panel)**, **Android (Kotlin + Compose)**, and **iOS / macOS (SwiftUI)**.
 
 ---
 
@@ -24,7 +24,7 @@ All pre-built distributables live in the [`releases/`](../releases/) directory o
 4. Tap **Install**.
 5. If Google Play Protect shows **"Blocked by Play Protect"** / **"Unrecognized app developer"** (standard for debug-signed hackathon APKs not published on Google Play):
    - Tap **More details** -> tap **Install anyway**.
-6. Tap **Open**. The app launches immediately with all 3 field tabs (**Camps**, **Field AI**, **Protocols**) and connects to live Cloud Firestore when online.
+6. Tap **Open**. The app launches immediately with all 3 field tabs (**Camps**, **Field AI**, **Protocols**), connects to live Cloud Firestore when online, and prompts for **Nearby devices (Bluetooth)** permission so the always-on BLE Mesh radio can sync directly with nearby Android, iOS, and Chrome Extension units both online and offline.
 
 ### C. Chrome / Brave / Edge Side Panel Extension (`releases/crisis-connection-chrome-extension.zip`)
 1. Download [`releases/crisis-connection-chrome-extension.zip`](../releases/crisis-connection-chrome-extension.zip) and extract/unzip it into a permanent folder on your computer (for example, `~/CrisisConnectionExtension`).
@@ -33,6 +33,7 @@ All pre-built distributables live in the [`releases/`](../releases/) directory o
 3. Turn **Developer mode** ON in the top-right corner.
 4. Click **Load unpacked** (top-left) and select the unzipped folder containing `manifest.json`.
 5. Click the puzzle-piece **Extensions** icon in your browser toolbar, pin **Crisis Connection**, and click its icon to open the lean Side Panel companion beside any tab.
+6. *(Optional BLE Mesh)* Click **Pair BLE** in the Side Panel header (or in the Web app's **Local mesh** tab) on Chrome, Brave, or Edge to link directly over Web Bluetooth to a nearby Android or iOS handset running Crisis Connection. Paired BLE links stay active in both **Online** and **Offline** modes.
 
 ### D. iPhone, iPad & macOS
 - **Instant install on any iPhone or iPad (No Mac or Apple Developer account needed):**
@@ -93,14 +94,28 @@ If you create your own Firebase project from scratch in the [Firebase Console](h
 
 ---
 
-## 3. How Devices Connect & Sync Together (WAN / 5G / Wi-Fi / LAN / Offline)
+## 3. How Devices Connect & Sync Together (Dual Internet + BLE Mesh)
+
+Crisis Connection runs **Dual Internet + BLE Mesh** simultaneously so phones and laptops sync over Cloud Firestore when connected AND directly over Bluetooth Low Energy (`BLE`) whenever nearby, even in total cellular/Wi-Fi blackouts.
+
+- **Shared Cross-Platform BLE GATT Wire Spec (Android + iOS + Web / Chrome Extension):**
+  - **Service UUID:** `7C1D0001-4B52-4953-4953-434F4E4E4543`
+  - **Characteristic UUID:** `7C1D0002-4B52-4953-4953-434F4E4E4543` (Read, Write, WriteWithoutResponse, Notify)
+  - **Compact JSON Payload (`<= 180` UTF-8 bytes):** carries camp ID, open beds, status (`A`/`O`/`D`/`X`), safety level, Lamport version, timestamp, multi-hop TTL (`0..3`), message ID deduplication (`m`), and Undo override (`u`).
+- **Online-to-Offline Bridging:** When an **Offline** Android or iOS handset sends a camp update over BLE to a nearby **Online** phone or Chrome Extension/Web tab, the online device applies the update immediately and bridges it up to **Cloud Firestore** without echo loops so distant base-camp dashboards receive it too.
 
 | Scenario | Network Needed | What Syncs Live |
 | :--- | :--- | :--- |
 | **Laptop Website <-> Phone App / Mobile PWA / Chrome Extension** | Any internet on each device (Laptop on Wi-Fi + Phone on 5G cellular, or same Wi-Fi) | **Real-time (~150-200 ms) via Cloud Firestore:** Adjusting beds (`-1 / +1 bed`), logging a field report (`Reconcile N` badge updates live on Laptop), reporting a camp **Destroyed** (Laptop map reroutes safest green path + shows red Critical Alert banner), clicking **Undo**, **Commit resolution**, or **Reset demo**. |
+| **Android <-> iOS <-> Chrome Extension / Web over BLE Mesh** | **Zero internet required** (Bluetooth ON; also runs simultaneously while Online!) | **Direct BLE GATT relay + multi-hop forwarding:** Android and iOS advertise and scan automatically; Chrome Extension and Web click **Pair BLE** to connect over Web Bluetooth. Camp bed counts, status (`A/O/D/X`), Destroy alerts, and Undo overrides sync peer-to-peer and bridge into Firestore on any online node. |
 | **Phone Browser Opening Laptop Dev/Preview Server Over Local Wi-Fi (LAN)** | Phone & Laptop on the same Wi-Fi router | Run `npm run dev` (`:5173`) or `npm run preview` (`:4173`) on your laptop and open the printed `Network: http://192.168.x.x:4173/` URL on your phone. *(Allow TCP port `4173`/`5173` in your laptop firewall if blocked.)* |
 | **2 Browser Tabs Offline on the Same Laptop** | **Zero internet** (DevTools Network Offline or Wi-Fi off) | **Real-time offline gossip via `BroadcastChannel`:** Open **Local mesh -> Open 2nd handset tab**, switch both to **Offline**, and test camp destruction (`4 s` Emergency burst), bed reports, and dropped hazards. |
-| **Single Phone or Laptop in Total Blackout (`Offline` / Airplane Mode)** | **Zero internet** | Detaches cloud listeners cleanly; runs local cached aid camps, offline Dijkstra routing, cached 6 emergency protocols, and on-device AI (Gemini Nano 4 / Apple Foundation Models / deterministic fallback). |
+| **Single Phone or Laptop in Total Blackout (`Offline` / Airplane Mode)** | **Zero internet** | Detaches cloud listeners cleanly while keeping BLE Mesh + `BroadcastChannel` active; runs local cached aid camps, offline Dijkstra routing, cached 6 emergency protocols, and on-device AI (Gemini Nano 4 / Apple Intelligence / transparent `Offline rules` fallback). |
+
+### Platform BLE Permissions Checklist
+- **Android (`android/app/src/main/AndroidManifest.xml`):** Declares `BLUETOOTH_SCAN` (`neverForLocation`), `BLUETOOTH_ADVERTISE`, `BLUETOOTH_CONNECT` (Android 12+), legacy `BLUETOOTH`, `BLUETOOTH_ADMIN`, `ACCESS_FINE_LOCATION` (`maxSdkVersion="30"`), and `android.hardware.bluetooth_le` (`required="false"`). Grant **Nearby devices** when prompted on launch.
+- **iOS & macOS (`Info.plist`):** When creating your Xcode App target (Section 4D), add the **`NSBluetoothAlwaysUsageDescription`** key in your target's **Info** tab, for example: `Crisis Connection uses Bluetooth Low Energy to relay aid camp updates with nearby responders when cellular or Wi-Fi is down.` *(On iOS Simulator, CoreBluetooth reports `.unsupported` and stays safely disabled without crashing.)*
+- **Chrome Extension & Web (`Pair BLE`):** Requires a Chromium browser with Web Bluetooth (Chrome, Brave, or Edge on Desktop or Android) over `chrome-extension://`, `https://`, or `http://localhost`. Click **Pair BLE** in the Extension header or **Local mesh** tab and pick any nearby Crisis Connection Android/iOS handset.
 
 ---
 
@@ -147,6 +162,7 @@ You can build from the command line using the included Gradle Wrapper (`./gradle
    - **File -> New -> Project -> App (SwiftUI)** (set Signing Team to your Apple ID under **Signing & Capabilities**).
    - **File -> Add Package Dependencies -> Add Local...** -> select the `ios/` folder -> link `CrisisConnectionCore`.
    - *(Optional for live Firebase)* Drag `GoogleService-Info.plist` into your Xcode App target (**Copy items if needed**).
+   - *(Required for live BLE Mesh on physical iPhone/iPad/Mac)* In your Xcode App target's **Info** tab (`Info.plist`), add **`Privacy - Bluetooth Always Usage Description`** (`NSBluetoothAlwaysUsageDescription`) with a short explanation such as `Crisis Connection uses Bluetooth Low Energy to relay aid camp updates with nearby responders when offline.`
    - Replace the generated `@main` App file with [`../ios/AppTemplate/CrisisConnectionApp.swift`](../ios/AppTemplate/CrisisConnectionApp.swift) (it launches `CrisisConnectionRootView()` so Xcode's auto-generated `ContentView.swift` cannot shadow the package UI; you can delete the generated `ContentView.swift`) and press **Cmd + R**.
    - *(If iOS prompts **"Untrusted Developer"** on first run with a free Apple ID: on your iPhone open **Settings -> General -> VPN & Device Management** -> tap your Apple ID -> tap **Trust**.)*
 
@@ -168,6 +184,7 @@ You can build from the command line using the included Gradle Wrapper (`./gradle
 | Laptop and phone changes do not sync | Either device is set to **Offline**, or Anonymous Auth isn't enabled on custom Firebase project | Ensure both devices show **Base camp / Online**, and confirm **Authentication -> Sign-in method -> Anonymous** is enabled in Firebase Console |
 | Camera or Microphone blocked on `http://192.168.x.x` | Browsers restrict `getUserMedia` and Speech API to HTTPS or `localhost` | Open the HTTPS site (`https://crisis-connection.web.app`) when testing camera or voice on mobile |
 | Chrome **Nano 4** shows `Unavailable` | Using non-Chrome browser, mobile browser, or Prompt API flag disabled | Use Chrome Desktop v139+ with `chrome://flags/#prompt-api-for-gemini-nano-multimodal-input` enabled, or rely on automatic Cloud Gemini / offline fallback |
-| Cloud AI shows **`Local sandbox` / `Offline cache`** on a new browser or debug APK | Firebase AI Logic enforces App Check on cloud Gemini calls | Open browser DevTools Console (or Android `adb logcat | grep DebugAppCheckProvider`), copy the printed `Firebase App Check debug token: <uuid>`, and register it in **Firebase Console -> App Check -> Apps -> Manage debug tokens** (or set `VITE_RECAPTCHA_SITE_KEY` for public web traffic) |
+| Cloud AI shows **`Offline rules`** with a reason note on a new browser or debug APK | Local on-device neural LLM (`Gemini Nano 4` / `Apple Intelligence`) is unavailable AND Firebase AI Logic enforces App Check on cloud Gemini calls | Read the inline reason shown under the `Offline rules` badge. For Cloud Gemini, open browser DevTools Console (or Android `adb logcat \| grep DebugAppCheckProvider`), copy the printed `Firebase App Check debug token: <uuid>`, and register it in **Firebase Console -> App Check -> Apps -> Manage debug tokens** (or set `VITE_RECAPTCHA_SITE_KEY` for public web traffic) |
+| **Pair BLE** button is disabled or finds no devices | Browser lacks Web Bluetooth (Safari/Firefox), Bluetooth is off, or nearby phone has not granted BLE permissions | Use Chrome, Brave, or Edge on Desktop or Android, turn Bluetooth ON on both devices, grant **Nearby devices** on Android or add `NSBluetoothAlwaysUsageDescription` to `Info.plist` on iOS, and keep Crisis Connection open on the phone |
 | iPhone says **"Untrusted Developer"** after Xcode install | Free Apple ID development certificate not yet trusted on device | Open iPhone **Settings -> General -> VPN & Device Management** -> select your Apple ID -> tap **Trust** |
 | Xcode builds iOS app cleanly but screen is blank / Simulator logs `cannot add handler to 0 from 0` | Xcode's auto-generated `ContentView.swift` shadowed `ContentView()`, or Simulator needs a clean reset | Ensure your `@main` App calls `CrisisConnectionRootView()` (from `CrisisConnectionCore`) and delete Xcode's default `ContentView.swift`. If Simulator still appears blank, run **Product -> Clean Build Folder** (`Shift + Cmd + K`) and **Device -> Erase All Content and Settings** in Simulator *(note: `cannot add handler to 0 from 0` and `PointerUI` lines are harmless iOS Simulator runtime logs)* |

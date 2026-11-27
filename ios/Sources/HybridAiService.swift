@@ -13,7 +13,20 @@ import FoundationModels
 public struct HybridFieldResponse: Sendable {
     public let text: String
     public let sourceLabel: String
+    public let engineNote: String
     public let ranOnDevice: Bool
+
+    public init(
+        text: String,
+        sourceLabel: String,
+        engineNote: String = "",
+        ranOnDevice: Bool
+    ) {
+        self.text = text
+        self.sourceLabel = sourceLabel
+        self.engineNote = engineNote
+        self.ranOnDevice = ranOnDevice
+    }
 }
 
 public enum CloudSyncStatus: Equatable, Sendable {
@@ -30,6 +43,7 @@ public enum CloudSyncStatus: Equatable, Sendable {
 @MainActor
 public final class HybridAiService: ObservableObject {
     @Published public private(set) var appleFoundationModelsReady: Bool = false
+    @Published public private(set) var localAiStatusDetail: String = "Checking Apple Intelligence..."
     @Published public private(set) var firebaseConfigured: Bool = false
     @Published public private(set) var cloudModelName: String = "gemini-3.5-flash-lite"
     @Published public private(set) var dangerWeight: Double = 0.45
@@ -75,17 +89,51 @@ public final class HybridAiService: ObservableObject {
         refreshOnDeviceAvailability()
     }
 
-    public func refreshOnDeviceAvailability() {
+    private func inspectAppleIntelligenceAvailability() -> (available: Bool, detail: String) {
         #if canImport(FoundationModels)
         if #available(iOS 26.0, macOS 26.0, *) {
-            appleFoundationModelsReady = FoundationModels.SystemLanguageModel.default.isAvailable
+            switch FoundationModels.SystemLanguageModel.default.availability {
+            case .available:
+                return (true, "Apple Intelligence on-device model ready")
+            case .unavailable(let reason):
+                switch reason {
+                case .deviceNotEligible:
+                    #if targetEnvironment(simulator)
+                    return (false, "Apple Intelligence unavailable on Simulator")
+                    #else
+                    return (false, "Apple Intelligence unavailable: device not eligible")
+                    #endif
+                case .appleIntelligenceNotEnabled:
+                    return (false, "Apple Intelligence disabled in Settings")
+                case .modelNotReady:
+                    return (false, "Apple Intelligence model assets downloading")
+                @unknown default:
+                    return (false, "Apple Intelligence unavailable on this device")
+                }
+            @unknown default:
+                return (false, "Apple Intelligence availability unrecognized")
+            }
         } else {
-            appleFoundationModelsReady = false
+            return (false, "Apple Intelligence requires iOS 26 or macOS 26+")
         }
         #else
-        appleFoundationModelsReady = false
+        return (false, "FoundationModels SDK unavailable in this build")
         #endif
+    }
+
+    public func refreshOnDeviceAvailability() {
+        let status = inspectAppleIntelligenceAvailability()
+        appleFoundationModelsReady = status.available
+        localAiStatusDetail = status.detail
         firebaseConfigured = CrisisConnectionBootstrap.isConfigured
+    }
+
+    private static func conciseError(_ error: Error) -> String {
+        let raw = error.localizedDescription
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.count <= 120 { return raw }
+        return String(raw.prefix(117)) + "..."
     }
 
     private func ensureAuthenticated() async -> Bool {
@@ -241,45 +289,69 @@ public final class HybridAiService: ObservableObject {
         camps: [AidCampRecord],
         offlineStrict: Bool
     ) async -> HybridFieldResponse {
+        let localStatus = inspectAppleIntelligenceAvailability()
+        appleFoundationModelsReady = localStatus.available
+        localAiStatusDetail = localStatus.detail
+
         let ranked = SafePathRouter.rankOperationalCamps(
             workerX: 450,
             workerY: 265,
             camps: camps,
             dangerWeight: dangerWeight
         )
-        let campContext = ranked.map { r in
-            "- [\(r.camp.code)] \(r.camp.name): Status=\(r.camp.status), Beds=\(r.camp.availableBeds)/\(r.camp.totalBeds), Safety=\(r.camp.safetyLevel)/10, Dist=\(r.distanceKm)km"
+        let rankedById = Dictionary(uniqueKeysWithValues: ranked.map { ($0.camp.id, $0) })
+        let campContext = camps.map { camp in
+            let routeNote: String
+            if let r = rankedById[camp.id] {
+                routeNote = "Dist=\(r.distanceKm)km (~\(r.etaMinutes)min)"
+            } else {
+                routeNote = "Route=Excluded"
+            }
+            return "- [\(camp.code)] \(camp.name) (\(camp.sector)): Status=\(camp.status), Beds=\(camp.availableBeds)/\(camp.totalBeds), Safety=\(camp.safetyLevel)/10, Water=\(camp.waterLiters)L, TraumaKits=\(camp.traumaKits), Power=\(camp.powerHoursLeft)h, \(routeNote)"
         }.joined(separator: "\n")
 
         let instructions = """
         YOU ARE CRISIS CONNECTION APPLE FIELD AI.
-        Answer concisely using the local aid camp database below. Prioritize human safety and CPR/triage accuracy.
-        LOCAL CAMPS (sorted safest first):
+        Answer concisely using the live local aid camp database below. Prioritize human safety and CPR/triage accuracy.
+        LIVE CAMPS:
         \(campContext)
         """
 
+        var localFailureReason = localStatus.detail
+
         // 1. Prefer Apple On-Device Foundation Models on iOS/macOS 26+
         #if canImport(FoundationModels)
-        if #available(iOS 26.0, macOS 26.0, *), FoundationModels.SystemLanguageModel.default.isAvailable {
+        if #available(iOS 26.0, macOS 26.0, *), localStatus.available {
             do {
                 let localSession = FoundationModels.LanguageModelSession(
                     model: FoundationModels.SystemLanguageModel.default,
                     instructions: instructions
                 )
                 let response = try await localSession.respond(to: query)
-                return HybridFieldResponse(
-                    text: response.content,
-                    sourceLabel: "On-device",
-                    ranOnDevice: true
-                )
+                let trimmed = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return HybridFieldResponse(
+                        text: trimmed,
+                        sourceLabel: "On-device · Apple Intelligence",
+                        engineNote: "Answered on-device via Apple FoundationModels.",
+                        ranOnDevice: true
+                    )
+                }
+                localFailureReason = "Apple Intelligence returned an empty response"
             } catch {
-                // Fall through to cloud or local deterministic engine
+                localFailureReason = "Apple Intelligence error: \(Self.conciseError(error))"
             }
         }
         #endif
 
         // 2. Cloud Gemini fallback via Firebase AI Logic on App-Check-isolated "crisis-ai" app
-        if !offlineStrict && CrisisConnectionBootstrap.isConfigured {
+        var cloudFailureReason: String
+        if offlineStrict {
+            cloudFailureReason = "Offline mode enabled"
+        } else if !CrisisConnectionBootstrap.isConfigured {
+            cloudFailureReason = CrisisConnectionBootstrap.configurationIssue
+                ?? "Firebase not configured (add GoogleService-Info.plist)"
+        } else {
             do {
                 let ai = FirebaseAI.firebaseAI(app: CrisisConnectionBootstrap.aiApp, backend: .googleAI())
                 let model = ai.generativeModel(
@@ -287,34 +359,58 @@ public final class HybridAiService: ObservableObject {
                     systemInstruction: ModelContent(role: "system", parts: instructions)
                 )
                 let response = try await model.generateContent(query)
-                if let text = response.text, !text.isEmpty {
+                if let text = response.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
                     return HybridFieldResponse(
                         text: text,
-                        sourceLabel: "Cloud",
+                        sourceLabel: "Cloud · Gemini",
+                        engineNote: "Model \(cloudModelName) via Firebase AI Logic (\(localFailureReason)).",
                         ranOnDevice: false
                     )
                 }
+                cloudFailureReason = "Cloud AI returned an empty response"
             } catch {
-                // Fall through to deterministic local fallback
+                cloudFailureReason = "Cloud AI error: \(Self.conciseError(error))"
             }
         }
 
-        // 3. Deterministic offline fallback engine
+        // 3. Honest deterministic offline rules fallback
+        let engineNote = [localFailureReason, cloudFailureReason]
+            .filter { !$0.isEmpty }
+            .joined(separator: "; ")
+
         return HybridFieldResponse(
-            text: buildLocalFallback(query: query, ranked: ranked, camps: camps),
-            sourceLabel: "Offline cache",
-            ranOnDevice: true
+            text: Self.buildLocalFallback(query: query, ranked: ranked, camps: camps),
+            sourceLabel: "Offline rules fallback",
+            engineNote: engineNote.isEmpty ? "Deterministic local rules engine." : engineNote,
+            ranOnDevice: false
         )
     }
 
-    private func buildLocalFallback(
+    nonisolated internal static func buildLocalFallback(
         query: String,
         ranked: [RankedCampRoute],
         camps: [AidCampRecord]
     ) -> String {
         let lower = query.lowercased()
+        let operational = camps.filter { $0.status != "DESTROYED" }
+        let destroyed = camps.filter { $0.status == "DESTROYED" }
+        let rankedById = Dictionary(uniqueKeysWithValues: ranked.map { ($0.camp.id, $0) })
+
+        // 1. Check for emergency medical protocols first when clinical/purification intent is explicit.
+        let asksWaterPurify = lower.contains("purif")
+            || lower.contains("boil")
+            || lower.contains("bleach")
+            || lower.contains("cholera")
+            || lower.contains("sanit")
+            || lower.contains("drink")
+            || lower.contains("clean water")
+        let asksWaterSupply = lower.contains("water") && !asksWaterPurify
+
         if let proto = CrisisSeedData.protocols.first(where: { p in
-            p.keywords.contains(where: { lower.contains($0) }) || lower.contains(p.category.lowercased())
+            if p.id == "proto-water" {
+                return asksWaterPurify
+            }
+            return p.keywords.contains(where: { lower.contains($0) }) || lower.contains(p.category.lowercased())
         }) {
             let steps = proto.steps.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
             let nearest = ranked.first.map { r in
@@ -323,11 +419,95 @@ public final class HybridAiService: ObservableObject {
             return "\(proto.title)\n\(proto.summary)\n\n\(steps)\n\nWarnings: \(proto.warnings.joined(separator: " · "))\(nearest)"
         }
 
+        // 2. Specific camp lookup (by code, id, or distinctive name token)
+        if let matched = matchSpecificCamp(in: lower, camps: camps) {
+            let routeText: String
+            if let r = rankedById[matched.id] {
+                routeText = "Route: \(r.distanceKm) km (~\(r.etaMinutes) min)"
+            } else if matched.status == "DESTROYED" {
+                routeText = "Route: Excluded (camp marked DESTROYED)"
+            } else {
+                routeText = "Route: No open beds available"
+            }
+
+            var lines = [
+                "\(matched.name) (\(matched.code)) · \(matched.status)",
+                "Sector: \(matched.sector)",
+                "Beds: \(matched.availableBeds)/\(matched.totalBeds) open · Safety \(matched.safetyLevel)/10 · Uncertainty \(matched.uncertaintyScore)%",
+                "Supplies: \(matched.waterLiters) L water · \(matched.traumaKits) trauma kits · \(matched.powerHoursLeft) h power",
+                routeText
+            ]
+            if !matched.latestChangeNote.isEmpty {
+                lines.append("Latest note: \(matched.latestChangeNote)")
+            }
+            if matched.status == "DESTROYED", let alt = ranked.first {
+                lines.append("Recommended alternative: \(alt.camp.name) (\(alt.camp.code)), \(alt.camp.availableBeds) open beds, safety \(alt.camp.safetyLevel)/10, \(alt.distanceKm) km (~\(alt.etaMinutes) min).")
+            }
+            return lines.joined(separator: "\n")
+        }
+
+        // 3. Live supply & resource queries computed from current camps state
+        if asksWaterSupply {
+            let byWater = operational.sorted { $0.waterLiters > $1.waterLiters }
+            let totalWater = byWater.reduce(0) { $0 + $1.waterLiters }
+            let rows = byWater.map { c in
+                "- \(c.name) (\(c.code)): \(c.waterLiters) L water · \(c.availableBeds) open beds · Safety \(c.safetyLevel)/10"
+            }.joined(separator: "\n")
+            return "Live operational water reserves: \(totalWater) L across \(byWater.count) camps.\n\(rows)"
+        }
+
+        if lower.contains("trauma") || lower.contains("kit") || lower.contains("medical suppl") || lower.contains("suppl") {
+            let byKits = operational.sorted { $0.traumaKits > $1.traumaKits }
+            let totalKits = byKits.reduce(0) { $0 + $1.traumaKits }
+            let rows = byKits.map { c in
+                "- \(c.name) (\(c.code)): \(c.traumaKits) trauma kits · \(c.waterLiters) L water · \(c.availableBeds) open beds"
+            }.joined(separator: "\n")
+            return "Live operational trauma kits: \(totalKits) across \(byKits.count) camps.\n\(rows)"
+        }
+
+        if lower.contains("power") || lower.contains("generator") || lower.contains("battery") || lower.contains("electric") {
+            let byPower = operational.sorted { $0.powerHoursLeft > $1.powerHoursLeft }
+            let lowPower = byPower.filter { $0.powerHoursLeft <= 6 }
+            let rows = byPower.map { c in
+                "- \(c.name) (\(c.code)): \(c.powerHoursLeft) h generator power · Status \(c.status)"
+            }.joined(separator: "\n")
+            let alert = lowPower.isEmpty
+                ? ""
+                : "\nLow power warning (<= 6 h): \(lowPower.map(\.name).joined(separator: ", "))"
+            return "Live camp power reserves:\n\(rows)\(alert)"
+        }
+
+        if lower.contains("destroyed") || lower.contains("damaged") || lower.contains("hazard") || lower.contains("unsafe") {
+            let damaged = camps.filter { $0.status == "DAMAGED" || $0.status == "OVERCROWDED" }
+            let destroyedText = destroyed.isEmpty
+                ? "None"
+                : destroyed.map { "\($0.name) (\($0.code))" }.joined(separator: ", ")
+            let damagedText = damaged.isEmpty
+                ? "None"
+                : damaged.map { "\($0.name) (\($0.code), \($0.status), safety \($0.safetyLevel)/10)" }.joined(separator: ", ")
+            let safeTop = ranked.first.map { r in
+                "Safest operational option: \(r.camp.name) (\(r.camp.code)), safety \(r.camp.safetyLevel)/10, \(r.camp.availableBeds) open beds."
+            } ?? "No operational camps with open beds remain."
+            return "Destroyed camps: \(destroyedText)\nDamaged or overcrowded camps: \(damagedText)\n\(safeTop)"
+        }
+
+        if lower.contains("all camp") || lower.contains("every camp") || lower.contains("summary") || lower.contains("overview") || lower.contains("total bed") || lower.contains("how many bed") {
+            let totalOpen = operational.reduce(0) { $0 + $1.availableBeds }
+            let totalCapacity = operational.reduce(0) { $0 + $1.totalBeds }
+            let rows = camps.map { c in
+                "- \(c.name) (\(c.code)): \(c.status) · \(c.availableBeds)/\(c.totalBeds) beds · Safety \(c.safetyLevel)/10"
+            }.joined(separator: "\n")
+            return "Sector live totals: \(totalOpen)/\(totalCapacity) open beds across \(operational.count) operational camps (\(destroyed.count) destroyed).\n\(rows)"
+        }
+
+        // 4. Default safest evacuation recommendation from live SafePathRouter ranking
         guard let best = ranked.first else {
             return "No operational aid camps with available beds remain in the local cache."
         }
 
-        let destroyed = camps.filter { $0.status == "DESTROYED" }
+        let runnerUp = ranked.dropFirst().first.map { r in
+            "\nBackup camp: \(r.camp.name) (\(r.camp.code)), \(r.camp.availableBeds) open beds, safety \(r.camp.safetyLevel)/10, \(r.distanceKm) km (~\(r.etaMinutes) min)."
+        } ?? ""
         let excluded = destroyed.isEmpty
             ? ""
             : "\nExcluded destroyed camps: \(destroyed.map(\.name).joined(separator: ", "))"
@@ -335,8 +515,31 @@ public final class HybridAiService: ObservableObject {
         return """
         Recommended safest camp: \(best.camp.name) (\(best.camp.code))
         Distance: \(best.distanceKm) km (~\(best.etaMinutes) min)
-        Availability: \(best.camp.availableBeds)/\(best.camp.totalBeds) open beds · Safety \(best.camp.safetyLevel)/10\(excluded)
+        Availability: \(best.camp.availableBeds)/\(best.camp.totalBeds) open beds · Safety \(best.camp.safetyLevel)/10
+        Supplies: \(best.camp.waterLiters) L water · \(best.camp.traumaKits) trauma kits · \(best.camp.powerHoursLeft) h power\(runnerUp)\(excluded)
         """
+    }
+
+    nonisolated private static func matchSpecificCamp(in lowerQuery: String, camps: [AidCampRecord]) -> AidCampRecord? {
+        for camp in camps {
+            if lowerQuery.contains(camp.code.lowercased())
+                || lowerQuery.contains(camp.id.lowercased())
+                || lowerQuery.contains(camp.name.lowercased()) {
+                return camp
+            }
+            let distinctiveTokens = camp.name
+                .lowercased()
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { token in
+                    token.count >= 4 && ![
+                        "camp", "base", "site", "field", "central", "relief", "shelter", "hospital", "clinic", "annex"
+                    ].contains(token)
+                }
+            if distinctiveTokens.contains(where: { lowerQuery.contains($0) }) {
+                return camp
+            }
+        }
+        return nil
     }
 
     // MARK: - Pure Cross-Platform Decoding, State Transitions & Payload Builders
@@ -646,6 +849,31 @@ public final class HybridAiService: ObservableObject {
             let errorMessage = error?.localizedDescription
             Task { @MainActor [weak self] in
                 self?.handleWriteResult(errorMessage: errorMessage, operation: "Log field report")
+            }
+        }
+    }
+
+    /// Bridges an accepted incoming BLE mesh update into Firestore when online without
+    /// re-incrementing `version`, so offline Android/iOS peers reach the cloud via this device.
+    public func bridgeMeshCampUpdate(
+        _ camp: AidCampRecord,
+        sourceCallsign: String,
+        isUndo: Bool = false
+    ) async {
+        let seq = nextCampWriteSequence(for: camp.id)
+        guard await ensureAuthenticated() else { return }
+        guard campWriteSequenceByCamp[camp.id] == seq else { return }
+
+        let firestore = Firestore.firestore()
+        let nowIso = Self.isoTimestamp()
+        let updatedBy = isUndo
+            ? "BLE Mesh (\(sourceCallsign) Undo)"
+            : "BLE Mesh (\(sourceCallsign))"
+        let payload = Self.campDocumentDictionary(camp, nowIso: nowIso, updatedBy: updatedBy)
+        firestore.collection("aidCamps").document(camp.id).setData(payload, merge: true) { [weak self] error in
+            let errorMessage = error?.localizedDescription
+            Task { @MainActor [weak self] in
+                self?.handleWriteResult(errorMessage: errorMessage, operation: "Bridge BLE update")
             }
         }
     }

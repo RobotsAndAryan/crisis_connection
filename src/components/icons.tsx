@@ -4,6 +4,7 @@ import {
   AlertOctagon as LucideAlertOctagon,
   AlertTriangle as LucideAlertTriangle,
   Battery as LucideBattery,
+  Bluetooth as LucideBluetooth,
   BookOpen as LucideBookOpen,
   Camera as LucideCamera,
   Check as LucideCheck,
@@ -82,6 +83,7 @@ export const ActivityIcon = makeIcon(LucideActivity);
 export const AlertOctagonIcon = makeIcon(LucideAlertOctagon);
 export const AlertTriangleIcon = makeIcon(LucideAlertTriangle);
 export const BatteryIcon = makeIcon(LucideBattery);
+export const BluetoothIcon = makeIcon(LucideBluetooth);
 export const BookOpenIcon = makeIcon(LucideBookOpen);
 export const CameraIcon = makeIcon(LucideCamera);
 export const CheckIcon = makeIcon(LucideCheck);

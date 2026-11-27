@@ -21,7 +21,7 @@ import {
   UncertaintyLogEntry,
 } from '../types/crisis';
 import { getFirebaseRuntime } from './firebase';
-import { findBestCampRoutes } from './pathfinding';
+import { computeRouteToCamp, findBestCampRoutes } from './pathfinding';
 
 export interface OnDeviceCapabilityStatus {
   chromePromptApiDetected: boolean;
@@ -236,12 +236,98 @@ ${protocolBlock}`;
   };
 }
 
+function matchCampFromQuery(queryLower: string, camps: AidCamp[]): AidCamp | null {
+  for (const camp of camps) {
+    const nameLower = camp.name.toLowerCase();
+    const codeLower = camp.code.toLowerCase();
+    const idLower = camp.id.toLowerCase();
+    if (
+      queryLower.includes(nameLower) ||
+      queryLower.includes(codeLower) ||
+      queryLower.includes(idLower)
+    ) {
+      return camp;
+    }
+    const tokens = nameLower
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 4 && !['camp', 'field', 'base', 'site', 'shelter', 'clinic', 'hospital', 'relief', 'central'].includes(t));
+    if (tokens.some((tok) => queryLower.includes(tok))) {
+      return camp;
+    }
+  }
+  return null;
+}
+
+function summarizeCloudError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return 'Cloud Gemini request failed';
+
+  if (/app[- ]?check|debug token|recaptcha|attestation|401|403|forbidden|permission/i.test(cleaned)) {
+    return 'Cloud App Check token unregistered';
+  }
+  if (/failed to fetch|network|offline|timeout|timed out|abort|err_internet/i.test(cleaned)) {
+    return 'Cloud network unreachable';
+  }
+  if (/quota|429|rate limit|resource_exhausted/i.test(cleaned)) {
+    return 'Cloud Gemini quota limit reached';
+  }
+  if (/404|no longer available|not found/i.test(cleaned)) {
+    return 'Cloud Gemini model unavailable';
+  }
+  return `Cloud error: ${cleaned.slice(0, 72)}${cleaned.length > 72 ? '...' : ''}`;
+}
+
+export function summarizeFallbackReason(params: {
+  nanoStatus: OnDeviceCapabilityStatus;
+  operatingMode: OperatingMode;
+  requestedMode: InferenceMode;
+  configured: boolean;
+  error?: unknown;
+}): string {
+  const parts: string[] = [];
+
+  switch (params.nanoStatus.availability) {
+    case 'unsupported':
+      parts.push('Chrome Nano API unavailable');
+      break;
+    case 'downloadable':
+      parts.push('Chrome Nano 4 not downloaded yet');
+      break;
+    case 'downloading':
+      parts.push('Chrome Nano 4 download in progress');
+      break;
+    case 'unavailable':
+      parts.push('Chrome Nano 4 unavailable on this hardware');
+      break;
+    case 'available':
+      if (params.requestedMode !== InferenceMode.ONLY_IN_CLOUD) {
+        parts.push('Chrome Nano 4 session failed');
+      }
+      break;
+  }
+
+  if (
+    params.operatingMode === 'FIELD_OFFLINE' ||
+    params.requestedMode === InferenceMode.ONLY_ON_DEVICE
+  ) {
+    parts.push('Offline mode (cloud disabled)');
+  } else if (!params.configured) {
+    parts.push('Firebase cloud not configured');
+  } else {
+    parts.push(summarizeCloudError(params.error));
+  }
+
+  return parts.join('; ');
+}
+
 /**
- * Deterministic local fallback responder — used ONLY when BOTH Chrome Gemini Nano 4
- * AND Firebase Cloud credentials are unavailable, so the app remains testable offline
- * while transparently reporting `LOCAL_FALLBACK_ENGINE` (never spoofing Firebase AI).
+ * Deterministic local fallback responder, used ONLY when BOTH Chrome Gemini Nano 4
+ * AND Cloud Gemini are unavailable. Computes dynamic answers directly from live
+ * camps, hazards, routes, and cached protocols while transparently reporting
+ * `LOCAL_FALLBACK_ENGINE` (never pretending to be a neural model).
  */
-function buildDeterministicLocalFallback(params: {
+export function buildDeterministicLocalFallback(params: {
   query: string;
   workerPos: Coordinates;
   camps: AidCamp[];
@@ -253,23 +339,50 @@ function buildDeterministicLocalFallback(params: {
   const { query, workerPos, camps, hazards, protocols, dangerWeight, hasImage } = params;
   const qLower = query.toLowerCase();
   const routing = findBestCampRoutes(workerPos, camps, hazards, dangerWeight, 1);
+  const operational = camps.filter((c) => c.status !== 'DESTROYED');
+  const destroyed = camps.filter((c) => c.status === 'DESTROYED');
+  const activeHazards = hazards
+    .filter((h) => h.active)
+    .sort((a, b) => b.dangerLevel - a.dangerLevel);
 
-  // Check if medical / emergency protocol query
-  const matchedProtocol = protocols.find(
-    (p) =>
-      p.keywords.some((kw) => qLower.includes(kw)) ||
-      qLower.includes(p.category.toLowerCase())
-  );
+  const isWaterPurificationQuery =
+    /(purify|boil|bleach|cholera|sanit|filter|disinfect|treat water)/i.test(qLower);
+  const isSupplyInventoryQuery =
+    !isWaterPurificationQuery &&
+    /(water|trauma kit|kits|suppl|power|generator|fuel|battery|most|highest|stock|reserve)/i.test(
+      qLower
+    );
+  const isHazardQuery =
+    /(hazard|danger|avoid|blocked|collapse|flood|gas leak|road|corridor|unsafe)/i.test(qLower);
+  const isOverviewQuery =
+    /(all camp|every camp|compare|overview|list camp|summary|how many beds total|total beds|capacity|destroyed|damaged|overcrowded)/i.test(
+      qLower
+    );
 
+  // Match emergency medical/survival protocol, avoiding false match of "water" on camp supply inventory queries.
+  const matchedProtocol = isSupplyInventoryQuery
+    ? undefined
+    : protocols.find((p) => {
+        if (p.id === 'proto-water' && !isWaterPurificationQuery && /(camp|most|liters|supply)/i.test(qLower)) {
+          return false;
+        }
+        return (
+          p.keywords.some((kw) => qLower.includes(kw)) ||
+          qLower.includes(p.category.toLowerCase())
+        );
+      });
+
+  const specificCamp = matchCampFromQuery(qLower, camps);
   const lines: string[] = [];
 
   if (hasImage) {
     lines.push(
-      `**Multimodal Photo Attached** *(Enable Chrome Gemini Nano 4 or configure Firebase Cloud credentials in Setup to run live visual inference via \`firebase/ai\`)*`
+      `**Photo attached:** Visual analysis requires Chrome Gemini Nano 4 or live Cloud Gemini (currently running deterministic offline rules).`
     );
     lines.push('');
   }
 
+  // 1. Emergency medical or survival protocol match
   if (matchedProtocol) {
     lines.push(`### Protocol: ${matchedProtocol.title} (${matchedProtocol.severity})`);
     lines.push(matchedProtocol.summary);
@@ -277,32 +390,211 @@ function buildDeterministicLocalFallback(params: {
     matchedProtocol.steps.forEach((s, i) => lines.push(`${i + 1}. ${s}`));
     lines.push('');
     lines.push(`**Critical warnings:** ${matchedProtocol.warnings.join(' · ')}`);
+
+    const traumaCandidates =
+      matchedProtocol.category === 'TRAUMA' || matchedProtocol.category === 'CARDIAC'
+        ? operational
+            .filter(
+              (c) =>
+                c.availableBeds > 0 &&
+                c.capabilities.some((cap) => /trauma|triage|surgery|hospital/i.test(cap))
+            )
+            .sort((a, b) => b.supplies.traumaKits - a.supplies.traumaKits)
+        : [];
+
     if (routing.safestOptimalRoute) {
       const destCamp = camps.find((c) => c.id === routing.safestOptimalRoute?.campId);
       lines.push('');
       lines.push(
-        `**Nearest safe evacuation camp:** **${routing.safestOptimalRoute.campName}**: ${destCamp?.availableBeds ?? 0} open beds, safety ${destCamp?.safetyLevel ?? '?'}/10, ${routing.safestOptimalRoute.totalDistanceKm} km (ETA ~${routing.safestOptimalRoute.etaMinutes} min).`
+        `**Nearest safe evacuation camp:** **${routing.safestOptimalRoute.campName}**: ${destCamp?.availableBeds ?? 0} open beds, safety ${destCamp?.safetyLevel ?? '?'}/10, ${destCamp?.supplies.traumaKits ?? 0} trauma kits, ${routing.safestOptimalRoute.totalDistanceKm} km (ETA ~${routing.safestOptimalRoute.etaMinutes} min).`
+      );
+    }
+    if (traumaCandidates.length > 0 && traumaCandidates[0].id !== routing.safestOptimalRoute?.campId) {
+      const topTrauma = traumaCandidates[0];
+      lines.push(
+        `**Highest trauma-kit reserve:** **${topTrauma.name} (${topTrauma.code})** with ${topTrauma.supplies.traumaKits} trauma kits and ${topTrauma.availableBeds} open beds.`
       );
     }
     return lines.join('\n');
   }
 
-  // Otherwise answer camp / routing / status query from downloaded local DB
+  // 2. Specific camp inspection or direct-route hazard inquiry
+  if (specificCamp) {
+    const safeToCamp =
+      specificCamp.status !== 'DESTROYED'
+        ? computeRouteToCamp(workerPos, specificCamp, hazards, Math.max(0.45, dangerWeight))
+        : null;
+    const directToCamp =
+      specificCamp.status !== 'DESTROYED'
+        ? computeRouteToCamp(workerPos, specificCamp, hazards, 0)
+        : null;
+
+    lines.push(`### Camp status: **${specificCamp.name} (${specificCamp.code})**`);
+    lines.push(
+      `- **Status and capacity:** **${specificCamp.status}** · **${specificCamp.availableBeds}/${specificCamp.totalBeds} open beds** · Safety **${specificCamp.safetyLevel}/10** · Uncertainty **${specificCamp.uncertaintyScore}%**`
+    );
+    lines.push(
+      `- **Live supplies:** **${specificCamp.supplies.waterLiters} L** clean water · **${specificCamp.supplies.traumaKits}** trauma kits · **${specificCamp.supplies.powerHoursLeft} h** generator power`
+    );
+    lines.push(`- **Capabilities:** ${specificCamp.capabilities.join(', ')}`);
+
+    if (specificCamp.status === 'DESTROYED') {
+      lines.push(
+        `- **Evacuation warning:** ${specificCamp.name} is marked DESTROYED and excluded from routing.`
+      );
+      if (routing.safestOptimalRoute) {
+        lines.push(
+          `- **Divert to safest alternative:** **${routing.safestOptimalRoute.campName}** (${routing.safestOptimalRoute.totalDistanceKm} km, ETA ~${routing.safestOptimalRoute.etaMinutes} min, danger ${routing.safestOptimalRoute.avgDangerLevel}/10).`
+        );
+      }
+    } else if (safeToCamp) {
+      lines.push(
+        `- **Safe route:** ${safeToCamp.totalDistanceKm} km (~${safeToCamp.etaMinutes} min), avg danger **${safeToCamp.avgDangerLevel}/10**, max danger **${safeToCamp.maxDangerLevel}/10**`
+      );
+      if (
+        directToCamp &&
+        (directToCamp.hazardsCrossed.length > 0 ||
+          directToCamp.maxDangerLevel > safeToCamp.maxDangerLevel)
+      ) {
+        lines.push('');
+        lines.push(
+          `**Why avoid the direct route (${directToCamp.totalDistanceKm} km):** It crosses ${directToCamp.hazardsCrossed.join(', ') || 'compromised road segments'} (max danger **${directToCamp.maxDangerLevel}/10**). Detouring along the safe corridor (${safeToCamp.totalDistanceKm} km) lowers peak danger to **${safeToCamp.maxDangerLevel}/10**.`
+        );
+      }
+    }
+    return lines.join('\n');
+  }
+
+  // 3. Supply, water, trauma kit, and generator power rankings from live camp data
+  if (isSupplyInventoryQuery) {
+    if (operational.length === 0) {
+      lines.push('**CRITICAL ALERT:** No operational aid camps remain in the local database.');
+      return lines.join('\n');
+    }
+
+    const byWater = [...operational].sort(
+      (a, b) => b.supplies.waterLiters - a.supplies.waterLiters
+    );
+    const byTrauma = [...operational].sort(
+      (a, b) => b.supplies.traumaKits - a.supplies.traumaKits
+    );
+    const byPower = [...operational].sort(
+      (a, b) => b.supplies.powerHoursLeft - a.supplies.powerHoursLeft
+    );
+    const lowPower = operational.filter((c) => c.supplies.powerHoursLeft <= 10);
+
+    lines.push('### Live camp supply reserves (operational camps)');
+    lines.push(
+      `- **Most clean water:** **${byWater[0].name} (${byWater[0].code})** with **${byWater[0].supplies.waterLiters} L** (${byWater[0].availableBeds} open beds, safety ${byWater[0].safetyLevel}/10)`
+    );
+    lines.push(
+      `- **Most trauma kits:** **${byTrauma[0].name} (${byTrauma[0].code})** with **${byTrauma[0].supplies.traumaKits} kits** (${byTrauma[0].availableBeds} open beds, safety ${byTrauma[0].safetyLevel}/10)`
+    );
+    lines.push(
+      `- **Longest generator reserve:** **${byPower[0].name} (${byPower[0].code})** with **${byPower[0].supplies.powerHoursLeft} h** remaining`
+    );
+    lines.push('');
+    lines.push('**All operational camps ranked by trauma kits and water:**');
+    for (const c of byTrauma) {
+      lines.push(
+        `- **${c.name} (${c.code}):** ${c.supplies.traumaKits} trauma kits · ${c.supplies.waterLiters} L water · ${c.supplies.powerHoursLeft} h power · ${c.availableBeds}/${c.totalBeds} beds`
+      );
+    }
+    if (lowPower.length > 0) {
+      lines.push('');
+      lines.push(
+        `**Low-power watch (<= 10h fuel):** ${lowPower.map((c) => `${c.name} (${c.supplies.powerHoursLeft}h)`).join(', ')}`
+      );
+    }
+    return lines.join('\n');
+  }
+
+  // 4. Active hazards and corridor danger query
+  if (isHazardQuery) {
+    lines.push(`### Active sector hazards (${activeHazards.length})`);
+    if (activeHazards.length === 0) {
+      lines.push('- No active hazard zones recorded in the local database.');
+    } else {
+      for (const hz of activeHazards) {
+        lines.push(
+          `- **${hz.name}** (${hz.type}, danger **${hz.dangerLevel}/10**): ${hz.description}`
+        );
+      }
+    }
+    if (routing.safestOptimalRoute) {
+      lines.push('');
+      lines.push(
+        `**Safest hazard-avoiding route:** **${routing.safestOptimalRoute.campName}** (${routing.safestOptimalRoute.totalDistanceKm} km, ETA ~${routing.safestOptimalRoute.etaMinutes} min, avg danger ${routing.safestOptimalRoute.avgDangerLevel}/10).`
+      );
+    }
+    if (
+      routing.pureShortestRoute &&
+      routing.safestOptimalRoute &&
+      routing.pureShortestRoute.campId !== routing.safestOptimalRoute.campId
+    ) {
+      lines.push(
+        `**Avoid direct shortcut to ${routing.pureShortestRoute.campName}:** Intersects ${routing.pureShortestRoute.hazardsCrossed.join(', ') || 'high-risk road'} (max danger ${routing.pureShortestRoute.maxDangerLevel}/10).`
+      );
+    }
+    return lines.join('\n');
+  }
+
+  // 5. Fleet-wide camp capacity and status overview
+  if (isOverviewQuery) {
+    const totalOpen = operational.reduce((sum, c) => sum + c.availableBeds, 0);
+    const totalCap = operational.reduce((sum, c) => sum + c.totalBeds, 0);
+    const sortedBySafetyBeds = [...camps].sort((a, b) => {
+      if (a.status === 'DESTROYED' && b.status !== 'DESTROYED') return 1;
+      if (b.status === 'DESTROYED' && a.status !== 'DESTROYED') return -1;
+      return b.availableBeds * b.safetyLevel - a.availableBeds * a.safetyLevel;
+    });
+
+    lines.push(
+      `### Sector aid camp summary (${operational.length}/${camps.length} operational, ${totalOpen}/${totalCap} open beds)`
+    );
+    for (const c of sortedBySafetyBeds) {
+      const route = routing.rankedRoutes.find((r) => r.campId === c.id);
+      const eta = route ? ` · ETA ${route.etaMinutes}m` : '';
+      lines.push(
+        `- **${c.name} (${c.code}):** ${c.status} · **${c.availableBeds}/${c.totalBeds} beds** · Safety ${c.safetyLevel}/10 · ${c.supplies.waterLiters}L water · ${c.supplies.traumaKits} kits${eta}`
+      );
+    }
+    if (activeHazards.length > 0) {
+      lines.push('');
+      lines.push(
+        `**Active hazards (${activeHazards.length}):** ${activeHazards.map((h) => `${h.name} (${h.dangerLevel}/10)`).join(', ')}`
+      );
+    }
+    return lines.join('\n');
+  }
+
+  // 6. Default: Safest optimal camp routing computed from live camps & hazards
   if (routing.safestOptimalRoute) {
     const best = camps.find((c) => c.id === routing.safestOptimalRoute!.campId)!;
-    lines.push(
-      `### Recommended safest camp: **${best.name} (${best.code})**`
-    );
+    lines.push(`### Recommended safest camp: **${best.name} (${best.code})**`);
     lines.push(
       `- **Distance and ETA:** ${routing.safestOptimalRoute.totalDistanceKm} km (~${routing.safestOptimalRoute.etaMinutes} min)`
     );
     lines.push(
       `- **Availability and safety:** **${best.availableBeds}/${best.totalBeds} open beds** · Safety **${best.safetyLevel}/10** · Uncertainty **${best.uncertaintyScore}%**`
     );
+    lines.push(
+      `- **Supplies:** ${best.supplies.waterLiters} L water · ${best.supplies.traumaKits} trauma kits · ${best.supplies.powerHoursLeft} h power`
+    );
     lines.push(`- **Capabilities:** ${best.capabilities.join(', ')}`);
     lines.push(
-      `- **Weighted route cost (\`distance × danger\`):** ${routing.safestOptimalRoute.weightedScore} (avg danger ${routing.safestOptimalRoute.avgDangerLevel}/10)`
+      `- **Weighted route cost (\`distance x danger\`):** ${routing.safestOptimalRoute.weightedScore} (avg danger ${routing.safestOptimalRoute.avgDangerLevel}/10)`
     );
+
+    const backupRoute = routing.rankedRoutes.find(
+      (r) => r.campId !== routing.safestOptimalRoute!.campId
+    );
+    if (backupRoute) {
+      const backupCamp = camps.find((c) => c.id === backupRoute.campId);
+      lines.push(
+        `- **Backup option:** **${backupRoute.campName}** (${backupCamp?.availableBeds ?? 0} beds, safety ${backupCamp?.safetyLevel ?? '?'}/10, ${backupRoute.totalDistanceKm} km, ETA ~${backupRoute.etaMinutes} min)`
+      );
+    }
 
     if (
       routing.pureShortestRoute &&
@@ -315,10 +607,11 @@ function buildDeterministicLocalFallback(params: {
       );
     }
   } else {
-    lines.push('**CRITICAL ALERT:** No operational aid camps with available beds found in the local cache.');
+    lines.push(
+      '**CRITICAL ALERT:** No operational aid camps with available beds found in the local cache.'
+    );
   }
 
-  const destroyed = camps.filter((c) => c.status === 'DESTROYED');
   if (destroyed.length > 0) {
     lines.push('');
     lines.push(
@@ -337,6 +630,7 @@ export interface FieldQueryResult {
   latencyMs: number;
   sourcesCited: string[];
   highlightedCampId?: string;
+  fallbackReason?: string;
 }
 
 /**
@@ -386,6 +680,8 @@ export async function queryFieldAssistantStream(params: {
     if (imgPart) parts.push(imgPart);
   }
 
+  let lastAiError: unknown = null;
+
   if (ai) {
     try {
       // If Firebase cloud isn't configured yet, force ONLY_ON_DEVICE so Chrome Nano 4 still runs live!
@@ -414,6 +710,7 @@ export async function queryFieldAssistantStream(params: {
 
       let finalText = '';
       let actualSource: InferenceSourceLabel = 'IN_CLOUD';
+      let usedModel = cloudModel;
 
       try {
         const streamResult = await model.generateContentStream(parts, { timeout: 25_000 });
@@ -454,6 +751,7 @@ export async function queryFieldAssistantStream(params: {
           throw new Error('Firebase AI returned an empty response.');
         }
         actualSource = mapSdkInferenceSource(unaryResult.response.inferenceSource);
+        usedModel = backupModel;
         params.onChunk?.(finalText);
       }
 
@@ -463,12 +761,13 @@ export async function queryFieldAssistantStream(params: {
         text: finalText,
         inferenceSource: actualSource,
         requestedMode,
-        modelName: actualSource === 'ON_DEVICE' ? 'Gemini Nano 4 (On-Device)' : cloudModel,
+        modelName: actualSource === 'ON_DEVICE' ? 'Gemini Nano 4 (On-Device)' : usedModel,
         latencyMs,
         sourcesCited,
         highlightedCampId: bestCampId,
       };
     } catch (err) {
+      lastAiError = err;
       console.info(
         '[CrisisConnection] Firebase AI Logic fallback engaged:',
         err instanceof Error ? err.message : err
@@ -476,7 +775,16 @@ export async function queryFieldAssistantStream(params: {
     }
   }
 
-  // Transparent local deterministic fallback when Chrome Nano 4 & Firebase keys aren't enabled yet
+  const nanoStatus = await checkOnDeviceNanoStatus();
+  const fallbackReason = summarizeFallbackReason({
+    nanoStatus,
+    operatingMode: params.operatingMode,
+    requestedMode,
+    configured,
+    error: lastAiError,
+  });
+
+  // Transparent local deterministic fallback when Chrome Nano 4 & Cloud Gemini are unavailable
   const fallbackText = buildDeterministicLocalFallback({
     query: params.query,
     workerPos: params.workerPos,
@@ -492,10 +800,11 @@ export async function queryFieldAssistantStream(params: {
     text: fallbackText,
     inferenceSource: 'LOCAL_FALLBACK_ENGINE',
     requestedMode,
-    modelName: 'Offline Rules Engine (Configure Firebase / Chrome Nano 4)',
+    modelName: 'Offline rules (deterministic)',
     latencyMs: Math.round(performance.now() - start),
     sourcesCited,
     highlightedCampId: bestCampId,
+    fallbackReason,
   };
 }
 

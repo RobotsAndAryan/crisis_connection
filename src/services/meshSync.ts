@@ -13,6 +13,7 @@ export interface MeshPacket {
   reports?: FieldReport[];
   hazards?: HazardZone[];
   restoredCamp?: AidCamp;
+  viaBle?: boolean;
 }
 
 export interface AdaptiveCycleResult {

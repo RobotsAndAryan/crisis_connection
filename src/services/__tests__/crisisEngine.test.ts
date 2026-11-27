@@ -3,13 +3,30 @@ import {
   INITIAL_AID_CAMPS,
   INITIAL_FIELD_REPORTS,
   INITIAL_HAZARD_ZONES,
+  INITIAL_PROTOCOLS,
   INITIAL_UNCERTAINTY_LOGS,
 } from '../../data/seedData';
 import { computeRouteToCamp, findBestCampRoutes } from '../pathfinding';
 import { computeAdaptiveMeshCycle, mergeMeshCamps } from '../meshSync';
 import { mergeCloudCampsIntoLocal } from '../localStorageDb';
 import {
+  applyBleCampUpdate,
+  BLE_MESH_CHAR_UUID,
+  BLE_MESH_CHAR_UUID_CANONICAL,
+  BLE_MESH_MAX_BYTES,
+  BLE_MESH_SERVICE_UUID,
+  BLE_MESH_SERVICE_UUID_CANONICAL,
+  BlePacketDeduplicator,
+  bleCodeToCampStatus,
+  campStatusToBleCode,
+  createBleMeshPacket,
+  decodeBleMeshPacket,
+  encodeBleMeshPacket,
+} from '../bleMeshClient';
+import {
+  buildDeterministicLocalFallback,
   detectPatternsAndForecastCloud,
+  queryFieldAssistantStream,
   resolveConflictsCloud,
 } from '../hybridAI';
 
@@ -158,5 +175,197 @@ describe('Crisis Connection — Conflict Resolution & Pattern Forecasting', () =
     expect(forecast.predictions.length).toBeGreaterThan(0);
     expect(forecast.baseReorganizationPlan.length).toBeGreaterThan(0);
     expect(forecast.systemicPatterns.length).toBeGreaterThan(0);
+  });
+});
+
+describe('Crisis Connection: Shared BLE Mesh Wire Protocol & Merge Rules', () => {
+  it('exposes exact cross-platform GATT service and characteristic UUIDs', () => {
+    expect(BLE_MESH_SERVICE_UUID_CANONICAL).toBe('7C1D0001-4B52-4953-4953-434F4E4E4543');
+    expect(BLE_MESH_CHAR_UUID_CANONICAL).toBe('7C1D0002-4B52-4953-4953-434F4E4E4543');
+    expect(BLE_MESH_SERVICE_UUID).toBe(BLE_MESH_SERVICE_UUID_CANONICAL.toLowerCase());
+    expect(BLE_MESH_CHAR_UUID).toBe(BLE_MESH_CHAR_UUID_CANONICAL.toLowerCase());
+  });
+
+  it('round-trips all status codes (A/O/D/X) within <= 180 UTF-8 bytes and exact JSON keys', () => {
+    const baseCamp = INITIAL_AID_CAMPS.find((c) => c.id === 'camp-east')!;
+    const cases = [
+      { status: 'ACTIVE' as const, code: 'A' as const, beds: 14 },
+      { status: 'OVERCROWDED' as const, code: 'O' as const, beds: 2 },
+      { status: 'DAMAGED' as const, code: 'D' as const, beds: 3 },
+      { status: 'DESTROYED' as const, code: 'X' as const, beds: 0 },
+    ];
+
+    for (const tc of cases) {
+      expect(campStatusToBleCode(tc.status)).toBe(tc.code);
+      expect(bleCodeToCampStatus(tc.code)).toBe(tc.status);
+
+      const pkt = createBleMeshPacket(
+        { ...baseCamp, status: tc.status, availableBeds: tc.beds, safetyLevel: 6, version: 19 },
+        {
+          senderCallsign: 'EXT-4F2A',
+          msgId: `msg-${tc.code}-1234`,
+          hopsRemaining: 3,
+          undoOverride: false,
+          timestampMs: 1764282456789,
+        }
+      );
+
+      const bytes = encodeBleMeshPacket(pkt);
+      expect(bytes.byteLength).toBeLessThanOrEqual(BLE_MESH_MAX_BYTES);
+
+      const rawJson = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
+      expect(Object.keys(rawJson).sort()).toEqual(
+        ['b', 'h', 'id', 'm', 's', 'sf', 'st', 't', 'u', 'v', 'ver'].sort()
+      );
+      expect(rawJson.st).toBe(tc.code);
+      expect(rawJson.v).toBe(1);
+
+      const decoded = decodeBleMeshPacket(bytes);
+      expect(decoded).toEqual(pkt);
+
+      // Also verify DataView decoding (Web Bluetooth characteristic.value shape)
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      expect(decodeBleMeshPacket(view)).toEqual(pkt);
+    }
+
+    expect(decodeBleMeshPacket('{"v":2,"m":"bad"}')).toBeNull();
+    expect(decodeBleMeshPacket('not-json')).toBeNull();
+  });
+
+  it('deduplicates repeated msgIds and decrements multi-hop relay TTL', () => {
+    const deduper = new BlePacketDeduplicator(256);
+    const campNorth = INITIAL_AID_CAMPS.find((c) => c.id === 'camp-north')!;
+    const incoming = createBleMeshPacket(
+      {
+        ...campNorth,
+        status: 'OVERCROWDED',
+        availableBeds: 3,
+        safetyLevel: 7,
+        version: campNorth.version + 2,
+      },
+      {
+        senderCallsign: 'AND-7B1C',
+        msgId: 'ble-dedupe-001',
+        hopsRemaining: 3,
+        timestampMs: Date.now() + 5000,
+      }
+    );
+
+    const first = applyBleCampUpdate(INITIAL_AID_CAMPS, incoming, { seenMsgIds: deduper });
+    expect(first.accepted).toBe(true);
+    expect(first.reason).toBe('accepted');
+    expect(first.updatedCamp?.availableBeds).toBe(3);
+    expect(first.updatedCamp?.status).toBe('OVERCROWDED');
+    expect(first.relayPacket?.h).toBe(2);
+    expect(first.relayPacket?.m).toBe('ble-dedupe-001');
+
+    // Replaying the exact same msgId must be dropped immediately
+    const duplicate = applyBleCampUpdate(first.camps, incoming, { seenMsgIds: deduper });
+    expect(duplicate.accepted).toBe(false);
+    expect(duplicate.reason).toBe('duplicate');
+    expect(duplicate.relayPacket).toBeUndefined();
+
+    // A hop-0 packet is accepted if newer, clamps beds to totalBeds, and does not produce a relayPacket
+    const finalHop = {
+      ...incoming,
+      m: 'ble-dedupe-002',
+      b: campNorth.totalBeds + 99,
+      ver: campNorth.version + 3,
+      h: 0,
+    };
+    const hopRes = applyBleCampUpdate(first.camps, finalHop, { seenMsgIds: deduper });
+    expect(hopRes.accepted).toBe(true);
+    expect(hopRes.updatedCamp?.availableBeds).toBe(campNorth.totalBeds);
+    expect(hopRes.relayPacket).toBeUndefined();
+  });
+
+  it('honors Undo override (u=1) even when incoming version is <= local destroyed version', () => {
+    const campEast = INITIAL_AID_CAMPS.find((c) => c.id === 'camp-east')!;
+    const destroyedCamps = INITIAL_AID_CAMPS.map((c) =>
+      c.id === 'camp-east'
+        ? { ...c, status: 'DESTROYED' as const, availableBeds: 0, safetyLevel: 1, version: c.version + 3 }
+        : c
+    );
+
+    // Without undo override, an older version is rejected as stale
+    const stalePacket = createBleMeshPacket(
+      { ...campEast, status: 'ACTIVE', availableBeds: 14, safetyLevel: 5, version: campEast.version },
+      { senderCallsign: 'IOS-2A9F', msgId: 'stale-1', undoOverride: false, timestampMs: Date.now() }
+    );
+    const staleRes = applyBleCampUpdate(destroyedCamps, stalePacket);
+    expect(staleRes.accepted).toBe(false);
+    expect(staleRes.reason).toBe('stale');
+
+    // With u=1 Undo override, the restoration overrides the destroyed state
+    const undoPacket = createBleMeshPacket(
+      { ...campEast, status: 'ACTIVE', availableBeds: 14, safetyLevel: 5, version: campEast.version },
+      { senderCallsign: 'IOS-2A9F', msgId: 'undo-1', undoOverride: true, timestampMs: Date.now() + 1000 }
+    );
+    expect(undoPacket.u).toBe(1);
+    const undoRes = applyBleCampUpdate(destroyedCamps, undoPacket);
+    expect(undoRes.accepted).toBe(true);
+    expect(undoRes.updatedCamp?.status).toBe('ACTIVE');
+    expect(undoRes.updatedCamp?.availableBeds).toBe(14);
+    expect(undoRes.updatedCamp?.safetyLevel).toBe(5);
+    expect(undoRes.updatedCamp?.version).toBeGreaterThanOrEqual(campEast.version + 3);
+  });
+});
+
+describe('Crisis Connection: Honest Local AI Fallback Telemetry & Dynamic Rules', () => {
+  it('surfaces explicit fallbackReason when Nano 4 and Cloud Gemini are unavailable', async () => {
+    const res = await queryFieldAssistantStream({
+      query: 'Which camp has the most trauma kits and clean water?',
+      operatingMode: 'FIELD_OFFLINE',
+      workerPos: { x: 450, y: 265 },
+      camps: INITIAL_AID_CAMPS,
+      hazards: INITIAL_HAZARD_ZONES,
+      protocols: INITIAL_PROTOCOLS,
+      dangerWeight: 0.45,
+    });
+
+    expect(res.inferenceSource).toBe('LOCAL_FALLBACK_ENGINE');
+    expect(res.modelName).toContain('Offline rules');
+    expect(res.fallbackReason).toBeTruthy();
+    expect(res.fallbackReason).toContain('Chrome Nano API unavailable');
+    expect(res.fallbackReason).toContain('Offline mode');
+  });
+
+  it('dynamically answers supply, specific-camp route hazard, and protocol questions from live state', () => {
+    const supplyReply = buildDeterministicLocalFallback({
+      query: 'Which camp has the most trauma kits and clean water?',
+      workerPos: { x: 450, y: 265 },
+      camps: INITIAL_AID_CAMPS,
+      hazards: INITIAL_HAZARD_ZONES,
+      protocols: INITIAL_PROTOCOLS,
+      dangerWeight: 0.45,
+      hasImage: false,
+    });
+    expect(supplyReply).toContain('Meridian Central Base Camp');
+    expect(supplyReply).toContain('4200 L');
+    expect(supplyReply).toContain('95 kits');
+
+    const harborReply = buildDeterministicLocalFallback({
+      query: 'Why should I avoid the direct route to Harbor Bridge?',
+      workerPos: { x: 450, y: 265 },
+      camps: INITIAL_AID_CAMPS,
+      hazards: INITIAL_HAZARD_ZONES,
+      protocols: INITIAL_PROTOCOLS,
+      dangerWeight: 0.45,
+      hasImage: false,
+    });
+    expect(harborReply).toContain('Harbor Bridge Relief Site');
+    expect(harborReply).toContain('Collapsed Hwy-4 Overpass');
+
+    const cprReply = buildDeterministicLocalFallback({
+      query: 'Adult unresponsive, give CPR steps',
+      workerPos: { x: 450, y: 265 },
+      camps: INITIAL_AID_CAMPS,
+      hazards: INITIAL_HAZARD_ZONES,
+      protocols: INITIAL_PROTOCOLS,
+      dangerWeight: 0.45,
+      hasImage: false,
+    });
+    expect(cprReply).toContain('Adult & Child CPR');
+    expect(cprReply).toContain('100');
   });
 });

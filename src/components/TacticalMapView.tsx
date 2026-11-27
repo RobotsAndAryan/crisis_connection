@@ -39,6 +39,7 @@ interface TacticalMapViewProps {
     inferenceSource: InferenceSourceLabel;
     latencyMs: number;
     highlightedCampId?: string;
+    fallbackReason?: string;
   }>;
   onOpenReportForCamp: (campId: string) => void;
 }
@@ -101,6 +102,7 @@ export const TacticalMapView: React.FC<TacticalMapViewProps> = ({
     text: string;
     inferenceSource: InferenceSourceLabel;
     latencyMs: number;
+    fallbackReason?: string;
   } | null>(null);
   const [askingMap, setAskingMap] = useState<boolean>(false);
 
@@ -177,6 +179,7 @@ export const TacticalMapView: React.FC<TacticalMapViewProps> = ({
         text: res.text,
         inferenceSource: res.inferenceSource,
         latencyMs: res.latencyMs,
+        fallbackReason: res.fallbackReason,
       });
       if (res.highlightedCampId) {
         setSelectedCampId(res.highlightedCampId);
@@ -330,6 +333,7 @@ export const TacticalMapView: React.FC<TacticalMapViewProps> = ({
                     <InferenceBadge
                       source={mapAnswer.inferenceSource}
                       latencyMs={mapAnswer.latencyMs}
+                      fallbackReason={mapAnswer.fallbackReason}
                       compact
                     />
                     <button
@@ -341,6 +345,9 @@ export const TacticalMapView: React.FC<TacticalMapViewProps> = ({
                     </button>
                   </div>
                 </div>
+                {mapAnswer.inferenceSource === 'LOCAL_FALLBACK_ENGINE' && mapAnswer.fallbackReason && (
+                  <p className="mb-2 text-[11px] text-ink-muted">{mapAnswer.fallbackReason}</p>
+                )}
                 <FormattedText text={mapAnswer.text} className="text-xs" />
               </div>
             )}

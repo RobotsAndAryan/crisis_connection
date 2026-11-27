@@ -20,6 +20,7 @@ data class AidCampRecord(
     val traumaKits: Int = 0,
     val powerHoursLeft: Int = 0,
     val version: Int = 1,
+    val lastUpdatedMs: Long = 0L,
     val isMainBase: Boolean = false,
     val bedHistory6h: List<Int> = emptyList(),
     val latestChangeNote: String = ""

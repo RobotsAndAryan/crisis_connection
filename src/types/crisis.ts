@@ -146,6 +146,7 @@ export interface MeshPeer {
   signalStrength: number; // 0-100
   batteryPct: number;
   isLiveTab?: boolean;
+  isBlePeer?: boolean;
   pendingUpdates: number;
 }
 
@@ -157,7 +158,7 @@ export interface MeshSyncEvent {
   cycleIntervalSec: number;
   recordsExchanged: number;
   summary: string;
-  channel: 'BROADCAST_CHANNEL' | 'SIMULATED_MESH';
+  channel: 'BROADCAST_CHANNEL' | 'BLE_MESH' | 'SIMULATED_MESH';
 }
 
 export interface CctvBedAnalysisResult {
@@ -231,6 +232,7 @@ export interface InferenceTelemetryEntry {
   modelName: string;
   latencyMs: number;
   multimodal: boolean;
+  fallbackReason?: string;
 }
 
 export interface RemoteConfigParams {
@@ -259,6 +261,8 @@ export interface ChatMessage {
   imageDataUrl?: string;
   voiceUsed?: boolean;
   inferenceSource?: InferenceSourceLabel;
+  modelName?: string;
+  fallbackReason?: string;
   requestedMode?: string;
   latencyMs?: number;
   sourcesCited?: string[];

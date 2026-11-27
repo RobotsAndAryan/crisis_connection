@@ -1,0 +1,1034 @@
+import Combine
+import Foundation
+#if canImport(CoreBluetooth)
+import CoreBluetooth
+#endif
+
+// MARK: - Shared Cross-Platform BLE Mesh Wire Spec (Android / iOS / Web byte-for-byte)
+
+public enum BleMeshSpec {
+    public static let protocolVersion: Int = 1
+    public static let serviceUUIDString: String = "7C1D0001-4B52-4953-4953-434F4E4E4543"
+    public static let characteristicUUIDString: String = "7C1D0002-4B52-4953-4953-434F4E4E4543"
+    public static let maxPayloadBytes: Int = 180
+    public static let defaultHops: Int = 3
+    public static let maxSeenMessages: Int = 256
+}
+
+/// Compact UTF-8 JSON packet exchanged over GATT characteristic `7C1D0002-...` (<= 180 bytes).
+/// Keys match Android (`BleMeshPacket.kt`) and Web (`bleMeshClient.ts`) byte-for-byte:
+/// `{"v":1,"m":"...","s":"IOS-4F2A","id":"camp-east","b":14,"st":"A","sf":5,"ver":8,"t":1795732055000,"h":3,"u":0}`
+public struct BleMeshPacket: Codable, Equatable, Hashable, Sendable {
+    public let v: Int
+    public let m: String
+    public let s: String
+    public let id: String
+    public let b: Int
+    public let st: String
+    public let sf: Int
+    public let ver: Int
+    public let t: Int64
+    public let h: Int
+    public let u: Int
+
+    public init(
+        v: Int = BleMeshSpec.protocolVersion,
+        m: String,
+        s: String,
+        id: String,
+        b: Int,
+        st: String,
+        sf: Int,
+        ver: Int,
+        t: Int64,
+        h: Int = BleMeshSpec.defaultHops,
+        u: Int = 0
+    ) {
+        self.v = v
+        self.m = m
+        self.s = s
+        self.id = id
+        self.b = b
+        self.st = st
+        self.sf = sf
+        self.ver = ver
+        self.t = t
+        self.h = h
+        self.u = u
+    }
+
+    public static func nowEpochMs(_ date: Date = Date()) -> Int64 {
+        Int64((date.timeIntervalSince1970 * 1000.0).rounded())
+    }
+
+    public static func generateCallsign() -> String {
+        let suffix = String(format: "%04X", UInt32.random(in: 0...0xFFFF))
+        #if os(iOS)
+        return "IOS-\(suffix)"
+        #else
+        return "MAC-\(suffix)"
+        #endif
+    }
+
+    public static func generateMessageId(nowMs: Int64 = nowEpochMs()) -> String {
+        let timePart = String(UInt64(max(0, nowMs)) & 0xFFFF_FFFF, radix: 36)
+        let randPart = String(format: "%04x", UInt32.random(in: 0...0xFFFF))
+        return "\(timePart)\(randPart)"
+    }
+
+    public static func statusCode(for campStatus: String) -> String {
+        switch campStatus.uppercased() {
+        case "ACTIVE":
+            return "A"
+        case "OVERCROWDED":
+            return "O"
+        case "DAMAGED":
+            return "D"
+        case "DESTROYED":
+            return "X"
+        default:
+            return "A"
+        }
+    }
+
+    public static func campStatus(for statusCode: String) -> String? {
+        switch statusCode {
+        case "A":
+            return "ACTIVE"
+        case "O":
+            return "OVERCROWDED"
+        case "D":
+            return "DAMAGED"
+        case "X":
+            return "DESTROYED"
+        default:
+            return nil
+        }
+    }
+
+    public static func fromCamp(
+        _ camp: AidCampRecord,
+        senderCallsign: String,
+        messageId: String = generateMessageId(),
+        timestampMs: Int64 = nowEpochMs(),
+        hopsRemaining: Int = BleMeshSpec.defaultHops,
+        isUndo: Bool = false
+    ) -> BleMeshPacket {
+        BleMeshPacket(
+            v: BleMeshSpec.protocolVersion,
+            m: messageId,
+            s: senderCallsign,
+            id: camp.id,
+            b: max(0, camp.availableBeds),
+            st: statusCode(for: camp.status),
+            sf: max(1, min(10, camp.safetyLevel)),
+            ver: max(0, camp.version),
+            t: timestampMs,
+            h: max(0, min(BleMeshSpec.defaultHops, hopsRemaining)),
+            u: isUndo ? 1 : 0
+        )
+    }
+
+    public var isValid: Bool {
+        v == BleMeshSpec.protocolVersion
+            && !m.isEmpty
+            && !s.isEmpty
+            && !id.isEmpty
+            && b >= 0
+            && Self.campStatus(for: st) != nil
+            && (1...10).contains(sf)
+            && ver >= 0
+            && t > 0
+            && (0...BleMeshSpec.defaultHops).contains(h)
+            && (u == 0 || u == 1)
+    }
+
+    /// Encodes to compact UTF-8 JSON guaranteed to fit within `BleMeshSpec.maxPayloadBytes` (180 bytes).
+    public func encode() -> Data? {
+        guard isValid else { return nil }
+        let encoder = JSONEncoder()
+        if let data = try? encoder.encode(self), data.count <= BleMeshSpec.maxPayloadBytes {
+            return data
+        }
+
+        // Trim callsign and messageId if unusually long so wire size never exceeds 180 bytes.
+        let compact = BleMeshPacket(
+            v: v,
+            m: String(m.prefix(16)),
+            s: String(s.prefix(12)),
+            id: id,
+            b: b,
+            st: st,
+            sf: sf,
+            ver: ver,
+            t: t,
+            h: h,
+            u: u
+        )
+        guard compact.isValid,
+              let data = try? encoder.encode(compact),
+              data.count <= BleMeshSpec.maxPayloadBytes else {
+            return nil
+        }
+        return data
+    }
+
+    /// Decodes and validates a compact UTF-8 JSON packet received over BLE.
+    public static func decode(_ data: Data) -> BleMeshPacket? {
+        guard !data.isEmpty, data.count <= 256 else { return nil }
+        guard let packet = try? JSONDecoder().decode(BleMeshPacket.self, from: data) else {
+            return nil
+        }
+        return packet.isValid ? packet : nil
+    }
+
+    /// Returns a relay copy with `h = h - 1` and identical `m`, or `nil` when `h <= 0`.
+    public func relayed() -> BleMeshPacket? {
+        guard h > 0 else { return nil }
+        return BleMeshPacket(
+            v: v,
+            m: m,
+            s: s,
+            id: id,
+            b: b,
+            st: st,
+            sf: sf,
+            ver: ver,
+            t: t,
+            h: h - 1,
+            u: u
+        )
+    }
+}
+
+// MARK: - Deduplication & Merge Logic (Pure Swift, CI Unit-Testable)
+
+/// Bounded FIFO set of seen message IDs (`m`) to drop duplicate broadcasts and prevent relay loops.
+public struct BleSeenMessageCache: Sendable {
+    public let capacity: Int
+    private var order: [String] = []
+    private var seen: Set<String> = []
+
+    public init(capacity: Int = BleMeshSpec.maxSeenMessages) {
+        self.capacity = max(1, capacity)
+    }
+
+    public var count: Int { seen.count }
+
+    public func contains(_ messageId: String) -> Bool {
+        seen.contains(messageId)
+    }
+
+    /// Inserts `messageId` if unseen and returns `true`; returns `false` if empty or already seen.
+    @discardableResult
+    public mutating func markIfNew(_ messageId: String) -> Bool {
+        guard !messageId.isEmpty, !seen.contains(messageId) else {
+            return false
+        }
+        seen.insert(messageId)
+        order.append(messageId)
+        while order.count > capacity {
+            let evicted = order.removeFirst()
+            seen.remove(evicted)
+        }
+        return true
+    }
+
+    public mutating func clear() {
+        order.removeAll()
+        seen.removeAll()
+    }
+}
+
+/// Captures the BLE-synchronized subset of an `AidCampRecord` to prevent Firestore <-> BLE echo storms.
+public struct BleCampStateSignature: Equatable, Hashable, Sendable {
+    public let availableBeds: Int
+    public let status: String
+    public let safetyLevel: Int
+    public let version: Int
+
+    public init(camp: AidCampRecord) {
+        self.availableBeds = camp.availableBeds
+        self.status = camp.status
+        self.safetyLevel = camp.safetyLevel
+        self.version = camp.version
+    }
+}
+
+public struct BleCampMergeResult: Equatable, Sendable {
+    public let accepted: Bool
+    public let stateChanged: Bool
+    public let updatedCamp: AidCampRecord
+    public let updatedTimestampMs: Int64
+    public let relayPacket: BleMeshPacket?
+}
+
+public enum BleMeshMergeEngine {
+    /// Applies the shared cross-platform BLE mesh merge rule:
+    /// Accept if `u == 1` OR `incoming.ver > local.version` OR
+    /// (`incoming.ver == local.version` AND (`incoming.t > localLastUpdatedMs` OR different beds/status/safety at same timestamp)).
+    public static func merge(
+        packet: BleMeshPacket,
+        into localCamp: AidCampRecord,
+        localLastUpdatedMs: Int64
+    ) -> BleCampMergeResult {
+        guard packet.isValid,
+              packet.id == localCamp.id,
+              let incomingStatus = BleMeshPacket.campStatus(for: packet.st) else {
+            return BleCampMergeResult(
+                accepted: false,
+                stateChanged: false,
+                updatedCamp: localCamp,
+                updatedTimestampMs: localLastUpdatedMs,
+                relayPacket: nil
+            )
+        }
+
+        let clampedBeds = max(0, min(localCamp.totalBeds, packet.b))
+        let clampedSafety = max(1, min(10, packet.sf))
+        let incomingDiffers = (clampedBeds != localCamp.availableBeds)
+            || (incomingStatus != localCamp.status)
+            || (clampedSafety != localCamp.safetyLevel)
+
+        let accepted: Bool
+        if packet.u == 1 {
+            accepted = true
+        } else if packet.ver > localCamp.version {
+            accepted = true
+        } else if packet.ver == localCamp.version {
+            accepted = (packet.t > localLastUpdatedMs)
+                || (packet.t == localLastUpdatedMs && incomingDiffers)
+        } else {
+            accepted = false
+        }
+
+        guard accepted else {
+            return BleCampMergeResult(
+                accepted: false,
+                stateChanged: false,
+                updatedCamp: localCamp,
+                updatedTimestampMs: localLastUpdatedMs,
+                relayPacket: nil
+            )
+        }
+
+        var updated = localCamp
+        updated.availableBeds = clampedBeds
+        updated.status = incomingStatus
+        updated.safetyLevel = clampedSafety
+        updated.version = packet.u == 1 ? max(packet.ver, localCamp.version) : packet.ver
+        if incomingStatus == "DESTROYED" {
+            updated.uncertaintyScore = 15
+        }
+        updated.latestChangeNote = "BLE mesh · \(packet.s)"
+
+        let stateChanged = incomingDiffers || (updated.version != localCamp.version) || (packet.u == 1)
+        let nextTimestamp = max(localLastUpdatedMs, packet.t)
+
+        return BleCampMergeResult(
+            accepted: true,
+            stateChanged: stateChanged,
+            updatedCamp: updated,
+            updatedTimestampMs: nextTimestamp,
+            relayPacket: packet.relayed()
+        )
+    }
+}
+
+// MARK: - CoreBluetooth Dual-Role Radio Driver (Central + Peripheral)
+
+#if canImport(CoreBluetooth)
+private enum BleDriverEvent: Sendable {
+    case statusChanged(
+        status: String,
+        isActive: Bool,
+        isScanning: Bool,
+        isAdvertising: Bool,
+        peerCount: Int
+    )
+    case rawDataReceived(Data)
+    case meshNote(String)
+}
+
+private struct QueuedNotification {
+    let data: Data
+    let centrals: [CBCentral]?
+}
+
+/// Runs CoreBluetooth Central + Peripheral roles strictly on a private serial GCD queue
+/// so delegate callbacks never violate `@MainActor` isolation.
+private final class CoreBluetoothMeshDriver: NSObject,
+    CBCentralManagerDelegate,
+    CBPeripheralManagerDelegate,
+    CBPeripheralDelegate
+{
+    private let queue = DispatchQueue(label: "com.crisisconnection.ble.mesh", qos: .userInitiated)
+    private let serviceUUID = CBUUID(string: BleMeshSpec.serviceUUIDString)
+    private let characteristicUUID = CBUUID(string: BleMeshSpec.characteristicUUIDString)
+    private let localCallsign: String
+    private let onEvent: @Sendable (BleDriverEvent) -> Void
+
+    private var centralManager: CBCentralManager?
+    private var peripheralManager: CBPeripheralManager?
+    private var meshCharacteristic: CBMutableCharacteristic?
+    private var serviceAdded: Bool = false
+    private var isStarted: Bool = false
+    private var isScanning: Bool = false
+    private var isAdvertising: Bool = false
+
+    private var discoveredPeripherals: [UUID: CBPeripheral] = [:]
+    private var readyCharacteristics: [UUID: (peripheral: CBPeripheral, characteristic: CBCharacteristic)] = [:]
+    private var subscribedCentrals: [UUID: CBCentral] = [:]
+    private var pendingNotifications: [QueuedNotification] = []
+    private var latestReadPayload: Data = Data()
+
+    init(localCallsign: String, onEvent: @escaping @Sendable (BleDriverEvent) -> Void) {
+        self.localCallsign = localCallsign
+        self.onEvent = onEvent
+        super.init()
+    }
+
+    func start(initialPayload: Data?) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if let initialPayload, !initialPayload.isEmpty {
+                self.latestReadPayload = initialPayload
+            }
+            guard !self.isStarted else {
+                self.publishStatus()
+                return
+            }
+            self.isStarted = true
+
+            let centralOpts: [String: Any] = [CBCentralManagerOptionShowPowerAlertKey: false]
+            let peripheralOpts: [String: Any] = [CBPeripheralManagerOptionShowPowerAlertKey: false]
+            self.centralManager = CBCentralManager(delegate: self, queue: self.queue, options: centralOpts)
+            self.peripheralManager = CBPeripheralManager(delegate: self, queue: self.queue, options: peripheralOpts)
+            self.publishStatus()
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.isStarted = false
+            self.isScanning = false
+            self.isAdvertising = false
+            self.serviceAdded = false
+
+            if let central = self.centralManager {
+                if central.isScanning {
+                    central.stopScan()
+                }
+                for peripheral in self.discoveredPeripherals.values {
+                    central.cancelPeripheralConnection(peripheral)
+                }
+            }
+            if let peripheral = self.peripheralManager {
+                if peripheral.isAdvertising {
+                    peripheral.stopAdvertising()
+                }
+                peripheral.removeAllServices()
+            }
+
+            self.discoveredPeripherals.removeAll()
+            self.readyCharacteristics.removeAll()
+            self.subscribedCentrals.removeAll()
+            self.pendingNotifications.removeAll()
+            self.meshCharacteristic = nil
+            self.centralManager = nil
+            self.peripheralManager = nil
+
+            self.onEvent(.statusChanged(
+                status: "BLE mesh stopped",
+                isActive: false,
+                isScanning: false,
+                isAdvertising: false,
+                peerCount: 0
+            ))
+        }
+    }
+
+    func updateReadPayload(_ data: Data) {
+        queue.async { [weak self] in
+            guard let self, !data.isEmpty else { return }
+            self.latestReadPayload = data
+        }
+    }
+
+    func sendPayload(_ data: Data) {
+        queue.async { [weak self] in
+            guard let self, !data.isEmpty else { return }
+            self.latestReadPayload = data
+            guard self.isStarted else { return }
+
+            // 1. Peripheral role: notify all subscribed BLE centrals (phones or Chrome Web Bluetooth)
+            if !self.subscribedCentrals.isEmpty {
+                self.enqueueNotification(data: data, centrals: nil)
+            }
+
+            // 2. Central role: write to all connected BLE peripherals
+            for entry in self.readyCharacteristics.values {
+                guard entry.peripheral.state == .connected else { continue }
+                let props = entry.characteristic.properties
+                let writeType: CBCharacteristicWriteType
+                if props.contains(.writeWithoutResponse)
+                    && entry.peripheral.maximumWriteValueLength(for: .withoutResponse) >= data.count {
+                    writeType = .withoutResponse
+                } else if props.contains(.write) {
+                    writeType = .withResponse
+                } else if props.contains(.writeWithoutResponse) {
+                    writeType = .withoutResponse
+                } else {
+                    continue
+                }
+                entry.peripheral.writeValue(data, for: entry.characteristic, type: writeType)
+            }
+        }
+    }
+
+    // MARK: - Internal Helpers (queue-confined)
+
+    private var activePeerCount: Int {
+        Set(readyCharacteristics.keys).union(subscribedCentrals.keys).count
+    }
+
+    private func publishStatus() {
+        let cState = centralManager?.state ?? .unknown
+        let pState = peripheralManager?.state ?? .unknown
+
+        if cState == .unauthorized || pState == .unauthorized || CBManager.authorization == .denied || CBManager.authorization == .restricted {
+            onEvent(.statusChanged(
+                status: "BLE unauthorized: add NSBluetoothAlwaysUsageDescription",
+                isActive: false,
+                isScanning: false,
+                isAdvertising: false,
+                peerCount: 0
+            ))
+            return
+        }
+
+        if cState == .unsupported && pState == .unsupported {
+            onEvent(.statusChanged(
+                status: "BLE unavailable on this device",
+                isActive: false,
+                isScanning: false,
+                isAdvertising: false,
+                peerCount: 0
+            ))
+            return
+        }
+
+        if cState == .poweredOff || pState == .poweredOff {
+            onEvent(.statusChanged(
+                status: "Bluetooth off: BLE mesh paused",
+                isActive: false,
+                isScanning: false,
+                isAdvertising: false,
+                peerCount: 0
+            ))
+            return
+        }
+
+        let poweredOn = (cState == .poweredOn) || (pState == .poweredOn)
+        let peers = activePeerCount
+        let statusText: String
+        if !poweredOn {
+            statusText = "BLE starting..."
+        } else if peers > 0 {
+            statusText = "BLE mesh active · \(peers) \(peers == 1 ? "peer" : "peers")"
+        } else {
+            statusText = "BLE scanning · \(localCallsign)"
+        }
+
+        onEvent(.statusChanged(
+            status: statusText,
+            isActive: poweredOn,
+            isScanning: isScanning,
+            isAdvertising: isAdvertising,
+            peerCount: peers
+        ))
+    }
+
+    private func beginScanningIfReady() {
+        guard isStarted, let central = centralManager, central.state == .poweredOn else { return }
+        if !central.isScanning {
+            central.scanForPeripherals(
+                withServices: [serviceUUID],
+                options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
+            )
+            isScanning = true
+        }
+        publishStatus()
+    }
+
+    private func configurePeripheralServiceIfReady() {
+        guard isStarted, let peripheral = peripheralManager, peripheral.state == .poweredOn else { return }
+        if !serviceAdded {
+            let characteristic = CBMutableCharacteristic(
+                type: characteristicUUID,
+                properties: [.read, .write, .writeWithoutResponse, .notify],
+                value: nil,
+                permissions: [.readable, .writeable]
+            )
+            let service = CBMutableService(type: serviceUUID, primary: true)
+            service.characteristics = [characteristic]
+            meshCharacteristic = characteristic
+            peripheral.removeAllServices()
+            peripheral.add(service)
+        } else if !peripheral.isAdvertising {
+            startAdvertisingPeripheral()
+        }
+        publishStatus()
+    }
+
+    private func startAdvertisingPeripheral() {
+        guard isStarted, let peripheral = peripheralManager, peripheral.state == .poweredOn else { return }
+        peripheral.startAdvertising([
+            CBAdvertisementDataServiceUUIDsKey: [serviceUUID],
+            CBAdvertisementDataLocalNameKey: localCallsign
+        ])
+    }
+
+    private func enqueueNotification(data: Data, centrals: [CBCentral]?) {
+        if pendingNotifications.count >= 32 {
+            pendingNotifications.removeFirst()
+        }
+        pendingNotifications.append(QueuedNotification(data: data, centrals: centrals))
+        flushNotificationQueue()
+    }
+
+    private func flushNotificationQueue() {
+        guard let peripheral = peripheralManager,
+              peripheral.state == .poweredOn,
+              let characteristic = meshCharacteristic else {
+            return
+        }
+        while let next = pendingNotifications.first {
+            let sent = peripheral.updateValue(
+                next.data,
+                for: characteristic,
+                onSubscribedCentrals: next.centrals
+            )
+            if sent {
+                pendingNotifications.removeFirst()
+            } else {
+                // CoreBluetooth transmit buffer full; wait for peripheralManagerIsReady(toUpdateSubscribers:)
+                break
+            }
+        }
+    }
+
+    // MARK: - CBCentralManagerDelegate
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        switch central.state {
+        case .poweredOn:
+            beginScanningIfReady()
+        case .poweredOff, .resetting, .unauthorized, .unsupported, .unknown:
+            isScanning = false
+            readyCharacteristics.removeAll()
+            discoveredPeripherals.removeAll()
+            publishStatus()
+        @unknown default:
+            isScanning = false
+            publishStatus()
+        }
+    }
+
+    func centralManager(
+        _ central: CBCentralManager,
+        didDiscover peripheral: CBPeripheral,
+        advertisementData: [String: Any],
+        rssi RSSI: NSNumber
+    ) {
+        guard isStarted else { return }
+        let peerId = peripheral.identifier
+        discoveredPeripherals[peerId] = peripheral
+        peripheral.delegate = self
+        if peripheral.state == .disconnected {
+            central.connect(peripheral, options: nil)
+        }
+    }
+
+    func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        guard isStarted else { return }
+        peripheral.delegate = self
+        peripheral.discoverServices([serviceUUID])
+    }
+
+    func centralManager(
+        _ central: CBCentralManager,
+        didFailToConnect peripheral: CBPeripheral,
+        error: Error?
+    ) {
+        let peerId = peripheral.identifier
+        readyCharacteristics.removeValue(forKey: peerId)
+        discoveredPeripherals.removeValue(forKey: peerId)
+        publishStatus()
+    }
+
+    func centralManager(
+        _ central: CBCentralManager,
+        didDisconnectPeripheral peripheral: CBPeripheral,
+        error: Error?
+    ) {
+        let peerId = peripheral.identifier
+        readyCharacteristics.removeValue(forKey: peerId)
+        discoveredPeripherals.removeValue(forKey: peerId)
+        publishStatus()
+        if isStarted && central.state == .poweredOn {
+            central.stopScan()
+            isScanning = false
+            beginScanningIfReady()
+        }
+    }
+
+    // MARK: - CBPeripheralDelegate
+
+    func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        guard error == nil, let services = peripheral.services else { return }
+        for service in services where service.uuid == serviceUUID {
+            peripheral.discoverCharacteristics([characteristicUUID], for: service)
+        }
+    }
+
+    func peripheral(
+        _ peripheral: CBPeripheral,
+        didDiscoverCharacteristicsFor service: CBService,
+        error: Error?
+    ) {
+        guard error == nil, let characteristics = service.characteristics else { return }
+        for characteristic in characteristics where characteristic.uuid == characteristicUUID {
+            readyCharacteristics[peripheral.identifier] = (peripheral, characteristic)
+            if characteristic.properties.contains(.notify) {
+                peripheral.setNotifyValue(true, for: characteristic)
+            }
+            if characteristic.properties.contains(.read) {
+                peripheral.readValue(for: characteristic)
+            }
+            publishStatus()
+        }
+    }
+
+    func peripheral(
+        _ peripheral: CBPeripheral,
+        didUpdateValueFor characteristic: CBCharacteristic,
+        error: Error?
+    ) {
+        guard error == nil,
+              characteristic.uuid == characteristicUUID,
+              let data = characteristic.value,
+              !data.isEmpty else {
+            return
+        }
+        onEvent(.rawDataReceived(data))
+    }
+
+    // MARK: - CBPeripheralManagerDelegate
+
+    func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
+        switch peripheral.state {
+        case .poweredOn:
+            configurePeripheralServiceIfReady()
+        case .poweredOff, .resetting, .unauthorized, .unsupported, .unknown:
+            isAdvertising = false
+            serviceAdded = false
+            subscribedCentrals.removeAll()
+            pendingNotifications.removeAll()
+            publishStatus()
+        @unknown default:
+            isAdvertising = false
+            publishStatus()
+        }
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, didAdd service: CBService, error: Error?) {
+        guard error == nil else {
+            onEvent(.meshNote("BLE service setup failed: \(error?.localizedDescription ?? "unknown error")"))
+            publishStatus()
+            return
+        }
+        serviceAdded = true
+        startAdvertisingPeripheral()
+        publishStatus()
+    }
+
+    func peripheralManagerDidStartAdvertising(_ peripheral: CBPeripheralManager, error: Error?) {
+        if let error {
+            isAdvertising = false
+            onEvent(.meshNote("BLE advertise error: \(error.localizedDescription)"))
+        } else {
+            isAdvertising = true
+        }
+        publishStatus()
+    }
+
+    func peripheralManager(
+        _ peripheral: CBPeripheralManager,
+        central: CBCentral,
+        didSubscribeTo characteristic: CBCharacteristic
+    ) {
+        guard characteristic.uuid == characteristicUUID else { return }
+        subscribedCentrals[central.identifier] = central
+        publishStatus()
+        if !latestReadPayload.isEmpty {
+            enqueueNotification(data: latestReadPayload, centrals: [central])
+        }
+    }
+
+    func peripheralManager(
+        _ peripheral: CBPeripheralManager,
+        central: CBCentral,
+        didUnsubscribeFrom characteristic: CBCharacteristic
+    ) {
+        subscribedCentrals.removeValue(forKey: central.identifier)
+        publishStatus()
+    }
+
+    func peripheralManagerIsReady(toUpdateSubscribers peripheral: CBPeripheralManager) {
+        flushNotificationQueue()
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveRead request: CBATTRequest) {
+        guard request.characteristic.uuid == characteristicUUID else {
+            peripheral.respond(to: request, withResult: .attributeNotFound)
+            return
+        }
+        let payload = latestReadPayload
+        if request.offset > payload.count {
+            peripheral.respond(to: request, withResult: .invalidOffset)
+            return
+        }
+        request.value = payload.subdata(in: request.offset..<payload.count)
+        peripheral.respond(to: request, withResult: .success)
+    }
+
+    func peripheralManager(_ peripheral: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
+        guard let first = requests.first else { return }
+        for request in requests {
+            guard request.characteristic.uuid == characteristicUUID else {
+                peripheral.respond(to: first, withResult: .writeNotPermitted)
+                return
+            }
+        }
+        let hasFragmentedOffsets = requests.contains(where: { $0.offset > 0 })
+        if hasFragmentedOffsets {
+            var assembled = Data()
+            for request in requests.sorted(by: { $0.offset < $1.offset }) {
+                guard let chunk = request.value, !chunk.isEmpty else { continue }
+                if request.offset <= assembled.count {
+                    let end = request.offset + chunk.count
+                    if end > assembled.count {
+                        assembled.append(Data(count: end - assembled.count))
+                    }
+                    assembled.replaceSubrange(request.offset..<end, with: chunk)
+                }
+            }
+            if !assembled.isEmpty {
+                if BleMeshPacket.decode(assembled) != nil {
+                    latestReadPayload = assembled
+                }
+                onEvent(.rawDataReceived(assembled))
+            }
+        } else {
+            for request in requests {
+                if let data = request.value, !data.isEmpty {
+                    if BleMeshPacket.decode(data) != nil {
+                        latestReadPayload = data
+                    }
+                    onEvent(.rawDataReceived(data))
+                }
+            }
+        }
+        peripheral.respond(to: first, withResult: .success)
+    }
+}
+#endif
+
+// MARK: - Observable MainActor BLE Mesh Manager
+
+/// Always-on CoreBluetooth dual-role (Central + Peripheral) BLE Mesh manager for iOS and macOS.
+/// Gracefully reports Simulator, missing `NSBluetoothAlwaysUsageDescription`, or Bluetooth-off states
+/// without crashing.
+@MainActor
+public final class BleMeshManager: ObservableObject {
+    @Published public private(set) var bleStatus: String = "BLE idle"
+    @Published public private(set) var isActive: Bool = false
+    @Published public private(set) var isScanning: Bool = false
+    @Published public private(set) var isAdvertising: Bool = false
+    @Published public private(set) var peerCount: Int = 0
+    @Published public private(set) var lastMeshEvent: String?
+
+    public let localCallsign: String
+    public var onPacketReceived: ((BleMeshPacket) -> Void)?
+
+    private var seenCache = BleSeenMessageCache(capacity: BleMeshSpec.maxSeenMessages)
+    private var started: Bool = false
+
+    #if canImport(CoreBluetooth)
+    private var radioDriver: CoreBluetoothMeshDriver?
+    #endif
+
+    public init(localCallsign: String = BleMeshPacket.generateCallsign()) {
+        self.localCallsign = localCallsign
+    }
+
+    /// Verifies Info.plist privacy string before creating CoreBluetooth managers so host apps
+    /// missing `NSBluetoothAlwaysUsageDescription` never suffer a TCC crash.
+    private static func hasBluetoothUsageDescription() -> Bool {
+        guard let raw = Bundle.main.object(forInfoDictionaryKey: "NSBluetoothAlwaysUsageDescription") as? String else {
+            return false
+        }
+        return !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public func start(initialCamps: [AidCampRecord] = []) {
+        #if targetEnvironment(simulator)
+        _ = initialCamps
+        started = true
+        isActive = false
+        isScanning = false
+        isAdvertising = false
+        peerCount = 0
+        bleStatus = "BLE unavailable (Simulator)"
+        return
+        #elseif canImport(CoreBluetooth)
+        guard Self.hasBluetoothUsageDescription() else {
+            started = true
+            isActive = false
+            isScanning = false
+            isAdvertising = false
+            peerCount = 0
+            bleStatus = "BLE unauthorized: add NSBluetoothAlwaysUsageDescription"
+            return
+        }
+
+        let initialPayload: Data? = initialCamps.first.flatMap { camp in
+            let packet = BleMeshPacket.fromCamp(
+                camp,
+                senderCallsign: localCallsign,
+                hopsRemaining: 0
+            )
+            guard let encoded = packet.encode() else { return nil }
+            seenCache.markIfNew(packet.m)
+            return encoded
+        }
+
+        if started, let existing = radioDriver {
+            if let initialPayload {
+                existing.updateReadPayload(initialPayload)
+            }
+            return
+        }
+
+        started = true
+        bleStatus = "BLE starting..."
+        let driver = CoreBluetoothMeshDriver(localCallsign: localCallsign) { [weak self] event in
+            Task { @MainActor [weak self] in
+                self?.handleDriverEvent(event)
+            }
+        }
+        radioDriver = driver
+        driver.start(initialPayload: initialPayload)
+        #else
+        _ = initialCamps
+        started = true
+        isActive = false
+        isScanning = false
+        isAdvertising = false
+        peerCount = 0
+        bleStatus = "BLE unavailable on this platform"
+        #endif
+    }
+
+    public func stop() {
+        started = false
+        #if canImport(CoreBluetooth)
+        radioDriver?.stop()
+        radioDriver = nil
+        #endif
+        isActive = false
+        isScanning = false
+        isAdvertising = false
+        peerCount = 0
+        bleStatus = "BLE mesh stopped"
+    }
+
+    /// Updates the GATT Read cache with the latest camp state without triggering a broadcast burst.
+    /// Marks the generated message ID as seen so peers reading this cache cannot echo it back.
+    @discardableResult
+    public func updateReadCache(for camp: AidCampRecord, hopsRemaining: Int = 0) -> BleMeshPacket? {
+        let packet = BleMeshPacket.fromCamp(
+            camp,
+            senderCallsign: localCallsign,
+            hopsRemaining: hopsRemaining
+        )
+        guard let data = packet.encode() else { return nil }
+        seenCache.markIfNew(packet.m)
+        #if canImport(CoreBluetooth)
+        radioDriver?.updateReadPayload(data)
+        #endif
+        return packet
+    }
+
+    /// Creates, deduplicates, and broadcasts a local camp update over BLE mesh (both online and offline).
+    @discardableResult
+    public func broadcastCamp(_ camp: AidCampRecord, isUndo: Bool = false) -> BleMeshPacket? {
+        let packet = BleMeshPacket.fromCamp(
+            camp,
+            senderCallsign: localCallsign,
+            hopsRemaining: BleMeshSpec.defaultHops,
+            isUndo: isUndo
+        )
+        guard let data = packet.encode() else { return nil }
+        seenCache.markIfNew(packet.m)
+
+        #if canImport(CoreBluetooth)
+        radioDriver?.sendPayload(data)
+        #endif
+        lastMeshEvent = "Sent \(camp.code) v\(camp.version) over BLE"
+        return packet
+    }
+
+    /// Rebroadcasts an already-accepted multi-hop relay packet (`h - 1`, same `m`).
+    public func relayPacket(_ packet: BleMeshPacket) {
+        guard let data = packet.encode() else { return }
+        seenCache.markIfNew(packet.m)
+
+        #if canImport(CoreBluetooth)
+        radioDriver?.sendPayload(data)
+        #endif
+        lastMeshEvent = "Relayed \(packet.id) from \(packet.s) (h=\(packet.h))"
+    }
+
+    /// Decodes, rejects self-originated echoes, deduplicates (`m` seen cache),
+    /// and forwards valid incoming BLE payloads to `onPacketReceived`.
+    @discardableResult
+    public func handleIncomingRawData(_ data: Data) -> BleMeshPacket? {
+        guard let packet = BleMeshPacket.decode(data) else { return nil }
+        guard packet.s != localCallsign else { return nil }
+        guard seenCache.markIfNew(packet.m) else { return nil }
+
+        lastMeshEvent = "BLE from \(packet.s): \(packet.id) v\(packet.ver)"
+        onPacketReceived?(packet)
+        return packet
+    }
+
+    #if canImport(CoreBluetooth)
+    private func handleDriverEvent(_ event: BleDriverEvent) {
+        switch event {
+        case .statusChanged(let status, let active, let scanning, let advertising, let peers):
+            bleStatus = status
+            isActive = active
+            isScanning = scanning
+            isAdvertising = advertising
+            peerCount = peers
+        case .rawDataReceived(let data):
+            _ = handleIncomingRawData(data)
+        case .meshNote(let note):
+            lastMeshEvent = note
+        }
+    }
+    #endif
+}
