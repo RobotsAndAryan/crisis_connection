@@ -8,8 +8,11 @@ import FirebaseCore
 /// and persistent offline Firestore cache when `GoogleService-Info.plist` is bundled.
 public enum CrisisConnectionBootstrap {
     @MainActor
+    public private(set) static var isConfigured: Bool = false
+
+    @MainActor
     public static func configure() {
-        guard FirebaseApp.app() == nil else { return }
+        guard !isConfigured else { return }
         guard Bundle.main.path(forResource: "GoogleService-Info", ofType: "plist") != nil else {
             return
         }
@@ -28,5 +31,6 @@ public enum CrisisConnectionBootstrap {
         let settings = FirestoreSettings()
         settings.cacheSettings = PersistentCacheSettings()
         Firestore.firestore().settings = settings
+        isConfigured = true
     }
 }

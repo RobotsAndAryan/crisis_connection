@@ -40,7 +40,7 @@ public final class HybridAiService: ObservableObject {
     }
 
     public init() {
-        firebaseConfigured = FirebaseApp.app() != nil
+        firebaseConfigured = CrisisConnectionBootstrap.isConfigured
         refreshOnDeviceAvailability()
     }
 
@@ -54,11 +54,11 @@ public final class HybridAiService: ObservableObject {
         #else
         appleFoundationModelsReady = false
         #endif
-        firebaseConfigured = FirebaseApp.app() != nil
+        firebaseConfigured = CrisisConnectionBootstrap.isConfigured
     }
 
     private func ensureAuthenticated() async -> Bool {
-        guard FirebaseApp.app() != nil else { return false }
+        guard CrisisConnectionBootstrap.isConfigured else { return false }
         if Auth.auth().currentUser != nil { return true }
         do {
             _ = try await Auth.auth().signInAnonymously()
@@ -69,7 +69,7 @@ public final class HybridAiService: ObservableObject {
     }
 
     public func bootstrapFirebaseConfig() async {
-        firebaseConfigured = FirebaseApp.app() != nil
+        firebaseConfigured = CrisisConnectionBootstrap.isConfigured
         guard firebaseConfigured else { return }
 
         _ = await ensureAuthenticated()
@@ -105,7 +105,7 @@ public final class HybridAiService: ObservableObject {
         onUpdate: @escaping @Sendable @MainActor ([AidCampRecord]) -> Void
     ) {
         stopObservingCamps()
-        guard FirebaseApp.app() != nil else { return }
+        guard CrisisConnectionBootstrap.isConfigured else { return }
         campsListener = Firestore.firestore().collection("aidCamps").addSnapshotListener { snapshot, error in
             guard error == nil, let docs = snapshot?.documents, !docs.isEmpty else { return }
             let byId = Dictionary(uniqueKeysWithValues: docs.map { ($0.documentID, $0.data()) })
@@ -174,7 +174,7 @@ public final class HybridAiService: ObservableObject {
         #endif
 
         // 2. Cloud Gemini fallback via Firebase AI Logic (works across iOS 18+ and macOS 15+)
-        if !offlineStrict && FirebaseApp.app() != nil {
+        if !offlineStrict && CrisisConnectionBootstrap.isConfigured {
             do {
                 let ai = FirebaseAI.firebaseAI(backend: .googleAI())
                 let model = ai.generativeModel(
