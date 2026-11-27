@@ -9,6 +9,11 @@ private enum CrisisTab: Hashable {
     case protocols
 }
 
+private struct DestroyedCampUndo {
+    let camp: AidCampRecord
+    let alertId: String
+}
+
 public struct ContentView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -25,7 +30,7 @@ public struct ContentView: View {
     @State private var isLoading: Bool = false
 
     @State private var campPendingDestroy: AidCampRecord?
-    @State private var lastDestroyedSnapshot: (camp: AidCampRecord, priorCamps: [AidCampRecord])?
+    @State private var lastDestroyedUndo: DestroyedCampUndo?
 
     public init() {}
 
@@ -40,6 +45,16 @@ public struct ContentView: View {
 
     private var selectedCamp: AidCampRecord? {
         camps.first(where: { $0.id == selectedCampId }) ?? camps.first
+    }
+
+    private var connectionToolbarTitle: String {
+        if offlineMode { return "Offline" }
+        return service.firebaseConfigured ? "Online" : "Local"
+    }
+
+    private var connectionToolbarIcon: String {
+        if offlineMode { return "wifi.slash" }
+        return service.firebaseConfigured ? "wifi" : "icloud.slash"
     }
 
     public var body: some View {
@@ -63,24 +78,132 @@ public struct ContentView: View {
                 .tag(CrisisTab.protocols)
         }
         .tint(offlineMode ? CrisisPalette.caution(colorScheme) : CrisisPalette.accent(colorScheme))
-        .task {
-            await service.bootstrapFirebaseConfig()
-            syncFirestoreListener()
-        }
-        .onChange(of: offlineMode) { _, _ in
-            syncFirestoreListener()
+        .task(id: offlineMode) {
+            await syncCloudConnection()
         }
         .onDisappear {
-            service.stopObservingCamps()
+            service.stopObservingCamps(reasonOffline: offlineMode)
         }
     }
 
-    private func syncFirestoreListener() {
+    private func syncCloudConnection() async {
         if offlineMode {
-            service.stopObservingCamps()
-        } else {
-            service.startObservingCamps(seedCamps: CrisisSeedData.initialCamps) { updated in
+            service.stopObservingCamps(reasonOffline: true)
+            return
+        }
+        await service.bootstrapFirebaseConfig()
+        guard !Task.isCancelled, !offlineMode else { return }
+        await service.startObservingCamps(seedCamps: CrisisSeedData.initialCamps) { updated in
+            if camps != updated {
                 camps = updated
+            }
+        }
+    }
+
+    private func adjustBeds(campId: String, delta: Int) {
+        guard let idx = camps.firstIndex(where: { $0.id == campId }) else { return }
+        let latest = camps[idx]
+        guard latest.status != "DESTROYED" else { return }
+        let clamped = max(0, min(latest.totalBeds, latest.availableBeds + delta))
+        guard clamped != latest.availableBeds else { return }
+
+        let updated = HybridAiService.applyingBedChange(to: latest, newBeds: clamped)
+        camps[idx] = updated
+
+        if !offlineMode {
+            Task { await service.updateCampBeds(updated, newBeds: updated.availableBeds) }
+        }
+    }
+
+    private func confirmDestroyCamp(_ target: AidCampRecord) {
+        guard let idx = camps.firstIndex(where: { $0.id == target.id }) else {
+            campPendingDestroy = nil
+            return
+        }
+        let latest = camps[idx]
+        let alertId = HybridAiService.makeDestroyAlertId()
+        let destroyed = HybridAiService.applyingDestroyedState(to: latest)
+        camps[idx] = destroyed
+        lastDestroyedUndo = DestroyedCampUndo(camp: latest, alertId: alertId)
+        campPendingDestroy = nil
+
+        if !offlineMode {
+            Task { await service.broadcastCampDestroyed(destroyed, alertId: alertId) }
+        }
+    }
+
+    private func undoLastDestroy(_ undo: DestroyedCampUndo) {
+        let currentVersion = camps.first(where: { $0.id == undo.camp.id })?.version
+        let restored = HybridAiService.applyingRestoredState(
+            from: undo.camp,
+            currentVersion: currentVersion
+        )
+
+        withAnimation(reduceMotion ? nil : .default) {
+            if let idx = camps.firstIndex(where: { $0.id == restored.id }) {
+                camps[idx] = restored
+            }
+            lastDestroyedUndo = nil
+        }
+
+        if !offlineMode {
+            Task { await service.restoreCamp(restored, alertId: undo.alertId) }
+        }
+    }
+
+    @ViewBuilder
+    private var syncStatusBannerRow: some View {
+        if offlineMode {
+            Label("Offline mode active", systemImage: "wifi.slash")
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(CrisisPalette.caution(colorScheme))
+        } else {
+            switch service.syncStatus {
+            case .unconfigured(let reason):
+                Label(reason, systemImage: "icloud.slash")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(CrisisPalette.caution(colorScheme))
+            case .offline:
+                Label("Offline mode active", systemImage: "wifi.slash")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(CrisisPalette.caution(colorScheme))
+            case .connecting:
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Connecting to cloud sync...")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            case .synced:
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(CrisisPalette.safe(colorScheme))
+                        .frame(width: 7, height: 7)
+                    Text(
+                        service.lastSyncedAt.map {
+                            "Cloud synced · \($0.formatted(date: .omitted, time: .shortened))"
+                        } ?? "Cloud synced"
+                    )
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(CrisisPalette.safe(colorScheme))
+                }
+            case .error(let message):
+                HStack(alignment: .top, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("Cloud sync error", systemImage: "exclamationmark.triangle")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(CrisisPalette.hazard(colorScheme))
+                        Text(message)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Retry") {
+                        Task { await syncCloudConnection() }
+                    }
+                    .font(.footnote.weight(.semibold))
+                }
             }
         }
     }
@@ -90,29 +213,18 @@ public struct ContentView: View {
     private var campsTab: some View {
         NavigationStack {
             List {
-                if offlineMode {
-                    Section {
-                        Label("Offline mode active", systemImage: "wifi.slash")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(CrisisPalette.caution(colorScheme))
-                    }
+                Section {
+                    syncStatusBannerRow
                 }
 
-                if let undo = lastDestroyedSnapshot {
+                if let undo = lastDestroyedUndo {
                     Section {
                         HStack {
                             Text("\(undo.camp.name) marked destroyed")
                                 .font(.footnote)
                             Spacer()
                             Button("Undo") {
-                                let restoredCamp = undo.camp
-                                withAnimation(reduceMotion ? nil : .default) {
-                                    camps = undo.priorCamps
-                                    lastDestroyedSnapshot = nil
-                                }
-                                if !offlineMode {
-                                    Task { await service.restoreCamp(restoredCamp) }
-                                }
+                                undoLastDestroy(undo)
                             }
                             .font(.footnote.weight(.semibold))
                         }
@@ -181,26 +293,12 @@ public struct ContentView: View {
 
                         if current.status != "DESTROYED" {
                             Stepper(
-                                value: Binding(
-                                    get: { current.availableBeds },
-                                    set: { nextBeds in
-                                        let clamped = max(0, min(current.totalBeds, nextBeds))
-                                        guard clamped != current.availableBeds else { return }
-                                        let nextStatus = clamped <= 4 ? "OVERCROWDED" : "ACTIVE"
-                                        camps = camps.map { c in
-                                            guard c.id == current.id else { return c }
-                                            var copy = c
-                                            copy.availableBeds = clamped
-                                            copy.status = nextStatus
-                                            copy.version += 1
-                                            return copy
-                                        }
-                                        if !offlineMode {
-                                            Task { await service.updateCampBeds(current, newBeds: clamped) }
-                                        }
-                                    }
-                                ),
-                                in: 0...current.totalBeds
+                                onIncrement: current.availableBeds < current.totalBeds ? {
+                                    adjustBeds(campId: current.id, delta: 1)
+                                } : nil,
+                                onDecrement: current.availableBeds > 0 ? {
+                                    adjustBeds(campId: current.id, delta: -1)
+                                } : nil
                             ) {
                                 Text("Adjust open beds")
                                     .font(.subheadline)
@@ -261,12 +359,13 @@ public struct ContentView: View {
                     Button {
                         offlineMode.toggle()
                     } label: {
-                        Label(
-                            offlineMode ? "Offline" : "Online",
-                            systemImage: offlineMode ? "wifi.slash" : "wifi"
-                        )
+                        Label(connectionToolbarTitle, systemImage: connectionToolbarIcon)
                     }
-                    .accessibilityLabel(offlineMode ? "Switch to Online" : "Switch to Offline")
+                    .accessibilityLabel(
+                        offlineMode
+                            ? (service.firebaseConfigured ? "Switch to Online" : "Switch to Local")
+                            : "Switch to Offline"
+                    )
                 }
             }
             .confirmationDialog(
@@ -279,21 +378,7 @@ public struct ContentView: View {
             ) {
                 if let target = campPendingDestroy {
                     Button("Confirm destroy \(target.code)", role: .destructive) {
-                        let prior = camps
-                        camps = camps.map { c in
-                            guard c.id == target.id else { return c }
-                            var copy = c
-                            copy.status = "DESTROYED"
-                            copy.availableBeds = 0
-                            copy.safetyLevel = 1
-                            copy.version += 3
-                            return copy
-                        }
-                        if !offlineMode {
-                            Task { await service.broadcastCampDestroyed(target) }
-                        }
-                        lastDestroyedSnapshot = (target, prior)
-                        campPendingDestroy = nil
+                        confirmDestroyCamp(target)
                     }
                 }
                 Button("Cancel", role: .cancel) {
@@ -372,10 +457,7 @@ public struct ContentView: View {
                     Button {
                         offlineMode.toggle()
                     } label: {
-                        Label(
-                            offlineMode ? "Offline" : "Online",
-                            systemImage: offlineMode ? "wifi.slash" : "wifi"
-                        )
+                        Label(connectionToolbarTitle, systemImage: connectionToolbarIcon)
                     }
                 }
             }
