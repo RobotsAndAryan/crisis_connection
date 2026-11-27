@@ -35,7 +35,7 @@ public final class HybridAiService: ObservableObject {
     public func refreshOnDeviceAvailability() {
         #if canImport(FoundationModels)
         if #available(iOS 26.0, macOS 26.0, *) {
-            appleFoundationModelsReady = SystemLanguageModel.default.isAvailable
+            appleFoundationModelsReady = FoundationModels.SystemLanguageModel.default.isAvailable
         } else {
             appleFoundationModelsReady = false
         }
@@ -138,10 +138,10 @@ public final class HybridAiService: ObservableObject {
 
         // 1. Prefer Apple On-Device Foundation Models on iOS/macOS 26+
         #if canImport(FoundationModels)
-        if #available(iOS 26.0, macOS 26.0, *), SystemLanguageModel.default.isAvailable {
+        if #available(iOS 26.0, macOS 26.0, *), FoundationModels.SystemLanguageModel.default.isAvailable {
             do {
-                let localSession = LanguageModelSession(
-                    model: SystemLanguageModel.default,
+                let localSession = FoundationModels.LanguageModelSession(
+                    model: FoundationModels.SystemLanguageModel.default,
                     instructions: instructions
                 )
                 let response = try await localSession.respond(to: query)

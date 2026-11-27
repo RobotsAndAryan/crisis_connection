@@ -65,4 +65,11 @@ jobs:
           swift --version
       - name: Build and Test CrisisConnectionCore
         working-directory: ios
-        run: swift test
+        run: |
+          set -o pipefail
+          swift test 2>&1 | tee swift-build.log || {
+            grep -E "error:|failed" swift-build.log | head -n 15 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          }
