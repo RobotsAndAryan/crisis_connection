@@ -32,5 +32,6 @@ let package = Package(
             dependencies: ["CrisisConnectionCore"],
             path: "Tests/CrisisConnectionCoreTests"
         )
-    ]
+    ],
+    swiftLanguageModes: [.v5]
 )

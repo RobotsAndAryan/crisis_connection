@@ -104,10 +104,14 @@ else fail('InferenceSource is not an enum and has no .name property');
 if (!androidRepo.includes('.update(')) ok('Firestore writes use merge-set instead of fragile .update()');
 else fail('HybridAiRepository.kt uses .update() which fails on unseeded Firestore documents');
 
-const hasAndroidToolchain = Boolean(process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT);
-if (hasAndroidToolchain && fs.existsSync(path.join(root, 'android/gradlew'))) {
+const skipNativeCompile = process.env.SKIP_NATIVE_COMPILE === '1';
+const sdkRoot = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || '';
+const hasAndroidSdk35 =
+  Boolean(sdkRoot) && fs.existsSync(path.join(sdkRoot, 'platforms', 'android-35'));
+
+if (!skipNativeCompile && hasAndroidSdk35 && fs.existsSync(path.join(root, 'android/gradlew'))) {
   try {
-    execSync('./gradlew testDebugUnitTest assembleDebug', {
+    execSync('./gradlew testDebugUnitTest assembleDebug --no-daemon', {
       cwd: path.join(root, 'android'),
       stdio: 'inherit',
     });
@@ -116,7 +120,11 @@ if (hasAndroidToolchain && fs.existsSync(path.join(root, 'android/gradlew'))) {
     fail('Android Gradle build failed');
   }
 } else {
-  note('Android SDK / JDK not installed on this host: verified Gradle config, manifests, resources, and Kotlin sources statically');
+  note(
+    skipNativeCompile
+      ? 'Native Gradle compile delegated to dedicated Android CI job; static Android checks passed'
+      : 'Android SDK platform 35 not installed on this host: verified Gradle config, manifests, resources, and Kotlin sources statically'
+  );
 }
 
 console.log('\n4. iOS & macOS Native (ios/)');
@@ -161,7 +169,7 @@ const iosService = fs.readFileSync(path.join(root, 'ios/Sources/HybridAiService.
 if (iosService.includes('import Combine')) ok('HybridAiService.swift imports Combine for ObservableObject/@Published');
 else fail('HybridAiService.swift missing import Combine');
 
-if (process.platform === 'darwin') {
+if (!skipNativeCompile && process.platform === 'darwin') {
   try {
     execSync('swift test', { cwd: path.join(root, 'ios'), stdio: 'inherit' });
     ok('Swift Package swift test succeeded on macOS');

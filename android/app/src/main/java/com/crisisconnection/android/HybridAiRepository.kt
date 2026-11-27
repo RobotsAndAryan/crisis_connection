@@ -35,7 +35,7 @@ data class HybridResponse(
 @OptIn(PublicPreviewAPI::class)
 class HybridAiRepository {
     private val firebaseAvailable: Boolean
-        get() = runCatching { FirebaseApp.getInstance() != null }.getOrDefault(false)
+        get() = runCatching { FirebaseApp.getInstance(); true }.getOrDefault(false)
 
     private val ai by lazy {
         val targetApp = runCatching { FirebaseApp.getInstance("crisis-ai") }
