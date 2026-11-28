@@ -37,6 +37,37 @@ public enum CloudSyncStatus: Equatable, Sendable {
     case error(String)
 }
 
+public struct BaseCampBroadcast: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let message: String
+    public let severity: String
+    public let source: String
+    public let timestampMs: Int64
+    public let acknowledged: Bool
+    public let viaBleRelay: Bool
+
+    public init(
+        id: String,
+        title: String,
+        message: String,
+        severity: String,
+        source: String,
+        timestampMs: Int64,
+        acknowledged: Bool = false,
+        viaBleRelay: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.message = message
+        self.severity = severity
+        self.source = source
+        self.timestampMs = timestampMs
+        self.acknowledged = acknowledged
+        self.viaBleRelay = viaBleRelay
+    }
+}
+
 /// iOS and macOS Hybrid AI & Firestore Service bridging Apple's on-device `FoundationModels`
 /// (iOS/macOS 26+) with Cloud Gemini via `FirebaseAILogic`, plus deterministic offline fallback
 /// and live Firestore `aidCamps` synchronization when online.
@@ -52,7 +83,9 @@ public final class HybridAiService: ObservableObject {
     @Published public private(set) var lastRemoteUpdatedIso: String?
 
     private var campsListener: ListenerRegistration?
+    private var broadcastsListener: ListenerRegistration?
     private var observeGeneration: Int = 0
+    private var broadcastObserveGeneration: Int = 0
     private var didStartRemoteConfigFetch: Bool = false
     private var activeAuthTask: Task<Bool, Never>?
     private var lastDestroyedAlertIdByCamp: [String: String] = [:]
@@ -433,8 +466,83 @@ public final class HybridAiService: ObservableObject {
         campsListener?.remove()
         campsListener = nil
         if reasonOffline {
+            stopObservingBroadcasts()
             syncStatus = .offline
         }
+    }
+
+    nonisolated internal static func parseEpochMs(from raw: Any?) -> Int64 {
+        if let ts = raw as? Timestamp {
+            return Int64((ts.dateValue().timeIntervalSince1970 * 1000.0).rounded())
+        }
+        if let iso = raw as? String, !iso.isEmpty {
+            let f1 = ISO8601DateFormatter()
+            f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = f1.date(from: iso) {
+                return Int64((date.timeIntervalSince1970 * 1000.0).rounded())
+            }
+            let f2 = ISO8601DateFormatter()
+            f2.formatOptions = [.withInternetDateTime]
+            if let date = f2.date(from: iso) {
+                return Int64((date.timeIntervalSince1970 * 1000.0).rounded())
+            }
+        }
+        if let num = raw as? NSNumber {
+            return num.int64Value
+        }
+        return Int64((Date().timeIntervalSince1970 * 1000.0).rounded())
+    }
+
+    /// Starts observing live Base Camp Broadcasts from Firestore `emergencyAlerts`.
+    public func startObservingBroadcasts(
+        onUpdate: @escaping @Sendable @MainActor ([BaseCampBroadcast]) -> Void
+    ) async {
+        stopObservingBroadcasts()
+        let generation = broadcastObserveGeneration
+
+        guard await ensureAuthenticated() else { return }
+        guard generation == broadcastObserveGeneration else { return }
+
+        broadcastsListener = Firestore.firestore()
+            .collection("emergencyAlerts")
+            .addSnapshotListener { [weak self] snapshot, _ in
+                guard let snapshot else { return }
+                let items: [BaseCampBroadcast] = snapshot.documents.compactMap { doc in
+                    let data = doc.data()
+                    let message = ((data["message"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !message.isEmpty else { return nil }
+                    let rawTitle = ((data["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let title = rawTitle.isEmpty ? "Base Camp Broadcast" : rawTitle
+                    let severity = ((data["severity"] as? String) ?? "INFO").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                    let source = ((data["source"] as? String) ?? "Base Camp Command").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let acknowledged = (data["acknowledged"] as? Bool) ?? false
+                    let tsMs = Self.parseEpochMs(from: data["timestamp"])
+                    return BaseCampBroadcast(
+                        id: doc.documentID,
+                        title: title,
+                        message: message,
+                        severity: severity.isEmpty ? "INFO" : severity,
+                        source: source.isEmpty ? "Base Camp Command" : source,
+                        timestampMs: tsMs,
+                        acknowledged: acknowledged,
+                        viaBleRelay: false
+                    )
+                }
+                .sorted { $0.timestampMs > $1.timestampMs }
+                .prefix(25)
+                .map { $0 }
+
+                Task { @MainActor [weak self] in
+                    guard let self, self.broadcastObserveGeneration == generation else { return }
+                    onUpdate(items)
+                }
+            }
+    }
+
+    public func stopObservingBroadcasts() {
+        broadcastObserveGeneration += 1
+        broadcastsListener?.remove()
+        broadcastsListener = nil
     }
 
     public func askFieldAssistant(

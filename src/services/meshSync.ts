@@ -1,9 +1,9 @@
-import { AidCamp, EmergencyAlert, FieldReport, HazardZone } from '../types/crisis';
+import { AidCamp, EmergencyAlert, FieldReport, HazardZone, MeshChatMessage } from '../types/crisis';
 
 const MESH_CHANNEL_NAME = 'crisis-connection-local-mesh-v1';
 
 export interface MeshPacket {
-  type: 'MESH_GOSSIP_SYNC' | 'MESH_PING' | 'MESH_PONG';
+  type: 'MESH_GOSSIP_SYNC' | 'MESH_PING' | 'MESH_PONG' | 'MESH_TEXT_MESSAGE';
   senderId: string;
   senderCallsign: string;
   timestamp: string;
@@ -12,6 +12,7 @@ export interface MeshPacket {
   alerts?: EmergencyAlert[];
   reports?: FieldReport[];
   hazards?: HazardZone[];
+  meshMessage?: MeshChatMessage;
   restoredCamp?: AidCamp;
   resetDemo?: boolean;
   viaBle?: boolean;

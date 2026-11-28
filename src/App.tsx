@@ -28,6 +28,7 @@ import {
   FieldReport,
   HazardZone,
   InferenceTelemetryEntry,
+  MeshChatMessage,
   MeshPeer,
   MeshSyncEvent,
   OperatingMode,
@@ -78,9 +79,11 @@ import {
 } from './services/meshSync';
 import {
   applyBleCampUpdate,
+  bleCodeToSeverity,
   BleBridgeSnapshot,
   BleMeshBridge,
   BleMeshPacket,
+  BleMeshTextPacket,
   campBleFingerprint,
   generateBleCallsign,
   isWebBluetoothSupported,
@@ -162,6 +165,7 @@ export function App() {
 
   const [peers, setPeers] = useState<MeshPeer[]>(INITIAL_MESH_PEERS);
   const [syncEvents, setSyncEvents] = useState<MeshSyncEvent[]>([]);
+  const [meshMessages, setMeshMessages] = useState<MeshChatMessage[]>([]);
   const [telemetry, setTelemetry] = useState<InferenceTelemetryEntry[]>([]);
 
   const [firebaseState, setFirebaseState] = useState<FirebaseRuntimeState>(getFirebaseRuntime());
@@ -363,6 +367,53 @@ export function App() {
           return [...liveBlePeers, ...nonBle];
         });
       },
+      onTextPacket: (packet: BleMeshTextPacket, peer) => {
+        const severity = bleCodeToSeverity(packet.sev);
+        const timestampIso = new Date(packet.t).toISOString();
+        const chatMsg: MeshChatMessage = {
+          id: packet.m,
+          sender: packet.s,
+          text: packet.txt,
+          severity,
+          isBroadcast: packet.bc === 1,
+          hops: packet.h,
+          timestamp: timestampIso,
+          channel: 'BLE_MESH',
+          isSelf: false,
+        };
+        setMeshMessages((prev) =>
+          prev.some((m) => m.id === chatMsg.id) ? prev : [chatMsg, ...prev.slice(0, 59)]
+        );
+        if (packet.bc === 1) {
+          const bcAlert: EmergencyAlert = {
+            id: `alert-ble-bc-${packet.m}`,
+            severity,
+            title: 'Base Camp Broadcast (BLE relay)',
+            message: packet.txt,
+            timestamp: timestampIso,
+            source: `BLE Mesh (${packet.s})`,
+            acknowledged: false,
+            propagatedViaMesh: true,
+          };
+          setAlerts((prev) =>
+            prev.some((a) => a.id === bcAlert.id) ? prev : [bcAlert, ...prev]
+          );
+        }
+        if (packet.h > 0) {
+          void bleBridgeRef.current?.relayTextPacket({ ...packet, h: packet.h - 1 }, peer.id);
+        }
+        transceiverRef.current?.broadcast({
+          type: 'MESH_TEXT_MESSAGE',
+          cycleSec: 4,
+          meshMessage: chatMsg,
+          viaBle: true,
+        });
+        showToast(
+          packet.bc === 1
+            ? `Base Camp Broadcast (BLE): ${packet.txt}`
+            : `Mesh msg from ${packet.s}: ${packet.txt}`
+        );
+      },
       onPacket: (packet: BleMeshPacket, peer) => {
         const mergeRes = applyBleCampUpdate(campsRef.current, packet);
         if (!mergeRes.accepted || !mergeRes.updatedCamp) return;
@@ -463,6 +514,101 @@ export function App() {
     [showToast]
   );
 
+  const handleSendNearbyMeshMessage = useCallback(
+    (text: string, severity: 'INFO' | 'CRITICAL') => {
+      const cleaned = text.trim().slice(0, 96);
+      if (!cleaned) return;
+      const msgId = `msg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const nowIso = new Date().toISOString();
+      const chatMsg: MeshChatMessage = {
+        id: msgId,
+        sender: deviceCallsign,
+        text: cleaned,
+        severity,
+        isBroadcast: false,
+        hops: 3,
+        timestamp: nowIso,
+        channel: bleState.peers.length > 0 ? 'BLE_MESH' : 'BROADCAST_CHANNEL',
+        isSelf: true,
+      };
+      setMeshMessages((prev) => [chatMsg, ...prev.slice(0, 59)]);
+      transceiverRef.current?.broadcast({
+        type: 'MESH_TEXT_MESSAGE',
+        cycleSec: severity === 'CRITICAL' ? 4 : 10,
+        meshMessage: chatMsg,
+      });
+      void bleBridgeRef.current?.broadcastTextMessage(cleaned, {
+        severity,
+        isBroadcast: false,
+        senderOverride: deviceCallsign,
+        msgId,
+        hopsRemaining: 3,
+      });
+      showToast(
+        bleState.peers.length > 0
+          ? `Sent nearby mesh message to ${bleState.peers.length} BLE peer(s) and local tabs`
+          : 'Sent nearby mesh message to local mesh channel'
+      );
+    },
+    [deviceCallsign, bleState.peers.length, showToast]
+  );
+
+  const handleSendBaseCampBroadcast = useCallback(
+    async (params: { title: string; message: string; severity: 'INFO' | 'WARNING' | 'CRITICAL' }) => {
+      if (operatingMode !== 'BASE_CAMP_ONLINE') {
+        throw new Error('Base Camp broadcasts require Online mode.');
+      }
+      const nowIso = new Date().toISOString();
+      const alertId = `bc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const alert: EmergencyAlert = {
+        id: alertId,
+        severity: params.severity,
+        title: params.title.trim() || 'Base Camp Broadcast',
+        message: params.message.trim().slice(0, 140),
+        timestamp: nowIso,
+        source: `Base Camp Command (${deviceCallsign})`,
+        acknowledged: false,
+        propagatedViaMesh: true,
+      };
+
+      setAlerts((prev) => [alert, ...prev]);
+
+      const feedEntry: MeshChatMessage = {
+        id: alertId,
+        sender: 'BASE-HQ',
+        text: `${alert.title}: ${alert.message}`,
+        severity: alert.severity,
+        isBroadcast: true,
+        hops: 2,
+        timestamp: nowIso,
+        channel: 'BASE_CAMP_CLOUD',
+        isSelf: true,
+      };
+      setMeshMessages((prev) => [feedEntry, ...prev.slice(0, 59)]);
+
+      // Push live over Firestore emergencyAlerts to all Online Android, iOS, and Web units
+      await updateAlertInFirestore(alert.id, alert);
+
+      // Also broadcast over local BroadcastChannel and any directly paired BLE handsets
+      transceiverRef.current?.broadcast({
+        type: 'MESH_TEXT_MESSAGE',
+        cycleSec: 4,
+        meshMessage: feedEntry,
+        alerts: [alert],
+      });
+      void bleBridgeRef.current?.broadcastTextMessage(`${alert.title}: ${alert.message}`, {
+        severity: alert.severity,
+        isBroadcast: true,
+        senderOverride: 'BASE-HQ',
+        msgId: alertId.slice(0, 16),
+        hopsRemaining: 2,
+      });
+
+      showToast(`Base Camp Broadcast dispatched (${alert.severity}): ${alert.title}`);
+    },
+    [operatingMode, deviceCallsign, showToast]
+  );
+
   const dismissAlert = useCallback(
     (id: string) => {
       setAlerts((prev) => prev.map((a) => (a.id === id ? { ...a, acknowledged: true } : a)));
@@ -553,6 +699,37 @@ export function App() {
           ? prev.map((p) => (p.id === packet.senderId ? livePeer : p))
           : [livePeer, ...prev];
       });
+
+      if (packet.type === 'MESH_TEXT_MESSAGE' && packet.meshMessage) {
+        const incoming = packet.meshMessage;
+        setMeshMessages((prev) =>
+          prev.some((m) => m.id === incoming.id)
+            ? prev
+            : [
+                {
+                  ...incoming,
+                  isSelf: false,
+                  channel: packet.viaBle ? 'BLE_MESH' : 'BROADCAST_CHANNEL',
+                },
+                ...prev.slice(0, 59),
+              ]
+        );
+        if (!packet.viaBle) {
+          void bleBridgeRef.current?.broadcastTextMessage(incoming.text, {
+            severity: incoming.severity,
+            isBroadcast: incoming.isBroadcast,
+            senderOverride: incoming.sender,
+            msgId: incoming.id,
+            hopsRemaining: Math.max(0, incoming.hops - 1),
+          });
+        }
+        showToast(
+          incoming.isBroadcast
+            ? `Base Camp Broadcast: ${incoming.text}`
+            : `Mesh msg from ${incoming.sender}: ${incoming.text}`
+        );
+        return;
+      }
 
       if (packet.resetDemo && packet.camps && packet.camps.length > 0) {
         clearLocalDatabase();
@@ -1495,12 +1672,14 @@ export function App() {
             deviceCallsign={deviceCallsign}
             peers={peers}
             syncEvents={syncEvents}
+            meshMessages={meshMessages}
             adaptiveCycle={adaptiveCycle}
             secondsToNextCycle={secondsToNextCycle}
             operatingMode={operatingMode}
             camps={camps}
             onTriggerManualGossip={() => triggerMeshGossip(true)}
             onSimulateIncomingPeerReport={handleSimulateIncomingPeerReport}
+            onSendMeshMessage={handleSendNearbyMeshMessage}
             bleSupported={bleState.supported}
             bleConnecting={bleState.connecting}
             blePeers={bleState.peers}
@@ -1515,11 +1694,13 @@ export function App() {
             operatingMode={operatingMode}
             onSwitchToOnline={() => setOperatingMode('BASE_CAMP_ONLINE')}
             camps={camps}
+            alerts={alerts}
             pendingReports={reports}
             cctvReadings={cctvReadings}
             uncertaintyLogs={uncertaintyLogs}
             lastResolution={lastResolution}
             lastForecast={lastForecast}
+            onSendBaseCampBroadcast={handleSendBaseCampBroadcast}
             onAnalyzeCctv={handleAnalyzeCctv}
             onResolveConflicts={handleResolveConflicts}
             onCommitResolution={handleCommitResolution}

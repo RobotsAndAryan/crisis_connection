@@ -161,6 +161,18 @@ export interface MeshSyncEvent {
   channel: 'BROADCAST_CHANNEL' | 'BLE_MESH' | 'SIMULATED_MESH';
 }
 
+export interface MeshChatMessage {
+  id: string;
+  sender: string;
+  text: string;
+  severity: 'INFO' | 'WARNING' | 'CRITICAL';
+  isBroadcast: boolean;
+  hops: number;
+  timestamp: string;
+  channel: 'BLE_MESH' | 'BROADCAST_CHANNEL' | 'BASE_CAMP_CLOUD';
+  isSelf?: boolean;
+}
+
 export interface CctvBedAnalysisResult {
   campId: string;
   availableBeds: number;

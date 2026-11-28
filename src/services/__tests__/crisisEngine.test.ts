@@ -18,10 +18,14 @@ import {
   BLE_MESH_SERVICE_UUID_CANONICAL,
   BlePacketDeduplicator,
   bleCodeToCampStatus,
+  bleCodeToSeverity,
   campStatusToBleCode,
   createBleMeshPacket,
+  createBleMeshTextPacket,
   decodeBleMeshPacket,
+  decodeBleMeshTextPacket,
   encodeBleMeshPacket,
+  encodeBleMeshTextPacket,
 } from '../bleMeshClient';
 import {
   buildDeterministicLocalFallback,
@@ -352,6 +356,45 @@ describe('Crisis Connection: Shared BLE Mesh Wire Protocol & Merge Rules', () =>
     expect(undoRes.updatedCamp?.availableBeds).toBe(14);
     expect(undoRes.updatedCamp?.safetyLevel).toBe(5);
     expect(undoRes.updatedCamp?.version).toBeGreaterThanOrEqual(campEast.version + 3);
+  });
+
+  it('encodes and decodes BLE mesh text and Base Camp broadcast packets strictly <= 180 bytes', () => {
+    const nearbyMsg = createBleMeshTextPacket('Need trauma kits at East Gate', {
+      senderCallsign: 'WEB-4F2A',
+      severity: 'CRITICAL',
+      isBroadcast: false,
+      msgId: 'txt-1001',
+      timestampMs: 1764283001000,
+    });
+    const bytes = encodeBleMeshTextPacket(nearbyMsg);
+    expect(bytes.byteLength).toBeLessThanOrEqual(BLE_MESH_MAX_BYTES);
+
+    // Must not collide with camp packet decoder
+    expect(decodeBleMeshPacket(bytes)).toBeNull();
+
+    const decoded = decodeBleMeshTextPacket(bytes);
+    expect(decoded).toEqual(nearbyMsg);
+    expect(decoded?.k).toBe('msg');
+    expect(decoded?.bc).toBe(0);
+    expect(bleCodeToSeverity(decoded!.sev)).toBe('CRITICAL');
+
+    const longBroadcast = createBleMeshTextPacket(
+      'Evacuate Sector 4 immediately — floodwaters rising — move north to Highland Shelter right now and report headcount',
+      {
+        senderCallsign: 'BASE-HQ',
+        severity: 'WARNING',
+        isBroadcast: true,
+        hopsRemaining: 2,
+        msgId: 'bc-9001',
+        timestampMs: 1764283009000,
+      }
+    );
+    const bcBytes = encodeBleMeshTextPacket(longBroadcast);
+    expect(bcBytes.byteLength).toBeLessThanOrEqual(BLE_MESH_MAX_BYTES);
+    const bcDecoded = decodeBleMeshTextPacket(bcBytes);
+    expect(bcDecoded?.bc).toBe(1);
+    expect(bcDecoded?.sev).toBe('W');
+    expect(bcDecoded?.h).toBe(2);
   });
 });
 

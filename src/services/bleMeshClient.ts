@@ -14,10 +14,24 @@ export const BLE_MESH_CHAR_UUID = '7c1d0002-4b52-4953-4953-434f4e4e4543';
 
 export const BLE_MESH_PROTOCOL_VERSION = 1 as const;
 export const BLE_MESH_MAX_BYTES = 180;
+export const BLE_MESH_MAX_TEXT_CHARS = 96;
 export const BLE_MESH_DEFAULT_HOPS = 3;
 export const BLE_MESH_SEEN_LIMIT = 256;
 
 export type BleStatusCode = 'A' | 'O' | 'D' | 'X';
+export type BleTextSeverityCode = 'I' | 'W' | 'C';
+
+export interface BleMeshTextPacket {
+  v: 1;
+  k: 'msg';
+  m: string;
+  s: string;
+  txt: string;
+  sev: BleTextSeverityCode;
+  bc: 0 | 1;
+  t: number;
+  h: number;
+}
 
 export interface BleMeshPacket {
   v: 1;
@@ -438,6 +452,127 @@ export function applyBleCampUpdate(
   };
 }
 
+export function bleSeverityToCode(severity: string): BleTextSeverityCode {
+  const upper = severity.trim().toUpperCase();
+  if (upper === 'CRITICAL' || upper === 'URGENT' || upper === 'C') return 'C';
+  if (upper === 'WARNING' || upper === 'WARN' || upper === 'W') return 'W';
+  return 'I';
+}
+
+export function bleCodeToSeverity(code: BleTextSeverityCode | string): 'INFO' | 'WARNING' | 'CRITICAL' {
+  const upper = code.trim().toUpperCase();
+  if (upper === 'C') return 'CRITICAL';
+  if (upper === 'W') return 'WARNING';
+  return 'INFO';
+}
+
+export function createBleMeshTextPacket(
+  text: string,
+  opts: {
+    senderCallsign: string;
+    severity?: 'INFO' | 'WARNING' | 'CRITICAL' | BleTextSeverityCode;
+    isBroadcast?: boolean;
+    hopsRemaining?: number;
+    msgId?: string;
+    timestampMs?: number;
+  }
+): BleMeshTextPacket {
+  const cleaned = text.trim().slice(0, BLE_MESH_MAX_TEXT_CHARS);
+  return {
+    v: BLE_MESH_PROTOCOL_VERSION,
+    k: 'msg',
+    m: (opts.msgId?.trim() || generateBleMsgId()).slice(0, 16),
+    s: (opts.senderCallsign.trim() || 'WEB-UNIT').slice(0, 12),
+    txt: cleaned,
+    sev: bleSeverityToCode(opts.severity ?? 'INFO'),
+    bc: opts.isBroadcast ? 1 : 0,
+    t: Math.max(1, Math.round(opts.timestampMs ?? Date.now())),
+    h: Math.max(0, Math.min(BLE_MESH_DEFAULT_HOPS, Math.round(opts.hopsRemaining ?? BLE_MESH_DEFAULT_HOPS))),
+  };
+}
+
+export function encodeBleMeshTextPacket(packet: BleMeshTextPacket): Uint8Array {
+  let trimmed = packet.txt.trim().slice(0, BLE_MESH_MAX_TEXT_CHARS);
+  const safeM = packet.m.trim().slice(0, 16);
+  const safeS = packet.s.trim().slice(0, 12);
+  if (!trimmed || !safeM || !safeS) {
+    throw new Error('Invalid BLE mesh text packet');
+  }
+  while (trimmed.length > 0) {
+    const candidate: BleMeshTextPacket = {
+      v: BLE_MESH_PROTOCOL_VERSION,
+      k: 'msg',
+      m: safeM,
+      s: safeS,
+      txt: trimmed,
+      sev: bleSeverityToCode(packet.sev),
+      bc: packet.bc ? 1 : 0,
+      t: Math.max(1, Math.round(packet.t)),
+      h: Math.max(0, Math.min(BLE_MESH_DEFAULT_HOPS, Math.round(packet.h))),
+    };
+    const bytes = utf8Encoder.encode(JSON.stringify(candidate));
+    if (bytes.byteLength <= BLE_MESH_MAX_BYTES) {
+      return bytes;
+    }
+    trimmed = trimmed.slice(0, -1);
+  }
+  throw new Error('BLE mesh text packet exceeds max byte budget');
+}
+
+export function decodeBleMeshTextPacket(
+  input: ArrayBuffer | ArrayBufferView | DataView | Uint8Array | string | null | undefined
+): BleMeshTextPacket | null {
+  if (!input) return null;
+  let text: string;
+  try {
+    if (typeof input === 'string') {
+      text = input;
+    } else if (input instanceof ArrayBuffer) {
+      text = utf8Decoder.decode(new Uint8Array(input));
+    } else {
+      text = utf8Decoder.decode(new Uint8Array(input.buffer, input.byteOffset, input.byteLength));
+    }
+  } catch {
+    return null;
+  }
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('{') || trimmed.length > 512) return null;
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(trimmed) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  if (parsed.v !== BLE_MESH_PROTOCOL_VERSION || parsed.k !== 'msg') return null;
+  if (typeof parsed.m !== 'string' || !parsed.m.trim()) return null;
+  if (typeof parsed.s !== 'string' || !parsed.s.trim()) return null;
+  if (typeof parsed.txt !== 'string' || !parsed.txt.trim()) return null;
+  if (typeof parsed.t !== 'number' || !Number.isFinite(parsed.t) || parsed.t <= 0) return null;
+  if (
+    typeof parsed.h !== 'number' ||
+    !Number.isInteger(parsed.h) ||
+    parsed.h < 0 ||
+    parsed.h > BLE_MESH_DEFAULT_HOPS
+  ) {
+    return null;
+  }
+  const bcRaw = parsed.bc;
+  const bc: 0 | 1 = bcRaw === 1 || bcRaw === true ? 1 : 0;
+  const sevRaw = typeof parsed.sev === 'string' ? parsed.sev : 'I';
+  return {
+    v: 1,
+    k: 'msg',
+    m: parsed.m.trim(),
+    s: parsed.s.trim(),
+    txt: parsed.txt.trim(),
+    sev: bleSeverityToCode(sevRaw),
+    bc,
+    t: Math.round(parsed.t),
+    h: parsed.h,
+  };
+}
+
 export function isWebBluetoothSupported(): boolean {
   if (typeof navigator === 'undefined') return false;
   const nav = navigator as unknown as NavigatorWithBluetooth;
@@ -456,6 +591,7 @@ interface InternalBlePeer {
 export interface BleMeshBridgeOptions {
   callsign: string;
   onPacket: (packet: BleMeshPacket, peer: BleConnectedPeer) => void;
+  onTextPacket?: (packet: BleMeshTextPacket, peer: BleConnectedPeer) => void;
   onStateChange?: (snapshot: BleBridgeSnapshot) => void;
 }
 
@@ -467,6 +603,7 @@ export interface BleMeshBridgeOptions {
 export class BleMeshBridge {
   private callsign: string;
   private readonly onPacket: (packet: BleMeshPacket, peer: BleConnectedPeer) => void;
+  private readonly onTextPacket?: (packet: BleMeshTextPacket, peer: BleConnectedPeer) => void;
   private readonly onStateChange?: (snapshot: BleBridgeSnapshot) => void;
   private readonly peers = new Map<string, InternalBlePeer>();
   private readonly deduplicator = new BlePacketDeduplicator(BLE_MESH_SEEN_LIMIT);
@@ -477,6 +614,7 @@ export class BleMeshBridge {
   constructor(options: BleMeshBridgeOptions) {
     this.callsign = options.callsign;
     this.onPacket = options.onPacket;
+    this.onTextPacket = options.onTextPacket;
     this.onStateChange = options.onStateChange;
   }
 
@@ -603,6 +741,24 @@ export class BleMeshBridge {
   }
 
   private handleIncomingValue(peerId: string, value: DataView | null): void {
+    const textPacket = decodeBleMeshTextPacket(value);
+    if (textPacket) {
+      if (textPacket.s === this.callsign) return;
+      if (!this.deduplicator.markSeen(textPacket.m)) return;
+
+      const peer = this.peers.get(peerId);
+      if (!peer) return;
+
+      peer.info.callsign = textPacket.s;
+      peer.info.lastPacketAt = new Date().toISOString();
+      peer.info.packetsReceived += 1;
+      this.lastEvent = `${textPacket.bc === 1 ? 'RX Base Camp' : 'RX msg'} from ${textPacket.s}: ${textPacket.txt.slice(0, 32)}`;
+      this.emitState();
+
+      this.onTextPacket?.(textPacket, { ...peer.info });
+      return;
+    }
+
     const packet = decodeBleMeshPacket(value);
     if (!packet) return;
     if (packet.s === this.callsign) return;
@@ -618,6 +774,81 @@ export class BleMeshBridge {
     this.emitState();
 
     this.onPacket(packet, { ...peer.info });
+  }
+
+  async broadcastTextMessage(
+    text: string,
+    opts?: {
+      severity?: 'INFO' | 'WARNING' | 'CRITICAL';
+      isBroadcast?: boolean;
+      senderOverride?: string;
+      hopsRemaining?: number;
+      msgId?: string;
+      excludePeerId?: string;
+    }
+  ): Promise<{ packet: BleMeshTextPacket; sentCount: number } | null> {
+    const cleaned = text.trim().slice(0, BLE_MESH_MAX_TEXT_CHARS);
+    if (!cleaned) return null;
+    const packet = createBleMeshTextPacket(cleaned, {
+      senderCallsign: opts?.senderOverride || this.callsign,
+      severity: opts?.severity ?? 'INFO',
+      isBroadcast: opts?.isBroadcast ?? false,
+      hopsRemaining: opts?.hopsRemaining ?? BLE_MESH_DEFAULT_HOPS,
+      msgId: opts?.msgId,
+    });
+    const sentCount = await this.broadcastTextPacket(packet, opts?.excludePeerId);
+    return { packet, sentCount };
+  }
+
+  async relayTextPacket(packet: BleMeshTextPacket, excludePeerId?: string): Promise<number> {
+    if (this.peers.size === 0) return 0;
+    return this.broadcastTextPacket(packet, excludePeerId);
+  }
+
+  async broadcastTextPacket(packet: BleMeshTextPacket, excludePeerId?: string): Promise<number> {
+    this.deduplicator.markSeen(packet.m);
+    if (this.peers.size === 0) return 0;
+
+    let bytes: Uint8Array;
+    try {
+      bytes = encodeBleMeshTextPacket(packet);
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : 'Failed to encode BLE text packet';
+      this.emitState();
+      return 0;
+    }
+
+    const targets = Array.from(this.peers.values()).filter((p) => p.info.id !== excludePeerId);
+    if (targets.length === 0) return 0;
+
+    let sentCount = 0;
+    await Promise.all(
+      targets.map(
+        (peer) =>
+          new Promise<void>((resolve) => {
+            peer.writeQueue = peer.writeQueue
+              .then(async () => {
+                if (!peer.device.gatt?.connected) return;
+                await this.writeCharacteristic(peer.characteristic, bytes);
+                peer.info.packetsSent += 1;
+                sentCount += 1;
+              })
+              .catch((err) => {
+                console.warn(
+                  `[CrisisConnection] BLE text write failed for ${peer.info.callsign}:`,
+                  err
+                );
+              })
+              .finally(resolve);
+          })
+      )
+    );
+
+    if (sentCount > 0) {
+      this.lastEvent = `TX ${packet.bc === 1 ? 'Base Camp' : 'msg'} to ${sentCount} BLE peer(s)`;
+      this.emitState();
+    }
+    return sentCount;
   }
 
   /**

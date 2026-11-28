@@ -729,4 +729,61 @@ final class SafePathRouterTests: XCTestCase {
             XCTFail("Expected .allowed on healthy mobile data signal")
         }
     }
+
+    @MainActor
+    func testBleMeshTextPacketCrossPlatformParityAndManagerRouting() throws {
+        // 1. Decode an Android/Web wire-format nearby text message packet
+        let androidJson = #"{"v":1,"k":"msg","m":"and-msg-42","s":"AND-9A1F","txt":"Need trauma kits at East Gate","sev":"C","bc":0,"t":1764283001000,"h":3}"#
+        let decoded = try XCTUnwrap(BleMeshTextPacket.decode(Data(androidJson.utf8)))
+        XCTAssertEqual(decoded.m, "and-msg-42")
+        XCTAssertEqual(decoded.s, "AND-9A1F")
+        XCTAssertEqual(decoded.txt, "Need trauma kits at East Gate")
+        XCTAssertEqual(decoded.sev, "C")
+        XCTAssertEqual(decoded.severityLabel, "CRITICAL")
+        XCTAssertFalse(decoded.isBroadcast)
+        XCTAssertNil(BleMeshPacket.decode(Data(androidJson.utf8)))
+
+        // 2. Relay preserves message ID and decrements hop count
+        let relayed = try XCTUnwrap(decoded.relayed())
+        XCTAssertEqual(relayed.m, "and-msg-42")
+        XCTAssertEqual(relayed.h, 2)
+
+        // 3. Long Base Camp broadcast encodes strictly within 180 UTF-8 bytes
+        let longBc = BleMeshTextPacket(
+            m: "bc-hq-001",
+            s: "BASE-HQ",
+            txt: "Evacuate Sector 4 immediately — bridge flooding confirmed — move north to Highland Shelter now and report headcount",
+            sev: "CRITICAL",
+            bc: 1,
+            t: 1764283009000,
+            h: 2
+        )
+        let encodedBc = try XCTUnwrap(longBc.encode())
+        XCTAssertLessThanOrEqual(encodedBc.count, BleMeshSpec.maxPayloadBytes)
+        let decodedBc = try XCTUnwrap(BleMeshTextPacket.decode(encodedBc))
+        XCTAssertTrue(decodedBc.isBroadcast)
+        XCTAssertEqual(decodedBc.sev, "C")
+
+        // 4. BleMeshManager routes incoming text packet once, deduplicates repeats, ignores self
+        let manager = BleMeshManager(localCallsign: "IOS-7777")
+        var received: [BleMeshTextPacket] = []
+        manager.onTextPacketReceived = { received.append($0) }
+
+        _ = manager.handleIncomingRawData(Data(androidJson.utf8))
+        _ = manager.handleIncomingRawData(Data(androidJson.utf8)) // duplicate dropped
+        XCTAssertEqual(received.count, 1)
+        XCTAssertEqual(received.first?.m, "and-msg-42")
+
+        let selfPacket = BleMeshTextPacket(
+            m: "self-01",
+            s: "IOS-7777",
+            txt: "Echo test",
+            sev: "I",
+            bc: 0,
+            t: 1764283010000,
+            h: 3
+        )
+        _ = manager.handleIncomingRawData(try XCTUnwrap(selfPacket.encode()))
+        XCTAssertEqual(received.count, 1)
+    }
 }

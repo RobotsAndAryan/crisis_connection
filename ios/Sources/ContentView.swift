@@ -5,8 +5,20 @@ public typealias CrisisConnectionRootView = ContentView
 
 private enum CrisisTab: Hashable {
     case camps
+    case mesh
     case fieldAi
     case protocols
+}
+
+private struct MeshChatItem: Identifiable, Equatable {
+    let id: String
+    let sender: String
+    let text: String
+    let severity: String
+    let hops: Int
+    let timestampMs: Int64
+    let isSelf: Bool
+    let channelLabel: String
 }
 
 private struct DestroyedCampUndo {
@@ -23,6 +35,7 @@ public struct ContentView: View {
     @StateObject private var bleMesh = BleMeshManager()
     @StateObject private var networkMonitor = NetworkMonitor()
     @FocusState private var isQueryFocused: Bool
+    @FocusState private var isMeshDraftFocused: Bool
     @State private var selectedTab: CrisisTab = .camps
     @State private var camps: [AidCampRecord] = CrisisSeedData.initialCamps
     @State private var selectedCampId: String = "camp-east"
@@ -51,6 +64,15 @@ public struct ContentView: View {
     @State private var showResetConfirmation: Bool = false
     @State private var blockedOnlineMessage: String?
     @State private var unstableSignalWarningDetail: String?
+
+    @State private var meshMessages: [MeshChatItem] = []
+    @State private var broadcasts: [BaseCampBroadcast] = []
+    @State private var dismissedBroadcastIds: Set<String> = []
+    @State private var seenCloudBroadcastIds: Set<String> = []
+    @State private var didHydrateCloudBroadcasts: Bool = false
+    @State private var unreadCommsCount: Int = 0
+    @State private var meshDraft: String = ""
+    @State private var meshUrgent: Bool = false
 
     public init() {}
 
@@ -84,6 +106,13 @@ public struct ContentView: View {
                     Label("Camps", systemImage: "map")
                 }
                 .tag(CrisisTab.camps)
+
+            meshTab
+                .tabItem {
+                    Label("Mesh", systemImage: "antenna.radiowaves.left.and.right")
+                }
+                .badge(unreadCommsCount)
+                .tag(CrisisTab.mesh)
 
             fieldAiTab
                 .tabItem {
@@ -122,6 +151,10 @@ public struct ContentView: View {
         }
         .onChange(of: selectedTab) { _, nextTab in
             isQueryFocused = false
+            isMeshDraftFocused = false
+            if nextTab == .mesh {
+                unreadCommsCount = 0
+            }
             if nextTab == .fieldAi {
                 service.refreshOnDeviceAvailability()
                 service.prewarmAppleFoundationModels()
@@ -138,6 +171,7 @@ public struct ContentView: View {
         }
         .onDisappear {
             service.stopObservingCamps(reasonOffline: offlineMode)
+            service.stopObservingBroadcasts()
             networkMonitor.stop()
             bleMesh.stop()
         }
@@ -204,13 +238,18 @@ public struct ContentView: View {
         bleMesh.onPacketReceived = { packet in
             handleIncomingBlePacket(packet)
         }
+        bleMesh.onTextPacketReceived = { packet in
+            handleIncomingBleTextPacket(packet)
+        }
         bleMesh.start(initialCamps: camps)
     }
 
     private func syncCloudConnection() async {
         if offlineMode {
             didReceiveInitialCloudSnapshot = false
+            didHydrateCloudBroadcasts = false
             service.stopObservingCamps(reasonOffline: true)
+            service.stopObservingBroadcasts()
             return
         }
         await service.bootstrapFirebaseConfig()
@@ -218,6 +257,134 @@ public struct ContentView: View {
         await service.startObservingCamps(seedCamps: CrisisSeedData.initialCamps) { updated in
             applyCloudSnapshot(updated)
         }
+        await service.startObservingBroadcasts { cloudBroadcasts in
+            applyCloudBroadcasts(cloudBroadcasts)
+        }
+    }
+
+    private func handleIncomingBleTextPacket(_ packet: BleMeshTextPacket) {
+        if packet.isBroadcast {
+            let exists = broadcasts.contains {
+                $0.id == packet.m || ($0.message == packet.txt && $0.timestampMs == packet.t)
+            }
+            if !exists {
+                let relayed = BaseCampBroadcast(
+                    id: packet.m,
+                    title: "Base Camp Broadcast",
+                    message: packet.txt,
+                    severity: packet.severityLabel,
+                    source: packet.s,
+                    timestampMs: packet.t,
+                    acknowledged: false,
+                    viaBleRelay: true
+                )
+                broadcasts = Array(([relayed] + broadcasts).prefix(30))
+                if selectedTab != .mesh {
+                    unreadCommsCount += 1
+                }
+            }
+        } else {
+            if !meshMessages.contains(where: { $0.id == packet.m }) {
+                let hopsLabel = packet.h == 1 ? "1 hop left" : "\(packet.h) hops left"
+                let item = MeshChatItem(
+                    id: packet.m,
+                    sender: packet.s,
+                    text: packet.txt,
+                    severity: packet.severityLabel,
+                    hops: packet.h,
+                    timestampMs: packet.t,
+                    isSelf: false,
+                    channelLabel: "BLE mesh · \(hopsLabel)"
+                )
+                meshMessages = Array(([item] + meshMessages).prefix(60))
+                if selectedTab != .mesh {
+                    unreadCommsCount += 1
+                }
+            }
+        }
+
+        if let relay = packet.relayed() {
+            bleMesh.relayTextPacket(relay)
+        }
+    }
+
+    private func applyCloudBroadcasts(_ cloudBroadcasts: [BaseCampBroadcast]) {
+        let bleOnly = broadcasts.filter { local in
+            local.viaBleRelay && !cloudBroadcasts.contains { c in
+                c.id == local.id || local.id == "bc-\(String(c.id.suffix(12)))"
+            }
+        }
+        broadcasts = Array((cloudBroadcasts + bleOnly).sorted { $0.timestampMs > $1.timestampMs }.prefix(30))
+
+        if !didHydrateCloudBroadcasts {
+            for b in cloudBroadcasts {
+                seenCloudBroadcastIds.insert(b.id)
+            }
+            didHydrateCloudBroadcasts = true
+            return
+        }
+
+        let brandNew = cloudBroadcasts.filter { !seenCloudBroadcastIds.contains($0.id) }
+        for b in brandNew {
+            seenCloudBroadcastIds.insert(b.id)
+            let compact: String
+            if !b.title.isEmpty && b.title != "Base Camp Broadcast" {
+                compact = "\(b.title): \(b.message)"
+            } else {
+                compact = b.message
+            }
+            _ = bleMesh.broadcastTextMessage(
+                compact,
+                severity: b.severity,
+                isBroadcast: true,
+                senderOverride: "BASE-HQ",
+                messageId: "bc-\(String(b.id.suffix(12)))",
+                hopsRemaining: 2,
+                timestampMs: b.timestampMs
+            )
+        }
+        if !brandNew.isEmpty && selectedTab != .mesh {
+            unreadCommsCount += brandNew.count
+        }
+    }
+
+    private func sendNearbyMeshMessage(_ rawText: String, urgent: Bool) {
+        let cleaned = String(rawText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(BleMeshSpec.maxTextChars))
+        guard !cleaned.isEmpty else { return }
+        isMeshDraftFocused = false
+        let severity = urgent ? "CRITICAL" : "INFO"
+        if let packet = bleMesh.broadcastTextMessage(
+            cleaned,
+            severity: severity,
+            isBroadcast: false
+        ) {
+            let note = bleMesh.peerCount > 0
+                ? "Sent over BLE (\(bleMesh.peerCount) nearby)"
+                : "Queued on BLE mesh (scanning)"
+            let item = MeshChatItem(
+                id: packet.m,
+                sender: "You (\(bleMesh.localCallsign))",
+                text: packet.txt,
+                severity: severity,
+                hops: packet.h,
+                timestampMs: packet.t,
+                isSelf: true,
+                channelLabel: note
+            )
+            meshMessages = Array(([item] + meshMessages).prefix(60))
+            meshDraft = ""
+            meshUrgent = false
+        }
+    }
+
+    private func formatCommsTime(_ epochMs: Int64) -> String {
+        guard epochMs > 0 else { return "Now" }
+        let date = Date(timeIntervalSince1970: Double(epochMs) / 1000.0)
+        return date.formatted(date: .omitted, time: .shortened)
+    }
+
+    private var activeBannerBroadcast: BaseCampBroadcast? {
+        broadcasts.first { !$0.acknowledged && !dismissedBroadcastIds.contains($0.id) }
     }
 
     private func applyCloudSnapshot(_ cloudCamps: [AidCampRecord]) {
@@ -533,6 +700,52 @@ public struct ContentView: View {
                 Section {
                     syncStatusBannerRow
                     bleMeshStatusRow
+                }
+
+                if let banner = activeBannerBroadcast {
+                    Section {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "megaphone.fill")
+                                .foregroundStyle(
+                                    banner.severity == "CRITICAL"
+                                        ? CrisisPalette.hazard(colorScheme)
+                                        : (banner.severity == "WARNING"
+                                            ? CrisisPalette.caution(colorScheme)
+                                            : CrisisPalette.accent(colorScheme))
+                                )
+                                .padding(.top, 2)
+                            Button {
+                                selectedTab = .mesh
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("\(banner.title) · \(banner.viaBleRelay ? "BLE relay" : "Base Camp")")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(
+                                            banner.severity == "CRITICAL"
+                                                ? CrisisPalette.hazard(colorScheme)
+                                                : (banner.severity == "WARNING"
+                                                    ? CrisisPalette.caution(colorScheme)
+                                                    : CrisisPalette.accent(colorScheme))
+                                        )
+                                    Text(banner.message)
+                                        .font(.footnote)
+                                        .foregroundStyle(.primary)
+                                        .multilineTextAlignment(.leading)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            Spacer(minLength: 4)
+                            Button {
+                                dismissedBroadcastIds.insert(banner.id)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Dismiss broadcast")
+                        }
+                    }
                 }
 
                 if let undo = lastDestroyedUndo {
@@ -892,6 +1105,192 @@ public struct ContentView: View {
                     Spacer()
                     Button("Done") {
                         isQueryFocused = false
+                    }
+                }
+                #endif
+            }
+        }
+    }
+
+    // MARK: - Mesh Comms & Base Camp Broadcasts Tab
+
+    private var meshTab: some View {
+        NavigationStack {
+            List {
+                Section {
+                    syncStatusBannerRow
+                    bleMeshStatusRow
+                }
+
+                Section {
+                    Text(
+                        offlineMode
+                            ? "Offline: Base Camp broadcasts arrive automatically if a nearby online phone relays them over BLE."
+                            : "Online: Receiving live Base Camp Command dispatches and automatically relaying them over BLE to nearby offline phones."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                    if broadcasts.isEmpty {
+                        Text("No active Base Camp broadcasts.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(broadcasts.prefix(6)) { b in
+                            let tone: Color = {
+                                switch b.severity {
+                                case "CRITICAL": return CrisisPalette.hazard(colorScheme)
+                                case "WARNING": return CrisisPalette.caution(colorScheme)
+                                default: return CrisisPalette.accent(colorScheme)
+                                }
+                            }()
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Label(b.title, systemImage: "megaphone")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(tone)
+                                    Spacer()
+                                    Text("\(b.viaBleRelay ? "BLE relay" : "Cloud") · \(formatCommsTime(b.timestampMs))")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Text(b.message)
+                                    .font(.subheadline)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                } header: {
+                    HStack {
+                        Text("Base Camp Broadcasts")
+                        Spacer()
+                        Text(offlineMode ? "BLE relay" : "Wi-Fi / 5G")
+                            .font(.caption2)
+                            .foregroundStyle(offlineMode ? CrisisPalette.caution(colorScheme) : CrisisPalette.safe(colorScheme))
+                    }
+                }
+
+                Section("Message nearby mesh (BLE)") {
+                    Picker("Priority", selection: $meshUrgent) {
+                        Text("Info").tag(false)
+                        Text("Urgent").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+
+                    ForEach(["Need medical backup", "Route clear ahead", "Holding at safe camp"], id: \.self) { preset in
+                        Button {
+                            sendNearbyMeshMessage(preset, urgent: meshUrgent)
+                        } label: {
+                            HStack {
+                                Text(preset)
+                                    .font(.subheadline)
+                                Spacer()
+                                Image(systemName: "arrow.up.circle")
+                                    .foregroundStyle(CrisisPalette.accent(colorScheme))
+                            }
+                        }
+                        .frame(minHeight: 38)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        TextField("Short update for nearby responders", text: $meshDraft, axis: .vertical)
+                            .lineLimit(1...3)
+                            .focused($isMeshDraftFocused)
+                            .onChange(of: meshDraft) { _, newVal in
+                                if newVal.count > BleMeshSpec.maxTextChars {
+                                    meshDraft = String(newVal.prefix(BleMeshSpec.maxTextChars))
+                                }
+                            }
+                        HStack {
+                            Text("\(meshDraft.count)/\(BleMeshSpec.maxTextChars)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(
+                                    meshDraft.count >= BleMeshSpec.maxTextChars
+                                        ? CrisisPalette.caution(colorScheme)
+                                        : .secondary
+                                )
+                            Spacer()
+                            Button {
+                                sendNearbyMeshMessage(meshDraft, urgent: meshUrgent)
+                            } label: {
+                                Label(
+                                    bleMesh.peerCount > 0
+                                        ? "Send (\(bleMesh.peerCount) nearby)"
+                                        : "Send to nearby",
+                                    systemImage: "paperplane.fill"
+                                )
+                                .font(.subheadline.weight(.semibold))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(meshDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                Section("Nearby mesh feed") {
+                    if meshMessages.isEmpty {
+                        Text("No nearby mesh messages yet. Messages hop up to 3 nearby Android, iOS, or Web Bluetooth devices without internet.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(meshMessages) { msg in
+                            let accent: Color = {
+                                if msg.severity == "CRITICAL" { return CrisisPalette.hazard(colorScheme) }
+                                if msg.severity == "WARNING" { return CrisisPalette.caution(colorScheme) }
+                                return msg.isSelf ? CrisisPalette.safe(colorScheme) : CrisisPalette.accent(colorScheme)
+                            }()
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(msg.sender)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(accent)
+                                    Spacer()
+                                    Text(formatCommsTime(msg.timestampMs))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Text(msg.text)
+                                    .font(.body)
+                                Text("\(msg.severity) · \(msg.channelLabel)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 20)
+                    .onEnded { value in
+                        if value.translation.height > 28
+                            && abs(value.translation.height) > abs(value.translation.width) {
+                            isMeshDraftFocused = false
+                        }
+                    }
+            )
+            #if os(iOS)
+            .listStyle(.insetGrouped)
+            .navigationBarTitleDisplayMode(.inline)
+            #else
+            .listStyle(.inset)
+            #endif
+            .navigationTitle("Mesh Comms")
+            .toolbar {
+                ToolbarItem(placement: .automatic) {
+                    Button {
+                        handleConnectionToggle()
+                    } label: {
+                        Label(connectionToolbarTitle, systemImage: connectionToolbarIcon)
+                    }
+                }
+                #if os(iOS)
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") {
+                        isMeshDraftFocused = false
                     }
                 }
                 #endif

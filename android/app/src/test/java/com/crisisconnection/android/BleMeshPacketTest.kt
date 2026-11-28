@@ -319,4 +319,53 @@ class BleMeshPacketTest {
         assertTrue(cprAns.contains("Adult and Child CPR"))
         assertTrue(cprAns.contains("Nearest safe evacuation camp"))
     }
+
+    @Test
+    fun textMessagePacketEncodesDecodesRelaysAndFitsMtuBudget() {
+        val packet = BleMeshTextPacket(
+            v = 1,
+            m = "txt-991a",
+            s = "AND-4F2A",
+            txt = "Need trauma kits at East Gate, 2 patients stable",
+            sev = "W",
+            bc = 0,
+            t = 1764283000123L,
+            h = 3
+        )
+
+        val encoded = BleMeshCodec.encodeText(packet)
+        assertTrue("Expected <= 180 bytes, got ${encoded.size}", encoded.size <= BleMeshSpec.MAX_PAYLOAD_BYTES)
+        val json = String(encoded, StandardCharsets.UTF_8)
+        assertTrue(json.contains("\"k\":\"msg\""))
+
+        // Must NOT be mistakenly decoded as a camp packet
+        assertNull(BleMeshCodec.decode(encoded))
+
+        val decoded = BleMeshCodec.decodeText(encoded)
+        assertEquals(packet, decoded)
+        assertFalse(decoded!!.isBroadcast)
+
+        val relayed = decoded.forRelay()
+        assertNotNull(relayed)
+        assertEquals(2, relayed!!.h)
+        assertEquals("txt-991a", relayed.m)
+
+        // Base Camp broadcast packet (bc=1) with long UTF-8 text safely trims within 180 bytes
+        val longBroadcast = BleMeshTextPacket(
+            m = "bc-alert-01",
+            s = "BASE-HQ",
+            txt = "Evacuate Sector 4 immediately — bridge flooding confirmed — move north to Highland Shelter now!! Extra padding text",
+            sev = "CRITICAL",
+            bc = 1,
+            t = 1764283009999L,
+            h = 2
+        )
+        val bcBytes = BleMeshCodec.encodeText(longBroadcast)
+        assertTrue("Expected <= 180 bytes, got ${bcBytes.size}", bcBytes.size <= BleMeshSpec.MAX_PAYLOAD_BYTES)
+        val bcDecoded = BleMeshCodec.decodeText(bcBytes)
+        assertNotNull(bcDecoded)
+        assertTrue(bcDecoded!!.isBroadcast)
+        assertEquals("C", bcDecoded.sev)
+        assertEquals("CRITICAL", BleMeshCodec.severityFromCode(bcDecoded.sev))
+    }
 }

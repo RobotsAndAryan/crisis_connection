@@ -66,6 +66,17 @@ data class RemoteCampSnapshot(
     val lastUpdatedBy: String
 )
 
+data class BaseCampBroadcast(
+    val id: String,
+    val title: String,
+    val message: String,
+    val severity: String,
+    val source: String,
+    val timestampMs: Long,
+    val acknowledged: Boolean = false,
+    val viaBleRelay: Boolean = false
+)
+
 /**
  * Android Hybrid AI and Firestore Repository powered by Firebase AI Logic (`firebase-ai` + `firebase-ai-ondevice`).
  * - Offline Field Mode: InferenceMode.ONLY_ON_DEVICE (Gemini Nano via AICore) + cloud listener detached
@@ -699,6 +710,46 @@ class HybridAiRepository(context: Context? = null) {
                     )
                 }
                 onSnapshot(parsed, hasPendingWrites)
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Subscribes to live Base Camp Broadcasts and sector emergency alerts from Firestore `emergencyAlerts`
+     * while online, so field handsets on Wi-Fi or mobile data receive command dispatches immediately.
+     */
+    fun observeBroadcasts(
+        onBroadcasts: (List<BaseCampBroadcast>) -> Unit
+    ): ListenerRegistration? {
+        if (!firebaseAvailable) return null
+        return runCatching {
+            firestore.collection("emergencyAlerts").addSnapshotListener { snapshot, error ->
+                if (error != null || snapshot == null) return@addSnapshotListener
+                val items = snapshot.documents.mapNotNull { doc ->
+                    val title = doc.getString("title")?.trim().orEmpty()
+                    val message = doc.getString("message")?.trim().orEmpty()
+                    if (title.isEmpty() && message.isEmpty()) return@mapNotNull null
+                    val severity = doc.getString("severity")?.trim()?.uppercase().orEmpty()
+                        .ifBlank { "INFO" }
+                    val source = doc.getString("source")?.trim().orEmpty()
+                        .ifBlank { "Base Camp Broadcast" }
+                    val iso = doc.getString("timestamp")
+                    val tsMs = iso?.let {
+                        runCatching { Instant.parse(it).toEpochMilli() }.getOrNull()
+                    } ?: 0L
+                    val ack = doc.getBoolean("acknowledged") ?: false
+                    BaseCampBroadcast(
+                        id = doc.id,
+                        title = title.ifBlank { "Base Camp Broadcast" },
+                        message = message.ifBlank { title },
+                        severity = severity,
+                        source = source,
+                        timestampMs = tsMs,
+                        acknowledged = ack,
+                        viaBleRelay = false
+                    )
+                }.sortedByDescending { it.timestampMs }
+                onBroadcasts(items)
             }
         }.getOrNull()
     }

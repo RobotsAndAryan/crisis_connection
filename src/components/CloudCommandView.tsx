@@ -6,6 +6,8 @@ import {
   CloudOffIcon,
   EyeIcon,
   GitMergeIcon,
+  RadioIcon,
+  SendIcon,
   TrendingDownIcon,
   UploadIcon,
   XIcon,
@@ -14,6 +16,7 @@ import {
   AidCamp,
   CctvBedAnalysisResult,
   ConflictResolutionResult,
+  EmergencyAlert,
   FieldReport,
   OperatingMode,
   ShortageForecastResult,
@@ -32,11 +35,17 @@ interface CloudCommandViewProps {
   operatingMode: OperatingMode;
   onSwitchToOnline: () => void;
   camps: AidCamp[];
+  alerts: EmergencyAlert[];
   pendingReports: FieldReport[];
   cctvReadings: CctvBedAnalysisResult[];
   uncertaintyLogs: UncertaintyLogEntry[];
   lastResolution: ConflictResolutionResult | null;
   lastForecast: ShortageForecastResult | null;
+  onSendBaseCampBroadcast: (params: {
+    title: string;
+    message: string;
+    severity: 'INFO' | 'WARNING' | 'CRITICAL';
+  }) => Promise<void>;
   onAnalyzeCctv: (params: {
     campId: string;
     imageDataUrl: string;
@@ -51,11 +60,13 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
   operatingMode,
   onSwitchToOnline,
   camps,
+  alerts,
   pendingReports,
   cctvReadings,
   uncertaintyLogs,
   lastResolution,
   lastForecast,
+  onSendBaseCampBroadcast,
   onAnalyzeCctv,
   onResolveConflicts,
   onCommitResolution,
@@ -71,6 +82,12 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
   const [forecasting, setForecasting] = useState(false);
   const [cameraOpen, setCameraOpen] = useState(false);
   const [cloudError, setCloudError] = useState<string | null>(null);
+  const [broadcastTitle, setBroadcastTitle] = useState('Base Camp Dispatch');
+  const [broadcastBody, setBroadcastBody] = useState('');
+  const [broadcastSeverity, setBroadcastSeverity] = useState<'INFO' | 'WARNING' | 'CRITICAL'>(
+    'WARNING'
+  );
+  const [dispatchingBroadcast, setDispatchingBroadcast] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -169,6 +186,56 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
     }
   };
 
+  const handleDispatchBroadcast = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const cleaned = broadcastBody.trim().slice(0, 140);
+    if (!cleaned || isOffline || dispatchingBroadcast) return;
+    setCloudError(null);
+    setDispatchingBroadcast(true);
+    try {
+      await onSendBaseCampBroadcast({
+        title: broadcastTitle.trim() || 'Base Camp Broadcast',
+        message: cleaned,
+        severity: broadcastSeverity,
+      });
+      setBroadcastBody('');
+    } catch (err) {
+      setCloudError(
+        err instanceof Error
+          ? `Broadcast dispatch failed: ${err.message}`
+          : 'Base Camp broadcast failed. Retry when online.'
+      );
+    } finally {
+      setDispatchingBroadcast(false);
+    }
+  };
+
+  const broadcastPresets: Array<{
+    label: string;
+    title: string;
+    message: string;
+    severity: 'INFO' | 'WARNING' | 'CRITICAL';
+  }> = [
+    {
+      label: 'Flood evacuation',
+      title: 'Evacuation Order',
+      message: 'Evacuate Sector 4 immediately — floodwaters rising. Move north to Highland Shelter.',
+      severity: 'CRITICAL',
+    },
+    {
+      label: 'Resupply convoy',
+      title: 'Medical Resupply',
+      message: 'Trauma kits and clean water arriving at St. Jude Field Hospital (CAMP-01) in 20 min.',
+      severity: 'INFO',
+    },
+    {
+      label: 'Aftershock advisory',
+      title: 'Aftershock Warning',
+      message: 'Aftershock alert across Sector Meridian. Hold in open staging areas and confirm headcount.',
+      severity: 'WARNING',
+    },
+  ];
+
   const unresolvedReports = pendingReports.filter((r) => !r.resolved);
 
   return (
@@ -181,7 +248,7 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
             <span>
               Device is in Field offline mode. Reconnect to Base camp to upload{' '}
               <span className="tabular font-mono">{unresolvedReports.length}</span> queued field
-              report(s) and run Cloud Gemini reconciliation.
+              report(s), dispatch Base Camp broadcasts, and run Cloud Gemini reconciliation.
             </span>
           </div>
           <button
@@ -209,6 +276,131 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
           </button>
         </div>
       )}
+
+      {/* Base Camp Broadcast Dispatch (Online Base Camp -> all Wi-Fi/5G field units + BLE relay) */}
+      <section className="rounded-xl border border-hairline bg-surface p-4">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2">
+              <RadioIcon size={15} className="text-accent" />
+              <h2 className="text-sm font-semibold text-ink-primary">Base Camp Broadcast Dispatch</h2>
+            </div>
+            <p className="mt-0.5 text-xs text-ink-muted">
+              One-to-many command broadcast to every Android, iOS, and Web unit on Wi-Fi or mobile
+              data. Online phones automatically relay new broadcasts over BLE mesh to nearby offline
+              handsets.
+            </p>
+          </div>
+          <span
+            className={`shrink-0 font-mono text-[11px] ${isOffline ? 'text-caution' : 'text-safe'}`}
+          >
+            {isOffline ? 'Online required' : 'Base Camp Live'}
+          </span>
+        </div>
+
+        <form onSubmit={handleDispatchBroadcast} className="mt-3 space-y-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            {(['INFO', 'WARNING', 'CRITICAL'] as const).map((sev) => (
+              <button
+                key={sev}
+                type="button"
+                disabled={isOffline}
+                onClick={() => setBroadcastSeverity(sev)}
+                className={`rounded-md border px-2.5 py-1 font-mono text-[11px] font-medium transition-colors disabled:opacity-45 ${
+                  broadcastSeverity === sev
+                    ? sev === 'CRITICAL'
+                      ? 'border-hazard/60 bg-hazard-dim/80 text-hazard'
+                      : sev === 'WARNING'
+                        ? 'border-caution/60 bg-caution-dim/80 text-caution'
+                        : 'border-accent/60 bg-accent/15 text-accent'
+                    : 'border-hairline bg-recessed text-ink-secondary hover:text-ink-primary'
+                }`}
+              >
+                {sev}
+              </button>
+            ))}
+            <div className="ml-auto flex flex-wrap items-center gap-1.5">
+              {broadcastPresets.map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  disabled={isOffline}
+                  onClick={() => {
+                    setBroadcastTitle(preset.title);
+                    setBroadcastBody(preset.message);
+                    setBroadcastSeverity(preset.severity);
+                  }}
+                  className="rounded-md border border-hairline bg-recessed px-2 py-1 text-[11px] text-ink-secondary hover:border-control hover:text-ink-primary disabled:opacity-45"
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+            <input
+              type="text"
+              value={broadcastTitle}
+              onChange={(e) => setBroadcastTitle(e.target.value.slice(0, 42))}
+              disabled={isOffline}
+              placeholder="Broadcast title"
+              className="h-9 rounded-lg border border-control bg-recessed px-3 text-xs text-ink-primary placeholder:text-ink-muted focus:border-accent focus:outline-none disabled:opacity-50 sm:col-span-4"
+            />
+            <div className="flex gap-2 sm:col-span-8">
+              <input
+                type="text"
+                value={broadcastBody}
+                onChange={(e) => setBroadcastBody(e.target.value.slice(0, 140))}
+                disabled={isOffline}
+                placeholder="Directive for all connected field units (max 140 chars)..."
+                className="h-9 min-w-0 flex-1 rounded-lg border border-control bg-recessed px-3 text-xs text-ink-primary placeholder:text-ink-muted focus:border-accent focus:outline-none disabled:opacity-50"
+              />
+              <button
+                type="submit"
+                disabled={isOffline || dispatchingBroadcast || !broadcastBody.trim()}
+                className="btn-primary flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-3.5 text-xs font-medium disabled:opacity-50"
+              >
+                <SendIcon size={13} />
+                <span>{dispatchingBroadcast ? 'Sending...' : 'Send broadcast'}</span>
+              </button>
+            </div>
+          </div>
+          <div className="flex items-center justify-between text-[11px] text-ink-muted">
+            <span>Broadcasts are reserved for Base Camp Command (Online).</span>
+            <span className="tabular font-mono">{broadcastBody.length}/140</span>
+          </div>
+        </form>
+
+        {alerts.length > 0 && (
+          <div className="mt-3 divide-y divide-hairline overflow-hidden rounded-lg border border-hairline bg-recessed">
+            {alerts.slice(0, 3).map((al) => (
+              <div key={al.id} className="flex items-start justify-between gap-3 px-3 py-2 text-xs">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`font-mono text-[10px] font-semibold ${
+                        al.severity === 'CRITICAL'
+                          ? 'text-hazard'
+                          : al.severity === 'WARNING'
+                            ? 'text-caution'
+                            : 'text-accent'
+                      }`}
+                    >
+                      {al.severity}
+                    </span>
+                    <span className="font-medium text-ink-primary">{al.title}</span>
+                  </div>
+                  <p className="mt-0.5 text-ink-secondary">{al.message}</p>
+                </div>
+                <span className="shrink-0 font-mono text-[10px] text-ink-muted">
+                  {new Date(al.timestamp).toLocaleTimeString()}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
 
       {/* Top Row: Ward CCTV Monitor + Conflict Reconciliation Diff */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">

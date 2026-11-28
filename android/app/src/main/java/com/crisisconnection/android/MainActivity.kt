@@ -37,17 +37,22 @@ import androidx.compose.material.icons.automirrored.outlined.BluetoothSearching
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.Bluetooth
 import androidx.compose.material.icons.outlined.BluetoothDisabled
+import androidx.compose.material.icons.outlined.Campaign
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.Map
 import androidx.compose.material.icons.outlined.MedicalServices
 import androidx.compose.material.icons.outlined.QuestionAnswer
 import androidx.compose.material.icons.outlined.ReportProblem
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -102,13 +107,34 @@ import com.crisisconnection.android.theme.CrisisConnectionTheme
 import com.crisisconnection.android.theme.LocalCrisisColors
 import com.crisisconnection.android.ui.CampStatusIndicator
 import com.crisisconnection.android.ui.SectorMiniMapCard
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.abs
 import kotlinx.coroutines.launch
 
 private enum class AndroidTab(val label: String, val icon: ImageVector) {
     CAMPS("Camps", Icons.Outlined.Map),
+    MESH("Mesh", Icons.Outlined.Forum),
     FIELD_AI("Field AI", Icons.Outlined.QuestionAnswer),
     PROTOCOLS("Protocols", Icons.Outlined.MedicalServices)
+}
+
+private data class MeshChatItem(
+    val id: String,
+    val sender: String,
+    val text: String,
+    val severity: String,
+    val isBroadcast: Boolean,
+    val hops: Int,
+    val timestampMs: Long,
+    val isSelf: Boolean,
+    val channelLabel: String
+)
+
+private fun formatCommsTime(timestampMs: Long): String {
+    if (timestampMs <= 0L) return "Now"
+    return SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(timestampMs))
 }
 
 class MainActivity : ComponentActivity() {
@@ -198,8 +224,23 @@ fun CrisisConnectionAndroidApp(
     var expandedProtocolId by remember { mutableStateOf("proto-cpr") }
     var permissionPrompted by remember { mutableStateOf(false) }
 
+    var meshMessages by remember { mutableStateOf<List<MeshChatItem>>(emptyList()) }
+    var broadcasts by remember { mutableStateOf<List<BaseCampBroadcast>>(emptyList()) }
+    var dismissedBroadcastIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var unreadCommsCount by remember { mutableStateOf(0) }
+    var meshDraft by remember { mutableStateOf("") }
+    var meshUrgent by remember { mutableStateOf(false) }
+
     val latestCamps by rememberUpdatedState(camps)
     val latestOfflineMode by rememberUpdatedState(offlineMode)
+    val latestActiveTab by rememberUpdatedState(activeTab)
+    val latestBroadcasts by rememberUpdatedState(broadcasts)
+
+    LaunchedEffect(activeTab) {
+        if (activeTab == AndroidTab.MESH) {
+            unreadCommsCount = 0
+        }
+    }
 
     val blePermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -266,10 +307,116 @@ fun CrisisConnectionAndroidApp(
                 }
             }
         }
+        bleMesh.setOnTextPacketReceived { packet, sourceAddress ->
+            scope.launch {
+                val severity = BleMeshCodec.severityFromCode(packet.sev)
+                if (packet.isBroadcast) {
+                    val alreadyExists = latestBroadcasts.any {
+                        it.id == packet.m || (it.message == packet.txt && it.timestampMs == packet.t)
+                    }
+                    if (!alreadyExists) {
+                        val relayedBroadcast = BaseCampBroadcast(
+                            id = packet.m,
+                            title = "Base Camp Broadcast",
+                            message = packet.txt,
+                            severity = severity,
+                            source = packet.s,
+                            timestampMs = packet.t,
+                            acknowledged = false,
+                            viaBleRelay = true
+                        )
+                        broadcasts = (listOf(relayedBroadcast) + latestBroadcasts).take(30)
+                        if (latestActiveTab != AndroidTab.MESH) {
+                            unreadCommsCount += 1
+                        }
+                    }
+                } else {
+                    val item = MeshChatItem(
+                        id = packet.m,
+                        sender = packet.s,
+                        text = packet.txt,
+                        severity = severity,
+                        isBroadcast = false,
+                        hops = packet.h,
+                        timestampMs = packet.t,
+                        isSelf = false,
+                        channelLabel = "BLE mesh · ${packet.h} hop${if (packet.h == 1) "" else "s"} left"
+                    )
+                    if (meshMessages.none { it.id == item.id }) {
+                        meshMessages = (listOf(item) + meshMessages).take(60)
+                        if (latestActiveTab != AndroidTab.MESH) {
+                            unreadCommsCount += 1
+                        }
+                    }
+                }
+                packet.forRelay()?.let { relay ->
+                    bleMesh.relayTextPacket(relay, excludeAddress = sourceAddress)
+                }
+            }
+        }
         bleMesh.start()
         onDispose {
             bleMesh.setOnPacketReceived(null)
+            bleMesh.setOnTextPacketReceived(null)
             bleMesh.stop()
+        }
+    }
+
+    // Live Base Camp Broadcast listener (Online only via Firestore emergencyAlerts)
+    // Automatically relays newly received Base Camp broadcasts over BLE to nearby Offline phones
+    DisposableEffect(offlineMode) {
+        var initialBroadcastsHydrated = false
+        val seenCloudBroadcastIds = mutableSetOf<String>()
+        val broadcastReg = if (!offlineMode) {
+            repo.observeBroadcasts { cloudBroadcasts ->
+                val bleOnly = latestBroadcasts.filter { local ->
+                    local.viaBleRelay && cloudBroadcasts.none { c ->
+                        c.id == local.id || local.id == "bc-${c.id.takeLast(12)}"
+                    }
+                }
+                val merged = (cloudBroadcasts + bleOnly)
+                    .sortedByDescending { it.timestampMs }
+                    .take(30)
+                broadcasts = merged
+
+                if (!initialBroadcastsHydrated) {
+                    cloudBroadcasts.forEach { seenCloudBroadcastIds.add(it.id) }
+                    initialBroadcastsHydrated = true
+                } else {
+                    val brandNew = cloudBroadcasts.filter { it.id !in seenCloudBroadcastIds }
+                    brandNew.forEach { b ->
+                        seenCloudBroadcastIds.add(b.id)
+                        val compact = if (b.title.isNotBlank() && b.title != "Base Camp Broadcast") {
+                            "${b.title}: ${b.message}"
+                        } else {
+                            b.message
+                        }
+                        bleMesh.broadcastTextMessage(
+                            text = compact,
+                            severity = b.severity,
+                            isBroadcast = true,
+                            senderOverride = "BASE-HQ",
+                            msgId = "bc-${b.id.takeLast(12)}",
+                            hops = 2,
+                            timestampMs = b.timestampMs
+                        )
+                    }
+                    if (brandNew.isNotEmpty()) {
+                        if (latestActiveTab != AndroidTab.MESH) {
+                            unreadCommsCount += brandNew.size
+                        }
+                        val newest = brandNew.first()
+                        scope.launch {
+                            snackbarHostState.showSnackbar("Base Camp Broadcast: ${newest.message.take(72)}")
+                        }
+                    }
+                }
+            }
+        } else {
+            null
+        }
+        onDispose {
+            broadcastReg?.remove()
         }
     }
 
@@ -571,7 +718,15 @@ fun CrisisConnectionAndroidApp(
                             NavigationBarItem(
                                 selected = activeTab == tab,
                                 onClick = { activeTab = tab },
-                                icon = { Icon(tab.icon, contentDescription = null) },
+                                icon = {
+                                    if (tab == AndroidTab.MESH && unreadCommsCount > 0) {
+                                        BadgedBox(badge = { Badge { Text("$unreadCommsCount") } }) {
+                                            Icon(tab.icon, contentDescription = null)
+                                        }
+                                    } else {
+                                        Icon(tab.icon, contentDescription = null)
+                                    }
+                                },
                                 label = { Text(tab.label) }
                             )
                         }
@@ -579,6 +734,21 @@ fun CrisisConnectionAndroidApp(
                 }
             }
         ) { innerPadding ->
+            val activeBannerBroadcast = broadcasts.firstOrNull {
+                !it.acknowledged && it.id !in dismissedBroadcastIds
+            }
+            val handleBlePillClick: () -> Unit = {
+                when (bleStatus) {
+                    BleMeshStatus.PERMISSION_REQUIRED -> {
+                        blePermissionLauncher.launch(BleMeshManager.requiredPermissions())
+                    }
+                    BleMeshStatus.BLUETOOTH_OFF, BleMeshStatus.IDLE -> {
+                        bleMesh.refreshState()
+                    }
+                    else -> Unit
+                }
+            }
+
             Row(
                 modifier = Modifier
                     .fillMaxSize()
@@ -594,158 +764,219 @@ fun CrisisConnectionAndroidApp(
                             NavigationRailItem(
                                 selected = activeTab == tab,
                                 onClick = { activeTab = tab },
-                                icon = { Icon(tab.icon, contentDescription = null) },
+                                icon = {
+                                    if (tab == AndroidTab.MESH && unreadCommsCount > 0) {
+                                        BadgedBox(badge = { Badge { Text("$unreadCommsCount") } }) {
+                                            Icon(tab.icon, contentDescription = null)
+                                        }
+                                    } else {
+                                        Icon(tab.icon, contentDescription = null)
+                                    }
+                                },
                                 label = { Text(tab.label) }
                             )
                         }
                     }
                 }
 
-                when (activeTab) {
-                    AndroidTab.CAMPS -> CampsScreen(
-                        camps = camps,
-                        workerX = workerX,
-                        workerY = workerY,
-                        optimalRoute = optimalRoute,
-                        selectedCamp = selectedCamp,
-                        dangerWeight = dangerWeight,
-                        useRail = useRail,
-                        packCached = packCached,
-                        packing = packing,
-                        bleStatus = bleStatus,
-                        blePeerCount = blePeerCount,
-                        bleCallsign = bleMesh.callsign,
-                        lastMeshEvent = lastMeshEvent,
-                        onBlePillClick = {
-                            when (bleStatus) {
-                                BleMeshStatus.PERMISSION_REQUIRED -> {
-                                    blePermissionLauncher.launch(BleMeshManager.requiredPermissions())
-                                }
-                                BleMeshStatus.BLUETOOTH_OFF, BleMeshStatus.IDLE -> {
-                                    bleMesh.refreshState()
-                                }
-                                else -> Unit
+                Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                    if (activeBannerBroadcast != null && activeTab != AndroidTab.MESH) {
+                        BaseCampBroadcastBanner(
+                            broadcast = activeBannerBroadcast,
+                            onOpenMesh = { activeTab = AndroidTab.MESH },
+                            onDismiss = {
+                                dismissedBroadcastIds = dismissedBroadcastIds + activeBannerBroadcast.id
                             }
-                        },
-                        onSelectCamp = { selectedCampId = it },
-                        onMoveWorker = { nextX, nextY ->
-                            workerX = nextX
-                            workerY = nextY
-                        },
-                        onWarmUpPack = {
-                            scope.launch {
-                                packing = true
-                                val result = repo.warmUpOnDeviceNano()
-                                packCached = true
-                                packing = false
-                                snackbarHostState.showSnackbar(result.summary)
-                            }
-                        },
-                        onAdjustBeds = { target, delta ->
-                            val nextBeds = (target.availableBeds + delta).coerceIn(0, target.totalBeds)
-                            if (nextBeds != target.availableBeds) {
-                                val nextStatus = if (nextBeds <= 4) "OVERCROWDED" else "ACTIVE"
-                                val nowMs = System.currentTimeMillis()
-                                val updatedCamp = target.copy(
-                                    availableBeds = nextBeds,
-                                    status = nextStatus,
-                                    version = target.version + 1,
-                                    lastUpdatedMs = nowMs
-                                )
-                                camps = camps.map { c ->
-                                    if (c.id == target.id) updatedCamp else c
-                                }
-                                bleMesh.broadcastCamp(updatedCamp, undoOverride = false, timestampMs = nowMs)
-                                if (!offlineMode) {
-                                    scope.launch { repo.updateCampBeds(updatedCamp) }
-                                }
-                            }
-                        },
-                        onRequestDestroy = { campPendingDestroy = it }
-                    )
+                        )
+                    }
 
-                    AndroidTab.FIELD_AI -> FieldAiScreen(
-                        query = query,
-                        answer = answer,
-                        sourceLabel = sourceLabel,
-                        engineDetail = engineDetail,
-                        responseTier = responseTier,
-                        aiEngineStatus = aiEngineStatus,
-                        offlineMode = offlineMode,
-                        asking = asking,
-                        onQueryChange = { query = it },
-                        onDownloadLocalGemma = {
-                            scope.launch {
-                                val res = repo.downloadLocalGemmaModel()
-                                snackbarHostState.showSnackbar(res.summary)
-                            }
-                        },
-                        onCancelLocalGemmaDownload = {
-                            repo.cancelLocalGemmaDownload()
-                        },
-                        onGoOnline = {
-                            attemptSwitchToOnline()
-                        },
-                        onRunQuery = { prompt ->
-                            scope.launch {
-                                asking = true
-                                query = prompt
-                                runCatching {
-                                    val res = repo.askFieldAssistant(
-                                        query = prompt,
-                                        camps = camps,
-                                        offlineStrict = offlineMode,
-                                        workerX = workerX,
-                                        workerY = workerY
-                                    )
-                                    answer = res.text
-                                    sourceLabel = res.sourceLabel
-                                    engineDetail = res.engineDetail
-                                    responseTier = res.tier
-                                }.onFailure { err ->
-                                    answer = "Unable to answer right now: ${err.message}"
-                                    sourceLabel = HybridAiRepository.SOURCE_OFFLINE_RULES
-                                    engineDetail = err.message ?: "Unexpected query error"
-                                    responseTier = AiInferenceTier.OFFLINE_RULES
-                                }
-                                asking = false
-                            }
-                        }
-                    )
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        when (activeTab) {
+                            AndroidTab.CAMPS -> CampsScreen(
+                                camps = camps,
+                                workerX = workerX,
+                                workerY = workerY,
+                                optimalRoute = optimalRoute,
+                                selectedCamp = selectedCamp,
+                                dangerWeight = dangerWeight,
+                                useRail = useRail,
+                                packCached = packCached,
+                                packing = packing,
+                                bleStatus = bleStatus,
+                                blePeerCount = blePeerCount,
+                                bleCallsign = bleMesh.callsign,
+                                lastMeshEvent = lastMeshEvent,
+                                onBlePillClick = handleBlePillClick,
+                                onSelectCamp = { selectedCampId = it },
+                                onMoveWorker = { nextX, nextY ->
+                                    workerX = nextX
+                                    workerY = nextY
+                                },
+                                onWarmUpPack = {
+                                    scope.launch {
+                                        packing = true
+                                        val result = repo.warmUpOnDeviceNano()
+                                        packCached = true
+                                        packing = false
+                                        snackbarHostState.showSnackbar(result.summary)
+                                    }
+                                },
+                                onAdjustBeds = { target, delta ->
+                                    val nextBeds = (target.availableBeds + delta).coerceIn(0, target.totalBeds)
+                                    if (nextBeds != target.availableBeds) {
+                                        val nextStatus = if (nextBeds <= 4) "OVERCROWDED" else "ACTIVE"
+                                        val nowMs = System.currentTimeMillis()
+                                        val updatedCamp = target.copy(
+                                            availableBeds = nextBeds,
+                                            status = nextStatus,
+                                            version = target.version + 1,
+                                            lastUpdatedMs = nowMs
+                                        )
+                                        camps = camps.map { c ->
+                                            if (c.id == target.id) updatedCamp else c
+                                        }
+                                        bleMesh.broadcastCamp(updatedCamp, undoOverride = false, timestampMs = nowMs)
+                                        if (!offlineMode) {
+                                            scope.launch { repo.updateCampBeds(updatedCamp) }
+                                        }
+                                    }
+                                },
+                                onRequestDestroy = { campPendingDestroy = it }
+                            )
 
-                    AndroidTab.PROTOCOLS -> ProtocolsScreen(
-                        expandedProtocolId = expandedProtocolId,
-                        onToggleProtocol = { id ->
-                            expandedProtocolId = if (expandedProtocolId == id) "" else id
-                        },
-                        onAskAboutProtocol = { title ->
-                            activeTab = AndroidTab.FIELD_AI
-                            scope.launch {
-                                asking = true
-                                val prompt = "Walk me through $title and give the nearest safe evacuation camp."
-                                query = prompt
-                                runCatching {
-                                    val res = repo.askFieldAssistant(
-                                        query = prompt,
-                                        camps = camps,
-                                        offlineStrict = offlineMode,
-                                        workerX = workerX,
-                                        workerY = workerY
-                                    )
-                                    answer = res.text
-                                    sourceLabel = res.sourceLabel
-                                    engineDetail = res.engineDetail
-                                    responseTier = res.tier
-                                }.onFailure { err ->
-                                    answer = "Unable to answer right now: ${err.message}"
-                                    sourceLabel = HybridAiRepository.SOURCE_OFFLINE_RULES
-                                    engineDetail = err.message ?: "Unexpected query error"
-                                    responseTier = AiInferenceTier.OFFLINE_RULES
+                            AndroidTab.MESH -> MeshCommsScreen(
+                                offlineMode = offlineMode,
+                                bleStatus = bleStatus,
+                                blePeerCount = blePeerCount,
+                                bleCallsign = bleMesh.callsign,
+                                lastMeshEvent = lastMeshEvent,
+                                broadcasts = broadcasts,
+                                messages = meshMessages,
+                                draft = meshDraft,
+                                urgent = meshUrgent,
+                                onBlePillClick = handleBlePillClick,
+                                onDraftChange = { meshDraft = it.take(BleMeshSpec.MAX_TEXT_CHARS) },
+                                onUrgentChange = { meshUrgent = it },
+                                onSendMessage = { textToSend, isUrgent ->
+                                    val cleaned = textToSend.trim().take(BleMeshSpec.MAX_TEXT_CHARS)
+                                    if (cleaned.isNotEmpty()) {
+                                        val severity = if (isUrgent) "CRITICAL" else "INFO"
+                                        val nowMs = System.currentTimeMillis()
+                                        val packet = bleMesh.broadcastTextMessage(
+                                            text = cleaned,
+                                            severity = severity,
+                                            isBroadcast = false,
+                                            timestampMs = nowMs
+                                        )
+                                        if (packet != null) {
+                                            val peerNote = if (blePeerCount > 0) {
+                                                "Sent over BLE ($blePeerCount nearby)"
+                                            } else {
+                                                "Queued on BLE mesh (scanning)"
+                                            }
+                                            val item = MeshChatItem(
+                                                id = packet.m,
+                                                sender = "You (${bleMesh.callsign})",
+                                                text = packet.txt,
+                                                severity = severity,
+                                                isBroadcast = false,
+                                                hops = packet.h,
+                                                timestampMs = packet.t,
+                                                isSelf = true,
+                                                channelLabel = peerNote
+                                            )
+                                            meshMessages = (listOf(item) + meshMessages).take(60)
+                                            meshDraft = ""
+                                            meshUrgent = false
+                                        }
+                                    }
                                 }
-                                asking = false
-                            }
+                            )
+
+                            AndroidTab.FIELD_AI -> FieldAiScreen(
+                                query = query,
+                                answer = answer,
+                                sourceLabel = sourceLabel,
+                                engineDetail = engineDetail,
+                                responseTier = responseTier,
+                                aiEngineStatus = aiEngineStatus,
+                                offlineMode = offlineMode,
+                                asking = asking,
+                                onQueryChange = { query = it },
+                                onDownloadLocalGemma = {
+                                    scope.launch {
+                                        val res = repo.downloadLocalGemmaModel()
+                                        snackbarHostState.showSnackbar(res.summary)
+                                    }
+                                },
+                                onCancelLocalGemmaDownload = {
+                                    repo.cancelLocalGemmaDownload()
+                                },
+                                onGoOnline = {
+                                    attemptSwitchToOnline()
+                                },
+                                onRunQuery = { prompt ->
+                                    scope.launch {
+                                        asking = true
+                                        query = prompt
+                                        runCatching {
+                                            val res = repo.askFieldAssistant(
+                                                query = prompt,
+                                                camps = camps,
+                                                offlineStrict = offlineMode,
+                                                workerX = workerX,
+                                                workerY = workerY
+                                            )
+                                            answer = res.text
+                                            sourceLabel = res.sourceLabel
+                                            engineDetail = res.engineDetail
+                                            responseTier = res.tier
+                                        }.onFailure { err ->
+                                            answer = "Unable to answer right now: ${err.message}"
+                                            sourceLabel = HybridAiRepository.SOURCE_OFFLINE_RULES
+                                            engineDetail = err.message ?: "Unexpected query error"
+                                            responseTier = AiInferenceTier.OFFLINE_RULES
+                                        }
+                                        asking = false
+                                    }
+                                }
+                            )
+
+                            AndroidTab.PROTOCOLS -> ProtocolsScreen(
+                                expandedProtocolId = expandedProtocolId,
+                                onToggleProtocol = { id ->
+                                    expandedProtocolId = if (expandedProtocolId == id) "" else id
+                                },
+                                onAskAboutProtocol = { title ->
+                                    activeTab = AndroidTab.FIELD_AI
+                                    scope.launch {
+                                        asking = true
+                                        val prompt = "Walk me through $title and give the nearest safe evacuation camp."
+                                        query = prompt
+                                        runCatching {
+                                            val res = repo.askFieldAssistant(
+                                                query = prompt,
+                                                camps = camps,
+                                                offlineStrict = offlineMode,
+                                                workerX = workerX,
+                                                workerY = workerY
+                                            )
+                                            answer = res.text
+                                            sourceLabel = res.sourceLabel
+                                            engineDetail = res.engineDetail
+                                            responseTier = res.tier
+                                        }.onFailure { err ->
+                                            answer = "Unable to answer right now: ${err.message}"
+                                            sourceLabel = HybridAiRepository.SOURCE_OFFLINE_RULES
+                                            engineDetail = err.message ?: "Unexpected query error"
+                                            responseTier = AiInferenceTier.OFFLINE_RULES
+                                        }
+                                        asking = false
+                                    }
+                                }
+                            )
                         }
-                    )
+                    }
                 }
             }
         }
@@ -1545,6 +1776,409 @@ private fun ProtocolsScreen(
                                 )
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BaseCampBroadcastBanner(
+    broadcast: BaseCampBroadcast,
+    onOpenMesh: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val semantic = LocalCrisisColors.current
+    val accent = when (broadcast.severity.uppercase()) {
+        "CRITICAL" -> semantic.hazard
+        "WARNING" -> semantic.caution
+        else -> MaterialTheme.colorScheme.secondary
+    }
+    val container = when (broadcast.severity.uppercase()) {
+        "CRITICAL" -> semantic.hazard.copy(alpha = 0.14f)
+        "WARNING" -> semantic.cautionContainer
+        else -> MaterialTheme.colorScheme.surface
+    }
+
+    Surface(
+        color = container,
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onOpenMesh)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Campaign,
+                contentDescription = null,
+                tint = accent,
+                modifier = Modifier.size(20.dp)
+            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "${broadcast.title} · ${if (broadcast.viaBleRelay) "BLE relay" else "Base Camp"}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = accent
+                )
+                Text(
+                    text = broadcast.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(36.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Close,
+                    contentDescription = "Dismiss broadcast",
+                    tint = semantic.mutedInk,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MeshCommsScreen(
+    offlineMode: Boolean,
+    bleStatus: BleMeshStatus,
+    blePeerCount: Int,
+    bleCallsign: String,
+    lastMeshEvent: String?,
+    broadcasts: List<BaseCampBroadcast>,
+    messages: List<MeshChatItem>,
+    draft: String,
+    urgent: Boolean,
+    onBlePillClick: () -> Unit,
+    onDraftChange: (String) -> Unit,
+    onUrgentChange: (Boolean) -> Unit,
+    onSendMessage: (String, Boolean) -> Unit
+) {
+    val semantic = LocalCrisisColors.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+
+    val dismissKeyboard: () -> Unit = {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+    }
+
+    val keyboardDismissNestedScroll = remember(focusManager, keyboardController) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y > 4f) {
+                    focusManager.clearFocus(force = true)
+                    keyboardController?.hide()
+                }
+                return Offset.Zero
+            }
+        }
+    }
+
+    val quickMessages = listOf(
+        "Need medical backup",
+        "Route clear ahead",
+        "Holding at safe camp"
+    )
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding()
+            .nestedScroll(keyboardDismissNestedScroll)
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(
+                        requireUnconsumed = false,
+                        pass = PointerEventPass.Initial
+                    )
+                    val startPos = down.position
+                    var dismissedThisGesture = false
+                    while (true) {
+                        val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) break
+                        if (!dismissedThisGesture) {
+                            val dx = change.position.x - startPos.x
+                            val dy = change.position.y - startPos.y
+                            if (dy > viewConfiguration.touchSlop * 1.5f && dy > abs(dx) * 1.2f) {
+                                dismissKeyboard()
+                                dismissedThisGesture = true
+                            }
+                        }
+                    }
+                }
+            },
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            BleMeshStatusPill(
+                bleStatus = bleStatus,
+                peerCount = blePeerCount,
+                callsign = bleCallsign,
+                lastMeshEvent = lastMeshEvent,
+                onClick = onBlePillClick
+            )
+        }
+
+        // Base Camp Broadcasts section (read-only on field handsets; dispatched from Base Camp Command)
+        item {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = MaterialTheme.shapes.large,
+                border = BorderStroke(1.dp, semantic.hairline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Campaign,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Base Camp Broadcasts",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                        }
+                        Text(
+                            text = if (offlineMode) "BLE relay only" else "Live Wi-Fi / 5G",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (offlineMode) semantic.caution else semantic.safe
+                        )
+                    }
+                    Text(
+                        text = if (offlineMode) {
+                            "Offline: Base Camp broadcasts are received automatically if a nearby online phone relays them over BLE."
+                        } else {
+                            "Online: Receiving live dispatches from Base Camp Command and relaying them over BLE to nearby offline phones."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = semantic.mutedInk
+                    )
+
+                    if (broadcasts.isEmpty()) {
+                        Text(
+                            text = "No active Base Camp broadcasts.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        broadcasts.take(5).forEach { b ->
+                            val sevColor = when (b.severity.uppercase()) {
+                                "CRITICAL" -> semantic.hazard
+                                "WARNING" -> semantic.caution
+                                else -> MaterialTheme.colorScheme.secondary
+                            }
+                            HorizontalDivider(color = semantic.hairline)
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "${b.severity} · ${b.title}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = sevColor
+                                    )
+                                    Text(
+                                        text = "${if (b.viaBleRelay) "BLE relay" else "Cloud"} · ${formatCommsTime(b.timestampMs)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = semantic.mutedInk
+                                    )
+                                }
+                                Text(
+                                    text = b.message,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Nearby Mesh Messaging composer (peer-to-peer BLE, works offline & online)
+        item {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = MaterialTheme.shapes.large,
+                border = BorderStroke(1.dp, semantic.hairline),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Message nearby mesh",
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = "${draft.length}/${BleMeshSpec.MAX_TEXT_CHARS}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (draft.length >= BleMeshSpec.MAX_TEXT_CHARS) semantic.caution else semantic.mutedInk
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = !urgent,
+                            onClick = { onUrgentChange(false) },
+                            label = { Text("Info") }
+                        )
+                        FilterChip(
+                            selected = urgent,
+                            onClick = { onUrgentChange(true) },
+                            label = { Text("Urgent") }
+                        )
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        quickMessages.forEach { preset ->
+                            FilterChip(
+                                selected = false,
+                                onClick = {
+                                    dismissKeyboard()
+                                    onSendMessage(preset, urgent)
+                                },
+                                label = { Text(preset, style = MaterialTheme.typography.bodySmall) },
+                                modifier = Modifier.heightIn(min = 42.dp)
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = draft,
+                        onValueChange = onDraftChange,
+                        label = { Text("Short update for nearby responders (BLE)") },
+                        modifier = Modifier.fillMaxWidth(),
+                        maxLines = 3,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                        keyboardActions = KeyboardActions(
+                            onSend = {
+                                dismissKeyboard()
+                                if (draft.isNotBlank()) {
+                                    onSendMessage(draft, urgent)
+                                }
+                            }
+                        )
+                    )
+
+                    Button(
+                        onClick = {
+                            dismissKeyboard()
+                            onSendMessage(draft, urgent)
+                        },
+                        enabled = draft.isNotBlank(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Outlined.Send,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            if (blePeerCount > 0) "Send to $blePeerCount nearby peer${if (blePeerCount == 1) "" else "s"}"
+                            else "Send to nearby BLE mesh"
+                        )
+                    }
+                }
+            }
+        }
+
+        if (messages.isEmpty()) {
+            item {
+                Text(
+                    text = "No nearby mesh messages yet. Messages hop up to 3 nearby Android, iOS, or Web Bluetooth devices with no internet required.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = semantic.mutedInk,
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                )
+            }
+        } else {
+            items(messages, key = { it.id }) { msg ->
+                val sevColor = when (msg.severity.uppercase()) {
+                    "CRITICAL" -> semantic.hazard
+                    "WARNING" -> semantic.caution
+                    else -> if (msg.isSelf) semantic.safe else MaterialTheme.colorScheme.secondary
+                }
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    shape = MaterialTheme.shapes.medium,
+                    border = BorderStroke(
+                        1.dp,
+                        if (msg.severity.equals("CRITICAL", ignoreCase = true)) semantic.hazard.copy(alpha = 0.45f)
+                        else semantic.hairline
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = msg.sender,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = sevColor
+                            )
+                            Text(
+                                text = formatCommsTime(msg.timestampMs),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = semantic.mutedInk
+                            )
+                        }
+                        Text(
+                            text = msg.text,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "${msg.severity} · ${msg.channelLabel}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = semantic.mutedInk
+                        )
                     }
                 }
             }

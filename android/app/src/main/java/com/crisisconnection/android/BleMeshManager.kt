@@ -105,6 +105,9 @@ class BleMeshManager(
     private var onPacketReceived: ((BleMeshPacket, String?) -> Unit)? = null
 
     @Volatile
+    private var onTextPacketReceived: ((BleMeshTextPacket, String?) -> Unit)? = null
+
+    @Volatile
     private var started = false
 
     @Volatile
@@ -143,6 +146,10 @@ class BleMeshManager(
 
     fun setOnPacketReceived(listener: ((BleMeshPacket, String?) -> Unit)?) {
         onPacketReceived = listener
+    }
+
+    fun setOnTextPacketReceived(listener: ((BleMeshTextPacket, String?) -> Unit)?) {
+        onTextPacketReceived = listener
     }
 
     fun isBleHardwareSupported(): Boolean {
@@ -208,6 +215,51 @@ class BleMeshManager(
      */
     fun relayPacket(packet: BleMeshPacket, excludeAddress: String? = null) {
         val payload = runCatching { BleMeshCodec.encode(packet) }.getOrNull() ?: return
+        latestPayload = payload
+        sendPayloadToPeers(payload, excludeAddress = excludeAddress)
+    }
+
+    /**
+     * Broadcasts a compact nearby BLE mesh text message (or Base Camp broadcast relay)
+     * to all connected BLE peers.
+     */
+    fun broadcastTextMessage(
+        text: String,
+        severity: String = "INFO",
+        isBroadcast: Boolean = false,
+        senderOverride: String? = null,
+        msgId: String = BleMeshCodec.generateMsgId(),
+        hops: Int = BleMeshSpec.DEFAULT_HOPS,
+        timestampMs: Long = System.currentTimeMillis()
+    ): BleMeshTextPacket? {
+        val cleaned = text.trim().take(BleMeshSpec.MAX_TEXT_CHARS)
+        if (cleaned.isEmpty()) return null
+        val packet = BleMeshTextPacket(
+            v = BleMeshSpec.PROTOCOL_VERSION,
+            m = msgId.ifBlank { BleMeshCodec.generateMsgId() },
+            s = senderOverride?.takeIf { it.isNotBlank() }?.take(12) ?: callsign,
+            txt = cleaned,
+            sev = BleMeshCodec.severityToCode(severity),
+            bc = if (isBroadcast) 1 else 0,
+            t = timestampMs.coerceAtLeast(1L),
+            h = hops.coerceIn(0, BleMeshSpec.MAX_HOPS)
+        )
+        deduplicator.markSeen(packet.m)
+        val payload = runCatching { BleMeshCodec.encodeText(packet) }.getOrNull() ?: return null
+        latestPayload = payload
+        sendPayloadToPeers(payload, excludeAddress = null)
+        if (_bleStatus.value == BleMeshStatus.ACTIVE) {
+            val tag = if (isBroadcast) "Relayed Base Camp" else "Sent mesh msg"
+            _lastMeshEvent.value = "$tag: ${cleaned.take(36)}"
+        }
+        return packet
+    }
+
+    /**
+     * Relays an already-decremented incoming text/broadcast packet preserving [BleMeshTextPacket.m].
+     */
+    fun relayTextPacket(packet: BleMeshTextPacket, excludeAddress: String? = null) {
+        val payload = runCatching { BleMeshCodec.encodeText(packet) }.getOrNull() ?: return
         latestPayload = payload
         sendPayloadToPeers(payload, excludeAddress = excludeAddress)
     }
@@ -469,6 +521,18 @@ class BleMeshManager(
     }
 
     private fun handleIncomingBytes(bytes: ByteArray, sourceAddress: String?) {
+        BleMeshCodec.decodeText(bytes)?.let { textPacket ->
+            if (textPacket.s == callsign) return
+            if (!deduplicator.tryRecord(textPacket.m)) return
+            _lastMeshEvent.value = if (textPacket.isBroadcast) {
+                "Base Camp broadcast via BLE (${textPacket.s})"
+            } else {
+                "Mesh msg from ${textPacket.s}: ${textPacket.txt.take(28)}"
+            }
+            onTextPacketReceived?.invoke(textPacket, sourceAddress)
+            return
+        }
+
         val packet = BleMeshCodec.decode(bytes) ?: return
         if (packet.s == callsign) return
         if (!deduplicator.tryRecord(packet.m)) return

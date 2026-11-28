@@ -1,15 +1,23 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   BatteryIcon,
   BluetoothIcon,
   ClockIcon,
   ExternalLinkIcon,
+  MessageSquareIcon,
   RefreshIcon,
+  SendIcon,
   SignalIcon,
   ZapIcon,
 } from './icons';
-import { AidCamp, MeshPeer, MeshSyncEvent, OperatingMode } from '../types/crisis';
-import { BleConnectedPeer } from '../services/bleMeshClient';
+import {
+  AidCamp,
+  MeshChatMessage,
+  MeshPeer,
+  MeshSyncEvent,
+  OperatingMode,
+} from '../types/crisis';
+import { BLE_MESH_MAX_TEXT_CHARS, BleConnectedPeer } from '../services/bleMeshClient';
 import { AdaptiveCycleResult } from '../services/meshSync';
 import { UncertaintyMeter } from './UncertaintyMeter';
 
@@ -17,12 +25,14 @@ interface LocalMeshViewProps {
   deviceCallsign: string;
   peers: MeshPeer[];
   syncEvents: MeshSyncEvent[];
+  meshMessages: MeshChatMessage[];
   adaptiveCycle: AdaptiveCycleResult;
   secondsToNextCycle: number;
   operatingMode: OperatingMode;
   camps: AidCamp[];
   onTriggerManualGossip: () => void;
   onSimulateIncomingPeerReport: () => void;
+  onSendMeshMessage: (text: string, severity: 'INFO' | 'CRITICAL') => void;
   bleSupported: boolean;
   bleConnecting: boolean;
   blePeers: BleConnectedPeer[];
@@ -45,12 +55,14 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
   deviceCallsign,
   peers,
   syncEvents,
+  meshMessages,
   adaptiveCycle,
   secondsToNextCycle,
   operatingMode,
   camps,
   onTriggerManualGossip,
   onSimulateIncomingPeerReport,
+  onSendMeshMessage,
   bleSupported,
   bleConnecting,
   blePeers,
@@ -58,7 +70,17 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
   onConnectBlePeer,
   onDisconnectBlePeer,
 }) => {
+  const [draft, setDraft] = useState('');
+  const [urgent, setUrgent] = useState(false);
   const regime = regimeMeta[adaptiveCycle.regime];
+
+  const handleSend = (text: string) => {
+    const cleaned = text.trim().slice(0, BLE_MESH_MAX_TEXT_CHARS);
+    if (!cleaned) return;
+    onSendMeshMessage(cleaned, urgent ? 'CRITICAL' : 'INFO');
+    setDraft('');
+    setUrgent(false);
+  };
 
   const openSecondDeviceTab = () => {
     window.open(window.location.href, '_blank', 'noopener');
@@ -393,8 +415,128 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
         </div>
       </div>
 
-      {/* Right 5 Columns: Gossip Ledger + Lamport Version Vector */}
+      {/* Right 5 Columns: Nearby Mesh Messaging + Gossip Ledger + Lamport Version Vector */}
       <div className="flex flex-col gap-4 xl:col-span-5">
+        <section className="rounded-xl border border-hairline bg-surface p-4">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <MessageSquareIcon size={15} className="text-accent" />
+              <h3 className="text-sm font-semibold text-ink-primary">Nearby mesh messaging</h3>
+            </div>
+            <span className="font-mono text-[11px] text-ink-muted">
+              {blePeers.length > 0 ? `BLE (${blePeers.length}) + tabs` : 'BLE + local tabs'}
+            </span>
+          </div>
+          <p className="mt-1 text-xs text-ink-muted">
+            Send short peer-to-peer updates to nearby Android, iOS, or browser handsets (works
+            offline and online, up to 3 hops).
+          </p>
+
+          <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+            {(['Need medical backup', 'Route clear ahead', 'Holding at safe camp'] as const).map(
+              (preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => handleSend(preset)}
+                  className="rounded-md border border-hairline bg-recessed px-2 py-1 text-[11px] text-ink-secondary hover:border-control hover:text-ink-primary"
+                >
+                  {preset}
+                </button>
+              )
+            )}
+          </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleSend(draft);
+            }}
+            className="mt-2.5 flex flex-col gap-2"
+          >
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setUrgent((v) => !v)}
+                className={`h-9 shrink-0 rounded-lg border px-2.5 font-mono text-[11px] font-medium transition-colors ${
+                  urgent
+                    ? 'border-hazard/60 bg-hazard-dim/80 text-hazard'
+                    : 'border-control bg-recessed text-ink-secondary hover:text-ink-primary'
+                }`}
+              >
+                {urgent ? 'URGENT' : 'INFO'}
+              </button>
+              <input
+                type="text"
+                value={draft}
+                onChange={(e) => setDraft(e.target.value.slice(0, BLE_MESH_MAX_TEXT_CHARS))}
+                placeholder="Message nearby responders (max 96 chars)..."
+                className="h-9 min-w-0 flex-1 rounded-lg border border-control bg-recessed px-3 text-xs text-ink-primary placeholder:text-ink-muted focus:border-accent focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={!draft.trim()}
+                className="btn-primary flex h-9 shrink-0 items-center gap-1.5 rounded-lg px-3 text-xs font-medium disabled:opacity-50"
+              >
+                <SendIcon size={13} />
+                <span>Send</span>
+              </button>
+            </div>
+            <div className="flex items-center justify-between text-[11px] text-ink-muted">
+              <span>Unit {deviceCallsign}</span>
+              <span className="tabular font-mono">
+                {draft.length}/{BLE_MESH_MAX_TEXT_CHARS}
+              </span>
+            </div>
+          </form>
+
+          <div
+            aria-live="polite"
+            className="mt-3 max-h-[240px] overflow-y-auto rounded-lg border border-hairline bg-recessed"
+          >
+            {meshMessages.length === 0 ? (
+              <p className="p-3.5 text-xs text-ink-secondary">
+                No nearby mesh messages yet. Pair a BLE handset or open a second tab to exchange live
+                field messages.
+              </p>
+            ) : (
+              <div className="divide-y divide-hairline">
+                {meshMessages.map((msg) => (
+                  <div key={msg.id} className="p-3 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={`font-mono text-[11px] font-medium ${
+                          msg.severity === 'CRITICAL'
+                            ? 'text-hazard'
+                            : msg.isBroadcast
+                              ? 'text-caution'
+                              : msg.isSelf
+                                ? 'text-safe'
+                                : 'text-accent'
+                        }`}
+                      >
+                        {msg.isBroadcast ? `BROADCAST · ${msg.sender}` : msg.sender}
+                      </span>
+                      <span className="font-mono text-[10px] text-ink-muted">
+                        {new Date(msg.timestamp).toLocaleTimeString()}
+                      </span>
+                    </div>
+                    <p className="mt-1 leading-relaxed text-ink-primary">{msg.text}</p>
+                    <div className="mt-1 font-mono text-[10px] text-ink-muted">
+                      {msg.severity} ·{' '}
+                      {msg.channel === 'BLE_MESH'
+                        ? `BLE mesh (${msg.hops} hops)`
+                        : msg.channel === 'BASE_CAMP_CLOUD'
+                          ? 'Base Camp Cloud'
+                          : 'Local mesh tab'}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+
         <section className="rounded-xl border border-hairline bg-surface p-4">
           <div className="mb-3 flex items-center justify-between">
             <h3 className="text-sm font-semibold text-ink-primary">Peer gossip ledger</h3>

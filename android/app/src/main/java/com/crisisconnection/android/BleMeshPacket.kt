@@ -15,9 +15,33 @@ object BleMeshSpec {
     const val PROTOCOL_VERSION = 1
     const val MAX_PAYLOAD_BYTES = 180
     const val MAX_DECODE_BYTES = 512
+    const val MAX_TEXT_CHARS = 96
     const val DEFAULT_HOPS = 3
     const val MAX_HOPS = 3
     const val DEFAULT_DEDUPE_CAPACITY = 256
+}
+
+/**
+ * Compact BLE Mesh text message or Base Camp broadcast relay packet (<= 180 UTF-8 bytes):
+ * {"v":1,"k":"msg","m":"<msgId>","s":"<callsign>","txt":"<<=96 chars>","sev":"<I|W|C>","bc":<0|1>,"t":<epochMs>,"h":<hops>}
+ */
+data class BleMeshTextPacket(
+    val v: Int = BleMeshSpec.PROTOCOL_VERSION,
+    val m: String,
+    val s: String,
+    val txt: String,
+    val sev: String = "I",
+    val bc: Int = 0,
+    val t: Long,
+    val h: Int = BleMeshSpec.DEFAULT_HOPS
+) {
+    val isBroadcast: Boolean
+        get() = bc == 1
+
+    fun forRelay(): BleMeshTextPacket? {
+        if (h <= 0) return null
+        return copy(h = (h - 1).coerceIn(0, BleMeshSpec.MAX_HOPS))
+    }
 }
 
 /**
@@ -201,6 +225,107 @@ object BleMeshCodec {
             t = t,
             h = h,
             u = u
+        )
+    }
+
+    fun severityToCode(severity: String): String = when (severity.trim().uppercase()) {
+        "CRITICAL", "URGENT", "C" -> "C"
+        "WARNING", "WARN", "W" -> "W"
+        else -> "I"
+    }
+
+    fun severityFromCode(code: String): String = when (code.trim().uppercase()) {
+        "C" -> "CRITICAL"
+        "W" -> "WARNING"
+        else -> "INFO"
+    }
+
+    fun encodeTextToJson(packet: BleMeshTextPacket): String {
+        require(packet.m.isNotBlank()) { "BleMeshTextPacket.m must not be blank" }
+        require(packet.s.isNotBlank()) { "BleMeshTextPacket.s must not be blank" }
+        require(packet.t > 0L) { "BleMeshTextPacket.t must be positive epoch ms" }
+
+        val sevCode = severityToCode(packet.sev)
+        val bcFlag = if (packet.bc != 0) 1 else 0
+        val hops = packet.h.coerceIn(0, BleMeshSpec.MAX_HOPS)
+        val msgId = packet.m.trim().take(16)
+        val callsign = packet.s.trim().take(12)
+        var body = packet.txt.trim().replace(Regex("\\s+"), " ").take(BleMeshSpec.MAX_TEXT_CHARS)
+        require(body.isNotBlank()) { "BleMeshTextPacket.txt must not be blank" }
+
+        fun format(textBody: String): String = buildString(180) {
+            append("{\"v\":")
+            append(BleMeshSpec.PROTOCOL_VERSION)
+            append(",\"k\":\"msg\",\"m\":\"")
+            append(escapeJson(msgId))
+            append("\",\"s\":\"")
+            append(escapeJson(callsign))
+            append("\",\"txt\":\"")
+            append(escapeJson(textBody))
+            append("\",\"sev\":\"")
+            append(sevCode)
+            append("\",\"bc\":")
+            append(bcFlag)
+            append(",\"t\":")
+            append(packet.t)
+            append(",\"h\":")
+            append(hops)
+            append('}')
+        }
+
+        var json = format(body)
+        while (json.toByteArray(StandardCharsets.UTF_8).size > BleMeshSpec.MAX_PAYLOAD_BYTES && body.length > 1) {
+            body = body.dropLast(1).trimEnd()
+            json = format(body)
+        }
+        val size = json.toByteArray(StandardCharsets.UTF_8).size
+        require(size <= BleMeshSpec.MAX_PAYLOAD_BYTES) {
+            "BLE text payload exceeds ${BleMeshSpec.MAX_PAYLOAD_BYTES} bytes ($size bytes)"
+        }
+        return json
+    }
+
+    fun encodeText(packet: BleMeshTextPacket): ByteArray {
+        return encodeTextToJson(packet).toByteArray(StandardCharsets.UTF_8)
+    }
+
+    fun decodeText(bytes: ByteArray): BleMeshTextPacket? {
+        if (bytes.isEmpty() || bytes.size > BleMeshSpec.MAX_DECODE_BYTES) return null
+        val text = runCatching { String(bytes, StandardCharsets.UTF_8) }.getOrNull() ?: return null
+        return decodeTextFromJson(text)
+    }
+
+    fun decodeTextFromJson(json: String): BleMeshTextPacket? {
+        val fields = parseFlatJsonObject(json) ?: return null
+        val v = (fields["v"] as? NumberValue)?.asInt() ?: return null
+        if (v != BleMeshSpec.PROTOCOL_VERSION) return null
+        val k = (fields["k"] as? StringValue)?.value ?: return null
+        if (k != "msg") return null
+
+        val m = (fields["m"] as? StringValue)?.value?.takeIf { it.isNotBlank() } ?: return null
+        val s = (fields["s"] as? StringValue)?.value?.takeIf { it.isNotBlank() } ?: return null
+        val txt = (fields["txt"] as? StringValue)?.value?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        val sev = (fields["sev"] as? StringValue)?.value?.trim()?.uppercase() ?: "I"
+        if (sev !in setOf("I", "W", "C")) return null
+        val bc = when (val rawBc = fields["bc"]) {
+            is NumberValue -> rawBc.asInt() ?: return null
+            is BooleanValue -> if (rawBc.value) 1 else 0
+            null -> 0
+            else -> return null
+        }
+        val t = (fields["t"] as? NumberValue)?.asLong() ?: return null
+        val h = (fields["h"] as? NumberValue)?.asInt() ?: return null
+        if (t <= 0L || h !in 0..BleMeshSpec.MAX_HOPS || bc !in 0..1) return null
+
+        return BleMeshTextPacket(
+            v = v,
+            m = m,
+            s = s,
+            txt = txt,
+            sev = sev,
+            bc = bc,
+            t = t,
+            h = h
         )
     }
 

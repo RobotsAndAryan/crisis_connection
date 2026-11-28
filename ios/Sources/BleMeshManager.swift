@@ -11,8 +11,137 @@ public enum BleMeshSpec {
     public static let serviceUUIDString: String = "7C1D0001-4B52-4953-4953-434F4E4E4543"
     public static let characteristicUUIDString: String = "7C1D0002-4B52-4953-4953-434F4E4E4543"
     public static let maxPayloadBytes: Int = 180
+    public static let maxTextChars: Int = 96
     public static let defaultHops: Int = 3
     public static let maxSeenMessages: Int = 256
+}
+
+/// Compact UTF-8 JSON packet for Nearby Mesh Messaging (`bc = 0`) and BLE-relayed Base Camp Broadcasts (`bc = 1`).
+/// Byte-for-byte compatible with Android (`BleMeshTextPacket`) and Web (`BleMeshTextPacket`):
+/// `{"v":1,"k":"msg","m":"...","s":"IOS-4F2A","txt":"...","sev":"I","bc":0,"t":1795732055000,"h":3}`
+public struct BleMeshTextPacket: Codable, Equatable, Hashable, Sendable {
+    public let v: Int
+    public let k: String
+    public let m: String
+    public let s: String
+    public let txt: String
+    public let sev: String
+    public let bc: Int
+    public let t: Int64
+    public let h: Int
+
+    public init(
+        v: Int = BleMeshSpec.protocolVersion,
+        k: String = "msg",
+        m: String,
+        s: String,
+        txt: String,
+        sev: String = "I",
+        bc: Int = 0,
+        t: Int64,
+        h: Int = BleMeshSpec.defaultHops
+    ) {
+        self.v = v
+        self.k = k
+        self.m = m
+        self.s = s
+        self.txt = txt
+        self.sev = Self.severityCode(for: sev)
+        self.bc = bc != 0 ? 1 : 0
+        self.t = t
+        self.h = h
+    }
+
+    public var isBroadcast: Bool { bc == 1 }
+
+    public var severityLabel: String {
+        Self.severityLabel(for: sev)
+    }
+
+    public static func severityCode(for severity: String) -> String {
+        switch severity.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+        case "CRITICAL", "URGENT", "C":
+            return "C"
+        case "WARNING", "WARN", "W":
+            return "W"
+        default:
+            return "I"
+        }
+    }
+
+    public static func severityLabel(for code: String) -> String {
+        switch code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+        case "C":
+            return "CRITICAL"
+        case "W":
+            return "WARNING"
+        default:
+            return "INFO"
+        }
+    }
+
+    public var isValid: Bool {
+        v == BleMeshSpec.protocolVersion
+            && k == "msg"
+            && !m.isEmpty
+            && !s.isEmpty
+            && !txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && ["I", "W", "C"].contains(sev)
+            && (bc == 0 || bc == 1)
+            && t > 0
+            && (0...BleMeshSpec.defaultHops).contains(h)
+    }
+
+    /// Encodes to compact UTF-8 JSON guaranteed to fit within `BleMeshSpec.maxPayloadBytes` (180 bytes).
+    public func encode() -> Data? {
+        guard isValid else { return nil }
+        let encoder = JSONEncoder()
+        var trimmedText = String(txt.trimmingCharacters(in: .whitespacesAndNewlines).prefix(BleMeshSpec.maxTextChars))
+        let safeM = String(m.prefix(16))
+        let safeS = String(s.prefix(12))
+
+        while !trimmedText.isEmpty {
+            let candidate = BleMeshTextPacket(
+                v: v,
+                k: "msg",
+                m: safeM,
+                s: safeS,
+                txt: trimmedText,
+                sev: sev,
+                bc: bc,
+                t: t,
+                h: h
+            )
+            if let data = try? encoder.encode(candidate), data.count <= BleMeshSpec.maxPayloadBytes {
+                return data
+            }
+            trimmedText = String(trimmedText.dropLast())
+        }
+        return nil
+    }
+
+    public static func decode(_ data: Data) -> BleMeshTextPacket? {
+        guard !data.isEmpty, data.count <= 256 else { return nil }
+        guard let packet = try? JSONDecoder().decode(BleMeshTextPacket.self, from: data) else {
+            return nil
+        }
+        return packet.isValid ? packet : nil
+    }
+
+    public func relayed() -> BleMeshTextPacket? {
+        guard h > 0 else { return nil }
+        return BleMeshTextPacket(
+            v: v,
+            k: "msg",
+            m: m,
+            s: s,
+            txt: txt,
+            sev: sev,
+            bc: bc,
+            t: t,
+            h: h - 1
+        )
+    }
 }
 
 /// Compact UTF-8 JSON packet exchanged over GATT characteristic `7C1D0002-...` (<= 180 bytes).
@@ -862,6 +991,7 @@ public final class BleMeshManager: ObservableObject {
 
     public let localCallsign: String
     public var onPacketReceived: ((BleMeshPacket) -> Void)?
+    public var onTextPacketReceived: ((BleMeshTextPacket) -> Void)?
 
     private var seenCache = BleSeenMessageCache(capacity: BleMeshSpec.maxSeenMessages)
     private var started: Bool = false
@@ -1002,10 +1132,67 @@ public final class BleMeshManager: ObservableObject {
         lastMeshEvent = "Relayed \(packet.id) from \(packet.s) (h=\(packet.h))"
     }
 
+    /// Broadcasts a compact nearby BLE mesh text message (or BLE-relayed Base Camp broadcast).
+    @discardableResult
+    public func broadcastTextMessage(
+        _ text: String,
+        severity: String = "INFO",
+        isBroadcast: Bool = false,
+        senderOverride: String? = nil,
+        messageId: String = BleMeshPacket.generateMessageId(),
+        hopsRemaining: Int = BleMeshSpec.defaultHops,
+        timestampMs: Int64 = BleMeshPacket.nowEpochMs()
+    ) -> BleMeshTextPacket? {
+        let cleaned = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(BleMeshSpec.maxTextChars))
+        guard !cleaned.isEmpty else { return nil }
+        let sender = senderOverride.flatMap { $0.isEmpty ? nil : String($0.prefix(12)) } ?? localCallsign
+        let packet = BleMeshTextPacket(
+            v: BleMeshSpec.protocolVersion,
+            k: "msg",
+            m: messageId.isEmpty ? BleMeshPacket.generateMessageId() : messageId,
+            s: sender,
+            txt: cleaned,
+            sev: severity,
+            bc: isBroadcast ? 1 : 0,
+            t: max(1, timestampMs),
+            h: max(0, min(BleMeshSpec.defaultHops, hopsRemaining))
+        )
+        guard let data = packet.encode() else { return nil }
+        seenCache.markIfNew(packet.m)
+
+        #if canImport(CoreBluetooth)
+        radioDriver?.sendPayload(data)
+        #endif
+        let tag = isBroadcast ? "Relayed Base Camp" : "Sent mesh msg"
+        lastMeshEvent = "\(tag): \(String(cleaned.prefix(36)))"
+        return packet
+    }
+
+    /// Rebroadcasts an already-accepted multi-hop text/broadcast relay packet (`h - 1`, same `m`).
+    public func relayTextPacket(_ packet: BleMeshTextPacket) {
+        guard let data = packet.encode() else { return }
+        seenCache.markIfNew(packet.m)
+
+        #if canImport(CoreBluetooth)
+        radioDriver?.sendPayload(data)
+        #endif
+        lastMeshEvent = "Relayed msg from \(packet.s) (h=\(packet.h))"
+    }
+
     /// Decodes, rejects self-originated echoes, deduplicates (`m` seen cache),
-    /// and forwards valid incoming BLE payloads to `onPacketReceived`.
+    /// and forwards valid incoming BLE payloads to `onTextPacketReceived` or `onPacketReceived`.
     @discardableResult
     public func handleIncomingRawData(_ data: Data) -> BleMeshPacket? {
+        if let textPacket = BleMeshTextPacket.decode(data) {
+            guard textPacket.s != localCallsign else { return nil }
+            guard seenCache.markIfNew(textPacket.m) else { return nil }
+
+            let tag = textPacket.isBroadcast ? "Base Camp BLE" : "BLE msg"
+            lastMeshEvent = "\(tag) from \(textPacket.s): \(String(textPacket.txt.prefix(36)))"
+            onTextPacketReceived?(textPacket)
+            return nil
+        }
+
         guard let packet = BleMeshPacket.decode(data) else { return nil }
         guard packet.s != localCallsign else { return nil }
         guard seenCache.markIfNew(packet.m) else { return nil }
