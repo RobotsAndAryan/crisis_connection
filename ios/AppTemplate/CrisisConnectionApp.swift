@@ -1,5 +1,6 @@
-// Copy this entry file into your Xcode iOS or macOS App target after linking
-// the local Swift Package `CrisisConnectionIOS` (`CrisisConnectionCore`).
+// Copy this entry file and `ios/AppTemplate/Assets.xcassets` (containing the
+// Matte Graphite `AppIcon` set for iOS & macOS) into your Xcode App target after
+// linking the local Swift Package `CrisisConnectionIOS` (`CrisisConnectionCore`).
 // Uses `CrisisConnectionRootView()` so Xcode's auto-generated `ContentView.swift`
 // never shadows the package UI.
 //
