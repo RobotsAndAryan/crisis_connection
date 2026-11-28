@@ -114,18 +114,24 @@ private enum class AndroidTab(val label: String, val icon: ImageVector) {
 class MainActivity : ComponentActivity() {
     private val repo by lazy { HybridAiRepository(applicationContext) }
     private val bleMesh by lazy { BleMeshManager(applicationContext) }
+    private val networkMonitor by lazy { NetworkMonitor(applicationContext) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
             CrisisConnectionTheme {
-                CrisisConnectionAndroidApp(repo = repo, bleMesh = bleMesh)
+                CrisisConnectionAndroidApp(
+                    repo = repo,
+                    bleMesh = bleMesh,
+                    networkMonitor = networkMonitor
+                )
             }
         }
     }
 
     override fun onDestroy() {
+        networkMonitor.stop()
         bleMesh.stop()
         repo.close()
         super.onDestroy()
@@ -136,7 +142,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun CrisisConnectionAndroidApp(
     repo: HybridAiRepository,
-    bleMesh: BleMeshManager
+    bleMesh: BleMeshManager,
+    networkMonitor: NetworkMonitor
 ) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -146,9 +153,12 @@ fun CrisisConnectionAndroidApp(
     val bleStatus by bleMesh.bleStatus.collectAsState()
     val blePeerCount by bleMesh.peerCount.collectAsState()
     val lastMeshEvent by bleMesh.lastMeshEvent.collectAsState()
+    val networkSnapshot by networkMonitor.networkSnapshot.collectAsState()
 
     var activeTab by remember { mutableStateOf(AndroidTab.CAMPS) }
-    var offlineMode by remember { mutableStateOf(false) }
+    var offlineState by remember { mutableStateOf(OfflineModeState()) }
+    var initializedNetworkState by remember { mutableStateOf(false) }
+    val offlineMode = offlineState.offlineMode
     var packCached by remember { mutableStateOf(false) }
     var camps by remember { mutableStateOf(CrisisSeedData.initialCamps) }
     var workerX by remember { mutableStateOf(SafePathRouter.WORKER_X) }
@@ -190,6 +200,31 @@ fun CrisisConnectionAndroidApp(
         if (!permissionPrompted && bleMesh.isBleHardwareSupported() && !bleMesh.hasRequiredPermissions()) {
             permissionPrompted = true
             blePermissionLauncher.launch(BleMeshManager.requiredPermissions())
+        }
+    }
+
+    // Observe device Wi-Fi / internet connectivity so turning Wi-Fi off switches to Offline mode automatically
+    DisposableEffect(networkMonitor) {
+        networkMonitor.start()
+        onDispose {
+            networkMonitor.stop()
+        }
+    }
+
+    LaunchedEffect(networkSnapshot) {
+        val isInitial = !initializedNetworkState
+        val previous = offlineState
+        val next = NetworkOfflinePolicy.onNetworkChanged(
+            current = previous,
+            snapshot = networkSnapshot,
+            isInitial = isInitial
+        )
+        initializedNetworkState = true
+        offlineState = next
+        if (!isInitial && !previous.offlineMode && next.offlineMode && next.autoOfflineReason != null) {
+            snackbarHostState.showSnackbar("${next.autoOfflineReason} · Switched to Offline mode.")
+        } else if (!isInitial && previous.offlineMode && !next.offlineMode && previous.autoOfflineReason != null) {
+            snackbarHostState.showSnackbar("Wi-Fi restored · Back in Online mode.")
         }
     }
 
@@ -436,7 +471,12 @@ fun CrisisConnectionAndroidApp(
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Text(
-                                text = if (offlineMode) "Offline mode · BLE mesh on" else "Online · Dual sync",
+                                text = when {
+                                    offlineMode && offlineState.autoOfflineReason != null ->
+                                        "${offlineState.autoOfflineReason} · Offline · BLE mesh on"
+                                    offlineMode -> "Offline mode · BLE mesh on"
+                                    else -> "Online · Dual sync"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (offlineMode) semantic.caution else MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -454,7 +494,7 @@ fun CrisisConnectionAndroidApp(
                             )
                         }
                         TextButton(
-                            onClick = { offlineMode = !offlineMode },
+                            onClick = { offlineState = NetworkOfflinePolicy.onManualToggle(offlineState) },
                             modifier = Modifier.heightIn(min = 48.dp)
                         ) {
                             Icon(
@@ -592,7 +632,7 @@ fun CrisisConnectionAndroidApp(
                             repo.cancelLocalGemmaDownload()
                         },
                         onGoOnline = {
-                            offlineMode = false
+                            offlineState = NetworkOfflinePolicy.onForceOnline(offlineState)
                         },
                         onRunQuery = { prompt ->
                             scope.launch {

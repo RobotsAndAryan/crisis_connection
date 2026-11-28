@@ -21,13 +21,19 @@ public struct ContentView: View {
 
     @StateObject private var service = HybridAiService()
     @StateObject private var bleMesh = BleMeshManager()
+    @StateObject private var networkMonitor = NetworkMonitor()
     @FocusState private var isQueryFocused: Bool
     @State private var selectedTab: CrisisTab = .camps
     @State private var camps: [AidCampRecord] = CrisisSeedData.initialCamps
     @State private var selectedCampId: String = "camp-east"
     @State private var workerX: Double = 450
     @State private var workerY: Double = 265
-    @State private var offlineMode: Bool = false
+    @State private var offlineState: OfflineModeState = OfflineModeState()
+    @State private var didApplyInitialNetworkState: Bool = false
+
+    private var offlineMode: Bool {
+        offlineState.offlineMode
+    }
 
     @State private var lastCampUpdatedMs: [String: Int64] = [:]
     @State private var lastBroadcastSignatureByCamp: [String: BleCampStateSignature] = [:]
@@ -93,7 +99,27 @@ public struct ContentView: View {
         .onAppear {
             service.refreshOnDeviceAvailability()
             service.prewarmAppleFoundationModels()
+            networkMonitor.start()
             startBleMesh()
+        }
+        .onChange(of: networkMonitor.snapshot) { _, nextSnapshot in
+            guard networkMonitor.hasReceivedInitialPath else { return }
+            let isInitial = !didApplyInitialNetworkState
+            offlineState = NetworkOfflinePolicy.onNetworkChanged(
+                current: offlineState,
+                snapshot: nextSnapshot,
+                isInitial: isInitial
+            )
+            didApplyInitialNetworkState = true
+        }
+        .onChange(of: networkMonitor.hasReceivedInitialPath) { _, received in
+            guard received, !didApplyInitialNetworkState else { return }
+            offlineState = NetworkOfflinePolicy.onNetworkChanged(
+                current: offlineState,
+                snapshot: networkMonitor.snapshot,
+                isInitial: true
+            )
+            didApplyInitialNetworkState = true
         }
         .onChange(of: selectedTab) { _, nextTab in
             isQueryFocused = false
@@ -112,6 +138,7 @@ public struct ContentView: View {
         }
         .onDisappear {
             service.stopObservingCamps(reasonOffline: offlineMode)
+            networkMonitor.stop()
             bleMesh.stop()
         }
     }
@@ -352,7 +379,10 @@ public struct ContentView: View {
     @ViewBuilder
     private var syncStatusBannerRow: some View {
         if offlineMode {
-            Label("Offline mode active", systemImage: "wifi.slash")
+            Label(
+                offlineState.autoOfflineReason.map { "\($0) · Offline mode active" } ?? "Offline mode active",
+                systemImage: "wifi.slash"
+            )
                 .font(.footnote.weight(.medium))
                 .foregroundStyle(CrisisPalette.caution(colorScheme))
         } else {
@@ -608,7 +638,7 @@ public struct ContentView: View {
                     .help("Reset demo scenario")
 
                     Button {
-                        offlineMode.toggle()
+                        offlineState = NetworkOfflinePolicy.onManualToggle(current: offlineState)
                     } label: {
                         Label(connectionToolbarTitle, systemImage: connectionToolbarIcon)
                     }
@@ -694,7 +724,7 @@ public struct ContentView: View {
                             .font(.caption.weight(.semibold))
                             if offlineMode && !service.appleFoundationModelsReady {
                                 Button("Go Online for Cloud Gemini") {
-                                    offlineMode = false
+                                    offlineState = NetworkOfflinePolicy.onForceOnline(current: offlineState)
                                 }
                                 .font(.caption.weight(.semibold))
                             }
@@ -795,7 +825,7 @@ public struct ContentView: View {
             .toolbar {
                 ToolbarItem(placement: .automatic) {
                     Button {
-                        offlineMode.toggle()
+                        offlineState = NetworkOfflinePolicy.onManualToggle(current: offlineState)
                     } label: {
                         Label(connectionToolbarTitle, systemImage: connectionToolbarIcon)
                     }

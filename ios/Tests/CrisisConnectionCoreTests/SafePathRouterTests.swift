@@ -631,4 +631,40 @@ final class SafePathRouterTests: XCTestCase {
         XCTAssertTrue(broad.contains("Route:"))
         XCTAssertFalse(HybridAiService.isNarrowFactQuery("Status of St. Jude Field Hospital?", camps: camps))
     }
+
+    func testTurningWifiOffAutomaticallySwitchesToOfflineAndRestoresOnWifiReturn() {
+        // 1. Start online on Wi-Fi
+        var state = NetworkOfflinePolicy.onNetworkChanged(
+            current: OfflineModeState(),
+            snapshot: NetworkSnapshot(hasInternet: true, hasWifi: true),
+            isInitial: true
+        )
+        XCTAssertFalse(state.offlineMode)
+
+        // 2. Turn Wi-Fi OFF (even while cellular internet remains active) -> auto-offline
+        state = NetworkOfflinePolicy.onNetworkChanged(
+            current: state,
+            snapshot: NetworkSnapshot(hasInternet: true, hasWifi: false),
+            isInitial: false
+        )
+        XCTAssertTrue(state.offlineMode)
+        XCTAssertEqual(state.autoOfflineReason, "Wi-Fi turned off")
+
+        // 3. Turn Wi-Fi back ON -> auto-online again
+        state = NetworkOfflinePolicy.onNetworkChanged(
+            current: state,
+            snapshot: NetworkSnapshot(hasInternet: true, hasWifi: true),
+            isInitial: false
+        )
+        XCTAssertFalse(state.offlineMode)
+        XCTAssertNil(state.autoOfflineReason)
+
+        // 4. Launching with no internet starts offline immediately
+        let initialNoNet = NetworkOfflinePolicy.onNetworkChanged(
+            current: OfflineModeState(),
+            snapshot: NetworkSnapshot(hasInternet: false, hasWifi: false),
+            isInitial: true
+        )
+        XCTAssertTrue(initialNoNet.offlineMode)
+    }
 }

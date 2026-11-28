@@ -148,4 +148,49 @@ class SafePathRouterTest {
         assertTrue(broad.contains("Route:"))
         assertTrue(!HybridAiRepository.isNarrowFactQuery("Status of St. Jude Field Hospital?", camps))
     }
+
+    @Test
+    fun turningWifiOffAutomaticallySwitchesToOfflineAndRestoresOnWifiReturn() {
+        // 1. Start online on Wi-Fi
+        var state = NetworkOfflinePolicy.onNetworkChanged(
+            current = OfflineModeState(),
+            snapshot = NetworkSnapshot(hasInternet = true, hasWifi = true),
+            isInitial = true
+        )
+        assertTrue(!state.offlineMode)
+
+        // 2. Turn Wi-Fi OFF (even while cellular internet remains available) -> auto-offline
+        state = NetworkOfflinePolicy.onNetworkChanged(
+            current = state,
+            snapshot = NetworkSnapshot(hasInternet = true, hasWifi = false),
+            isInitial = false
+        )
+        assertTrue(state.offlineMode)
+        assertEquals("Wi-Fi turned off", state.autoOfflineReason)
+
+        // 3. Turn Wi-Fi back ON -> auto-online again
+        state = NetworkOfflinePolicy.onNetworkChanged(
+            current = state,
+            snapshot = NetworkSnapshot(hasInternet = true, hasWifi = true),
+            isInitial = false
+        )
+        assertTrue(!state.offlineMode)
+        assertEquals(null, state.autoOfflineReason)
+
+        // 4. Manual Offline toggle stays offline even if Wi-Fi reconnects
+        state = NetworkOfflinePolicy.onManualToggle(state)
+        assertTrue(state.offlineMode)
+        assertTrue(state.manualOffline)
+        state = NetworkOfflinePolicy.onNetworkChanged(
+            current = state,
+            snapshot = NetworkSnapshot(hasInternet = true, hasWifi = false),
+            isInitial = false
+        )
+        state = NetworkOfflinePolicy.onNetworkChanged(
+            current = state,
+            snapshot = NetworkSnapshot(hasInternet = true, hasWifi = true),
+            isInitial = false
+        )
+        assertTrue(state.offlineMode)
+    }
 }
