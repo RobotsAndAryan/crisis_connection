@@ -122,6 +122,100 @@ class HybridAiRepository(context: Context? = null) {
                 lower.contains("timeout") ||
                 lower.contains("offline")
         }
+
+        internal enum class CampAttribute {
+            TRAUMA_KITS,
+            BEDS,
+            WATER,
+            POWER,
+            SAFETY,
+            ROUTE,
+            STATUS
+        }
+
+        internal fun matchSpecificCamp(queryLower: String, camps: List<AidCampRecord>): AidCampRecord? {
+            val normalizedQuery = queryLower.replace(Regex("[^a-z0-9]+"), " ").trim()
+            return camps.firstOrNull { camp ->
+                val codeLower = camp.code.lowercase()
+                val codeSpaced = codeLower.replace("-", " ")
+                val codeShort = Regex("camp-0*(\\d+)").find(codeLower)?.let { "camp ${it.groupValues[1]}" }
+                val idLower = camp.id.lowercase()
+                val idSpaced = idLower.replace("-", " ")
+                val nameLower = camp.name.lowercase()
+                val distinctiveTokens = nameLower
+                    .split(Regex("[^a-z0-9]+"))
+                    .filter { token ->
+                        token.length >= 4 && token !in setOf(
+                            "field", "camp", "base", "site", "center", "central",
+                            "shelter", "clinic", "annex", "bridge", "ridge", "hospital", "relief"
+                        )
+                    }
+
+                queryLower.contains(codeLower) ||
+                    normalizedQuery.contains(codeSpaced) ||
+                    (codeShort != null && Regex("\\b${Regex.escape(codeShort)}\\b").containsMatchIn(normalizedQuery)) ||
+                    queryLower.contains(idLower) ||
+                    normalizedQuery.contains(idSpaced) ||
+                    queryLower.contains(nameLower) ||
+                    distinctiveTokens.any { tok -> Regex("\\b${Regex.escape(tok)}\\b").containsMatchIn(normalizedQuery) }
+            }
+        }
+
+        internal fun detectRequestedCampAttributes(queryLower: String): Set<CampAttribute> {
+            val attrs = linkedSetOf<CampAttribute>()
+            val asksCount = listOf("how many", "number of", "count", "left", "remaining", "have", "available")
+                .any { queryLower.contains(it) }
+            if (queryLower.contains("trauma kit") || queryLower.contains("kit") || (queryLower.contains("trauma") && asksCount)) {
+                attrs.add(CampAttribute.TRAUMA_KITS)
+            }
+            if (Regex("\\bbeds?\\b").containsMatchIn(queryLower) || queryLower.contains("capacity")) {
+                attrs.add(CampAttribute.BEDS)
+            }
+            val asksWaterPurify = listOf("purif", "boil", "bleach", "cholera", "sanit").any { queryLower.contains(it) }
+            if (!asksWaterPurify && (queryLower.contains("water") || queryLower.contains("liter"))) {
+                attrs.add(CampAttribute.WATER)
+            }
+            if (listOf("power", "generator", "battery", "fuel", "electric").any { queryLower.contains(it) }) {
+                attrs.add(CampAttribute.POWER)
+            }
+            if (listOf("safety", "safe", "danger", "risk", "uncertainty").any { queryLower.contains(it) }) {
+                attrs.add(CampAttribute.SAFETY)
+            }
+            if (listOf("route", "distance", "how far", "eta", "how long", "minutes", "km").any { queryLower.contains(it) }) {
+                attrs.add(CampAttribute.ROUTE)
+            }
+            if (listOf("operational", "destroyed", "damaged", "overcrowded", "still open", "is it open").any { queryLower.contains(it) }) {
+                attrs.add(CampAttribute.STATUS)
+            }
+            return attrs
+        }
+
+        internal fun isBroadQuery(queryLower: String): Boolean {
+            return listOf(
+                "overview", "summary", "status of", "tell me about", "everything",
+                "all info", "all details", "full ", "report on", "brief",
+                "compare", "all camps", "every camp", "safest camp", "best camp",
+                "steps", "protocol", "walk me through", "cpr", "tourniquet", "triage",
+                "why ", "avoid", "explain", "how do i"
+            ).any { queryLower.contains(it) }
+        }
+
+        internal fun isNarrowFactQuery(query: String, camps: List<AidCampRecord>): Boolean {
+            val qLower = query.lowercase()
+            if (isBroadQuery(qLower)) return false
+            val attrs = detectRequestedCampAttributes(qLower)
+            if (attrs.isEmpty()) return false
+            val specificCamp = matchSpecificCamp(qLower, camps)
+            return specificCamp != null || (attrs.size == 1 && listOf("how many", "number of", "what is the", "what's the").any { qLower.contains(it) })
+        }
+
+        internal fun buildResponseScopeDirective(query: String, camps: List<AidCampRecord>): String {
+            return if (isNarrowFactQuery(query, camps)) {
+                "[RESPONSE MODE: DIRECT FACT — Answer ONLY the exact number or fact asked in 1 short sentence. Do NOT dump unrelated camp metrics (beds, water, power, routes, notes) unless the camp is DESTROYED.]"
+            } else {
+                "[RESPONSE MODE: FULL BRIEFING — Give a complete, structured operational answer covering relevant camp metrics, hazards, or step-by-step protocol actions.]"
+            }
+        }
     }
 
     private val localGemmaEngine: LocalGemmaEngine? = context?.let { LocalGemmaEngine(it.applicationContext) }
@@ -633,17 +727,23 @@ class HybridAiRepository(context: Context? = null) {
             val routeText = route?.let { "Dist=${it.distanceKm}km, ETA=${it.etaMinutes}m" } ?: "Excluded from safe routes"
             "- [${c.code}] ${c.name}: Status=${c.status}, Beds=${c.availableBeds}/${c.totalBeds}, Safety=${c.safetyLevel}/10, Water=${c.waterLiters}L, TraumaKits=${c.traumaKits}, Power=${c.powerHoursLeft}h, $routeText"
         }
+        val scopeDirective = buildResponseScopeDirective(query, camps)
         val systemInstructions = """
             YOU ARE CRISIS CONNECTION ANDROID FIELD AI.
-            Use the live aid camp data below to give concise, actionable triage, supply, and evacuation guidance.
-            Do not invent numbers that contradict the camp data.
+            Use ONLY the live aid camp data below. Never invent numbers that contradict the data.
+
+            RESPONSE CALIBRATION (CRITICAL IN EMERGENCIES):
+            - Match response length strictly to how specific the question is.
+            - SPECIFIC FACT QUESTION (e.g., "what is the number of trauma kits in CAMP-01?"): Reply with ONLY the requested figure in 1 short sentence (e.g., "St. Jude Field Hospital (CAMP-01) has 24 trauma kits."). Do NOT add unrelated beds, water, power, or route details unless asked or unless that camp is DESTROYED.
+            - BROAD QUESTION (e.g., "status of CAMP-01", "safest camp right now", "CPR steps", "sector summary"): Give a complete, structured operational briefing with relevant metrics, warnings, or numbered steps.
 
             FIELD WORKER POSITION: (${workerX.toInt()}, ${workerY.toInt()}) in Sector Meridian (1000x580)
 
             LIVE AID CAMPS:
             $campContext
         """.trimIndent()
-        val promptText = "$systemInstructions\n\nFIELD WORKER QUERY:\n$query"
+        val scopedUserQuery = "$scopeDirective\n$query"
+        val promptText = "$systemInstructions\n\nFIELD WORKER QUERY:\n$scopedUserQuery"
 
         var localFailureNote = lastNanoDiagnostic
 
@@ -682,7 +782,7 @@ class HybridAiRepository(context: Context? = null) {
             val gemmaAttempt = runCatching {
                 val (replyText, engineLabel) = gemmaEngine.generate(
                     systemInstruction = systemInstructions,
-                    prompt = query
+                    prompt = scopedUserQuery
                 )
                 HybridResponse(
                     text = replyText,
@@ -822,18 +922,53 @@ class HybridAiRepository(context: Context? = null) {
         val damaged = camps.filter { it.status == "DAMAGED" }
 
         // 1. Direct query about a specific named camp or code
-        val mentionedCamp = camps.firstOrNull { camp ->
-            qLower.contains(camp.code.lowercase()) ||
-                qLower.contains(camp.id.lowercase()) ||
-                qLower.contains(camp.name.lowercase()) ||
-                camp.name.lowercase().split(" ").any { token ->
-                    token.length >= 5 && token !in setOf("field", "camp", "site", "center", "central", "shelter", "clinic", "annex", "bridge", "ridge") &&
-                        qLower.contains(token)
-                }
-        }
+        val mentionedCamp = matchSpecificCamp(qLower, camps)
         if (mentionedCamp != null) {
             val route = ranked.firstOrNull { it.camp.id == mentionedCamp.id }
             val alternative = ranked.firstOrNull { it.camp.id != mentionedCamp.id }
+            val requestedAttrs = detectRequestedCampAttributes(qLower)
+
+            // Focused answer when responder asks for specific metric(s) of a camp (saves critical time)
+            if (requestedAttrs.isNotEmpty() && !isBroadQuery(qLower)) {
+                val facts = mutableListOf<String>()
+                if (CampAttribute.TRAUMA_KITS in requestedAttrs) {
+                    facts.add("${mentionedCamp.traumaKits} trauma kits")
+                }
+                if (CampAttribute.BEDS in requestedAttrs) {
+                    facts.add("${mentionedCamp.availableBeds}/${mentionedCamp.totalBeds} open beds")
+                }
+                if (CampAttribute.WATER in requestedAttrs) {
+                    facts.add("${mentionedCamp.waterLiters} L water")
+                }
+                if (CampAttribute.POWER in requestedAttrs) {
+                    facts.add("${mentionedCamp.powerHoursLeft}h backup power")
+                }
+                if (CampAttribute.SAFETY in requestedAttrs) {
+                    facts.add("safety ${mentionedCamp.safetyLevel}/10 (uncertainty ${mentionedCamp.uncertaintyScore}%)")
+                }
+                if (CampAttribute.ROUTE in requestedAttrs) {
+                    if (route != null) {
+                        facts.add("${route.distanceKm} km (~${route.etaMinutes} min)")
+                    } else {
+                        facts.add("excluded from safe routes (${mentionedCamp.status.lowercase()})")
+                    }
+                }
+                if (CampAttribute.STATUS in requestedAttrs) {
+                    facts.add("status ${mentionedCamp.status}")
+                }
+                return buildString {
+                    append("${mentionedCamp.name} (${mentionedCamp.code}): ${facts.joinToString(" · ")}.")
+                    if (mentionedCamp.status == "DESTROYED") {
+                        append("\nAlert: ${mentionedCamp.code} is DESTROYED")
+                        if (alternative != null) {
+                            append(" — divert to ${alternative.camp.name} (${alternative.camp.code}, ${alternative.camp.availableBeds} open beds, ${alternative.etaMinutes} min).")
+                        } else {
+                            append(".")
+                        }
+                    }
+                }
+            }
+
             return buildString {
                 appendLine("${mentionedCamp.name} (${mentionedCamp.code}) status: ${mentionedCamp.status}")
                 appendLine("Beds: ${mentionedCamp.availableBeds}/${mentionedCamp.totalBeds} open · Safety ${mentionedCamp.safetyLevel}/10 · Uncertainty ${mentionedCamp.uncertaintyScore}%")

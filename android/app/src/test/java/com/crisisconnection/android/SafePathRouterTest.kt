@@ -128,4 +128,24 @@ class SafePathRouterTest {
         assertTrue(HybridAiRepository.isAppCheckOrPermissionError("Firebase App Check debug token rejected"))
         assertTrue(HybridAiRepository.isNetworkUnavailableError("Unable to resolve host generativelanguage.googleapis.com"))
     }
+
+    @Test
+    fun narrowCampMetricQueryReturnsFocusedFactWhileBroadQueryReturnsFullBriefing() {
+        val repo = HybridAiRepository()
+        val camps = CrisisSeedData.initialCamps
+        val ranked = SafePathRouter.rankOperationalCamps(450.0, 265.0, camps)
+
+        val narrow = repo.buildLocalFallback("what is the number of trauma kits in camp 1", ranked, camps)
+        assertTrue(narrow.contains("24 trauma kits"))
+        assertTrue(narrow.contains("CAMP-01"))
+        assertTrue(!narrow.contains("backup power"))
+        assertTrue(!narrow.contains("Field note:"))
+        assertTrue(HybridAiRepository.isNarrowFactQuery("what is the number of trauma kits in camp 1", camps))
+
+        val broad = repo.buildLocalFallback("Status of St. Jude Field Hospital?", ranked, camps)
+        assertTrue(broad.contains("24 trauma kits"))
+        assertTrue(broad.contains("backup power"))
+        assertTrue(broad.contains("Route:"))
+        assertTrue(!HybridAiRepository.isNarrowFactQuery("Status of St. Jude Field Hospital?", camps))
+    }
 }

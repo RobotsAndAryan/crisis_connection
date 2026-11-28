@@ -605,4 +605,30 @@ final class SafePathRouterTests: XCTestCase {
         XCTAssertTrue(neutralContext.contains("CLOSED_INOPERABLE"))
         XCTAssertFalse(neutralContext.contains("DESTROYED"))
     }
+
+    func testNarrowCampMetricQueryReturnsFocusedFactWhileBroadQueryReturnsFullBriefing() {
+        let camps = CrisisSeedData.initialCamps
+        let ranked = SafePathRouter.rankOperationalCamps(workerX: 450, workerY: 265, camps: camps)
+
+        let narrow = HybridAiService.buildLocalFallback(
+            query: "what is the number of trauma kits in camp 1",
+            ranked: ranked,
+            camps: camps
+        )
+        XCTAssertTrue(narrow.contains("24 trauma kits"))
+        XCTAssertTrue(narrow.contains("CAMP-01"))
+        XCTAssertFalse(narrow.contains("power"))
+        XCTAssertFalse(narrow.contains("Route:"))
+        XCTAssertTrue(HybridAiService.isNarrowFactQuery("what is the number of trauma kits in camp 1", camps: camps))
+
+        let broad = HybridAiService.buildLocalFallback(
+            query: "Status of St. Jude Field Hospital?",
+            ranked: ranked,
+            camps: camps
+        )
+        XCTAssertTrue(broad.contains("24 trauma kits"))
+        XCTAssertTrue(broad.contains("power"))
+        XCTAssertTrue(broad.contains("Route:"))
+        XCTAssertFalse(HybridAiService.isNarrowFactQuery("Status of St. Jude Field Hospital?", camps: camps))
+    }
 }

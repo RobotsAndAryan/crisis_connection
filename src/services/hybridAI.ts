@@ -217,7 +217,12 @@ function buildLocalFieldContext(params: {
     : 'No active camps with available beds found.';
 
   const contextBlock = `YOU ARE CRISIS CONNECTION FIELD AI, an emergency humanitarian assistant for field aid workers operating in disaster zones.
-Answer concisely, clearly, and actionably using ONLY the downloaded database below. Always state camp bed counts, safety levels, hazard warnings, and step-by-step protocol actions when relevant.
+Use ONLY the downloaded database below. Never invent numbers that contradict the data.
+
+RESPONSE CALIBRATION (CRITICAL IN EMERGENCIES):
+- Match your answer length strictly to how specific the question is.
+- SPECIFIC FACT QUESTION (e.g. "what is the number of trauma kits in CAMP-01?"): Reply with ONLY the requested figure in 1 short sentence (e.g. "St. Jude Field Hospital (CAMP-01) has 24 trauma kits."). Do NOT dump unrelated beds, water, power, or route details unless asked or unless that camp is DESTROYED.
+- BROAD QUESTION (e.g. "status of CAMP-01", "safest camp right now", "CPR steps", "sector overview"): Give a complete, structured operational briefing with camp bed counts, safety levels, hazard warnings, and step-by-step protocol actions.
 
 LOCAL AID CAMPS DATABASE:
 ${campLines}
@@ -236,26 +241,88 @@ ${protocolBlock}`;
   };
 }
 
+type CampAttribute = 'TRAUMA_KITS' | 'BEDS' | 'WATER' | 'POWER' | 'SAFETY' | 'ROUTE' | 'STATUS';
+
 function matchCampFromQuery(queryLower: string, camps: AidCamp[]): AidCamp | null {
+  const normalized = queryLower.replace(/[^a-z0-9]+/g, ' ').trim();
   for (const camp of camps) {
     const nameLower = camp.name.toLowerCase();
     const codeLower = camp.code.toLowerCase();
+    const codeSpaced = codeLower.replace(/-/g, ' ');
+    const codeMatch = /^camp-0*(\d+)$/.exec(codeLower);
+    const codeShort = codeMatch ? `camp ${codeMatch[1]}` : null;
     const idLower = camp.id.toLowerCase();
+    const idSpaced = idLower.replace(/-/g, ' ');
     if (
       queryLower.includes(nameLower) ||
       queryLower.includes(codeLower) ||
-      queryLower.includes(idLower)
+      normalized.includes(codeSpaced) ||
+      (codeShort && new RegExp(`\\b${codeShort}\\b`).test(normalized)) ||
+      queryLower.includes(idLower) ||
+      normalized.includes(idSpaced)
     ) {
       return camp;
     }
     const tokens = nameLower
       .split(/[^a-z0-9]+/)
-      .filter((t) => t.length >= 4 && !['camp', 'field', 'base', 'site', 'shelter', 'clinic', 'hospital', 'relief', 'central'].includes(t));
-    if (tokens.some((tok) => queryLower.includes(tok))) {
+      .filter(
+        (t) =>
+          t.length >= 4 &&
+          !['camp', 'field', 'base', 'site', 'shelter', 'clinic', 'hospital', 'relief', 'central', 'bridge', 'ridge'].includes(t)
+      );
+    if (tokens.some((tok) => new RegExp(`\\b${tok}\\b`).test(normalized))) {
       return camp;
     }
   }
   return null;
+}
+
+function detectRequestedCampAttributes(queryLower: string): CampAttribute[] {
+  const attrs: CampAttribute[] = [];
+  const asksCount = /(how many|number of|count|left|remaining|have|available)/i.test(queryLower);
+  if (queryLower.includes('trauma kit') || /\bkits?\b/i.test(queryLower) || (queryLower.includes('trauma') && asksCount)) {
+    attrs.push('TRAUMA_KITS');
+  }
+  if (/\bbeds?\b/i.test(queryLower) || queryLower.includes('capacity')) {
+    attrs.push('BEDS');
+  }
+  const asksWaterPurify = /(purif|boil|bleach|cholera|sanit)/i.test(queryLower);
+  if (!asksWaterPurify && (queryLower.includes('water') || queryLower.includes('liter'))) {
+    attrs.push('WATER');
+  }
+  if (/(power|generator|battery|fuel|electric)/i.test(queryLower)) {
+    attrs.push('POWER');
+  }
+  if (/(safety|safe|danger|risk|uncertainty)/i.test(queryLower)) {
+    attrs.push('SAFETY');
+  }
+  if (/(route|distance|how far|\beta\b|how long|minutes|\bkm\b)/i.test(queryLower)) {
+    attrs.push('ROUTE');
+  }
+  if (/(operational|destroyed|damaged|overcrowded|still open|is it open)/i.test(queryLower)) {
+    attrs.push('STATUS');
+  }
+  return attrs;
+}
+
+function isBroadFieldQuery(queryLower: string): boolean {
+  return /(overview|summary|status of|tell me about|everything|all info|all details|full |report on|brief|compare|all camps|every camp|safest camp|best camp|steps|protocol|walk me through|\bcpr\b|tourniquet|triage|\bwhy\b|avoid|explain|how do i)/i.test(
+    queryLower
+  );
+}
+
+function buildWebResponseScopeDirective(query: string, camps: AidCamp[]): string {
+  const qLower = query.toLowerCase();
+  const attrs = detectRequestedCampAttributes(qLower);
+  const specificCamp = matchCampFromQuery(qLower, camps);
+  const isNarrow =
+    !isBroadFieldQuery(qLower) &&
+    attrs.length > 0 &&
+    (specificCamp !== null ||
+      (attrs.length === 1 && /(how many|number of|what is the|what's the)/i.test(qLower)));
+  return isNarrow
+    ? '[RESPONSE MODE: DIRECT FACT — Answer ONLY the exact number or fact asked in 1 short sentence. Do NOT dump unrelated camp metrics unless the camp is DESTROYED.]'
+    : '[RESPONSE MODE: FULL BRIEFING — Give a complete, structured operational answer covering relevant camp metrics, hazards, or step-by-step protocol actions.]';
 }
 
 function summarizeCloudError(err: unknown): string {
@@ -428,6 +495,39 @@ export function buildDeterministicLocalFallback(params: {
       specificCamp.status !== 'DESTROYED'
         ? computeRouteToCamp(workerPos, specificCamp, hazards, 0)
         : null;
+
+    const requestedAttrs = detectRequestedCampAttributes(qLower);
+    if (requestedAttrs.length > 0 && !isBroadFieldQuery(qLower)) {
+      const facts: string[] = [];
+      for (const attr of requestedAttrs) {
+        if (attr === 'TRAUMA_KITS') facts.push(`**${specificCamp.supplies.traumaKits}** trauma kits`);
+        if (attr === 'BEDS')
+          facts.push(`**${specificCamp.availableBeds}/${specificCamp.totalBeds}** open beds`);
+        if (attr === 'WATER') facts.push(`**${specificCamp.supplies.waterLiters} L** clean water`);
+        if (attr === 'POWER')
+          facts.push(`**${specificCamp.supplies.powerHoursLeft} h** backup power`);
+        if (attr === 'SAFETY')
+          facts.push(
+            `safety **${specificCamp.safetyLevel}/10** (uncertainty ${specificCamp.uncertaintyScore}%)`
+          );
+        if (attr === 'ROUTE') {
+          if (safeToCamp) {
+            facts.push(`${safeToCamp.totalDistanceKm} km (~${safeToCamp.etaMinutes} min)`);
+          } else {
+            facts.push(`excluded from safe routes (${specificCamp.status.toLowerCase()})`);
+          }
+        }
+        if (attr === 'STATUS') facts.push(`status **${specificCamp.status}**`);
+      }
+      lines.push(`**${specificCamp.name} (${specificCamp.code}):** ${facts.join(' · ')}.`);
+      if (specificCamp.status === 'DESTROYED') {
+        const alt = routing.safestOptimalRoute
+          ? ` — divert to **${routing.safestOptimalRoute.campName}** (${routing.safestOptimalRoute.etaMinutes} min).`
+          : '.';
+        lines.push(`**Alert:** ${specificCamp.code} is **DESTROYED**${alt}`);
+      }
+      return lines.join('\n');
+    }
 
     lines.push(`### Camp status: **${specificCamp.name} (${specificCamp.code})**`);
     lines.push(
@@ -671,7 +771,8 @@ export async function queryFieldAssistantStream(params: {
       : InferenceMode.PREFER_ON_DEVICE);
 
   const cloudModel = remoteParams.cloudModelName;
-  const fullPrompt = `${contextBlock}\n\nFIELD WORKER REQUEST:\n${params.query}`;
+  const scopeDirective = buildWebResponseScopeDirective(params.query, params.camps);
+  const fullPrompt = `${contextBlock}\n\nFIELD WORKER REQUEST:\n${scopeDirective}\n${params.query}`;
 
   // Build multimodal parts array compatible with @firebase/ai v3.1.0
   const parts: Array<string | Part> = [fullPrompt];

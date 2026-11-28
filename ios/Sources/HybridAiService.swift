@@ -180,6 +180,73 @@ public final class HybridAiService: ObservableObject {
             || lower.contains("timed out")
     }
 
+    nonisolated internal enum CampAttribute: Hashable {
+        case traumaKits
+        case beds
+        case water
+        case power
+        case safety
+        case route
+        case status
+    }
+
+    nonisolated internal static func detectRequestedCampAttributes(in lowerQuery: String) -> [CampAttribute] {
+        var attrs: [CampAttribute] = []
+        let asksCount = ["how many", "number of", "count", "left", "remaining", "have", "available"]
+            .contains { lowerQuery.contains($0) }
+        if lowerQuery.contains("trauma kit") || lowerQuery.contains("kit") || (lowerQuery.contains("trauma") && asksCount) {
+            attrs.append(.traumaKits)
+        }
+        if lowerQuery.range(of: #"\bbeds?\b"#, options: .regularExpression) != nil || lowerQuery.contains("capacity") {
+            attrs.append(.beds)
+        }
+        let asksWaterPurify = ["purif", "boil", "bleach", "cholera", "sanit"].contains { lowerQuery.contains($0) }
+        if !asksWaterPurify && (lowerQuery.contains("water") || lowerQuery.contains("liter")) {
+            attrs.append(.water)
+        }
+        if ["power", "generator", "battery", "fuel", "electric"].contains(where: { lowerQuery.contains($0) }) {
+            attrs.append(.power)
+        }
+        if ["safety", "safe", "danger", "risk", "uncertainty"].contains(where: { lowerQuery.contains($0) }) {
+            attrs.append(.safety)
+        }
+        if ["route", "distance", "how far", "eta", "how long", "minutes", "km"].contains(where: { lowerQuery.contains($0) }) {
+            attrs.append(.route)
+        }
+        if ["operational", "destroyed", "damaged", "overcrowded", "still open", "is it open"].contains(where: { lowerQuery.contains($0) }) {
+            attrs.append(.status)
+        }
+        return attrs
+    }
+
+    nonisolated internal static func isBroadQuery(_ lowerQuery: String) -> Bool {
+        let broadTerms = [
+            "overview", "summary", "status of", "tell me about", "everything",
+            "all info", "all details", "full ", "report on", "brief",
+            "compare", "all camps", "every camp", "safest camp", "best camp",
+            "steps", "protocol", "walk me through", "cpr", "tourniquet", "triage",
+            "why ", "avoid", "explain", "how do i"
+        ]
+        return broadTerms.contains { lowerQuery.contains($0) }
+    }
+
+    nonisolated internal static func isNarrowFactQuery(_ query: String, camps: [AidCampRecord]) -> Bool {
+        let lower = query.lowercased()
+        if isBroadQuery(lower) { return false }
+        let attrs = detectRequestedCampAttributes(in: lower)
+        if attrs.isEmpty { return false }
+        if matchSpecificCamp(in: lower, camps: camps) != nil { return true }
+        return attrs.count == 1
+            && ["how many", "number of", "what is the", "what's the"].contains { lower.contains($0) }
+    }
+
+    nonisolated internal static func buildResponseScopeDirective(for query: String, camps: [AidCampRecord]) -> String {
+        if isNarrowFactQuery(query, camps: camps) {
+            return "[RESPONSE MODE: DIRECT FACT — Answer ONLY the exact number or fact asked in 1 short sentence. Do NOT dump unrelated camp metrics (beds, water, power, routes) unless the camp is inoperable/destroyed.]"
+        }
+        return "[RESPONSE MODE: FULL BRIEFING — Give a complete, structured operational response covering relevant camp metrics, hazards, or step-by-step protocol actions.]"
+    }
+
     nonisolated internal static func formatNeutralStatusForOnDevice(_ status: String) -> String {
         switch status.uppercased() {
         case "DESTROYED": return "CLOSED_INOPERABLE"
@@ -398,9 +465,17 @@ public final class HybridAiService: ObservableObject {
             return "- [\(camp.code)] \(camp.name) (\(camp.sector)): Status=\(camp.status), Beds=\(camp.availableBeds)/\(camp.totalBeds), Safety=\(camp.safetyLevel)/10, Water=\(camp.waterLiters)L, TraumaKits=\(camp.traumaKits), Power=\(camp.powerHoursLeft)h, \(routeNote)"
         }.joined(separator: "\n")
 
+        let scopeDirective = Self.buildResponseScopeDirective(for: query, camps: camps)
+        let scopedQuery = "\(scopeDirective)\n\(query)"
         let instructions = """
         YOU ARE CRISIS CONNECTION APPLE FIELD AI.
-        Answer concisely using the live local aid camp database below. Prioritize human safety and CPR/triage accuracy.
+        Use ONLY the live aid camp data below. Never invent numbers that contradict the data.
+
+        RESPONSE CALIBRATION (CRITICAL IN EMERGENCIES):
+        - Match response length strictly to how specific the question is.
+        - SPECIFIC FACT QUESTION (e.g., "what is the number of trauma kits in CAMP-01?"): Reply with ONLY the requested figure in 1 short sentence (e.g., "St. Jude Field Hospital (CAMP-01) has 24 trauma kits."). Do NOT dump unrelated beds, water, power, or route stats unless asked or unless that camp is DESTROYED.
+        - BROAD QUESTION (e.g., "status of CAMP-01", "safest camp right now", "CPR steps", "sector summary"): Give a complete, structured operational briefing with relevant metrics, warnings, or numbered steps.
+
         LIVE CAMPS:
         \(campContext)
         """
@@ -416,12 +491,15 @@ public final class HybridAiService: ObservableObject {
             let compactNeutralContext = Self.buildOnDeviceContext(camps: camps, ranked: ranked, compact: true)
             let neutralInstructions = """
             You are a humanitarian logistics and certified first-aid reference assistant.
-            Answer clearly and concisely using only the shelter status data below.
+            Use ONLY the shelter status data below.
+            Match answer length strictly to question specificity:
+            - Specific fact question (e.g. "how many MedKits at CAMP-01?"): reply with ONLY that exact fact in 1 short sentence (e.g. "St. Jude Field Hospital (CAMP-01) has 24 trauma kits."). Do NOT list unrelated stats unless the shelter is CLOSED_INOPERABLE.
+            - Broad question (e.g. "status of CAMP-01", "safest shelter", "CPR steps"): give a complete structured answer.
             SHELTER DATA:
             \(fullNeutralContext)
             """
             let compactInstructions = """
-            Humanitarian logistics & first-aid reference assistant. Be brief and factual.
+            Humanitarian logistics & first-aid reference assistant. Match length to question specificity: 1 short sentence for specific fact lookups, structured guidance for broad requests.
             TOP SHELTERS:
             \(compactNeutralContext)
             """
@@ -430,7 +508,7 @@ public final class HybridAiService: ObservableObject {
                 (
                     FoundationModels.SystemLanguageModel.default,
                     neutralInstructions,
-                    query,
+                    scopedQuery,
                     "Apple FoundationModels"
                 ),
                 (
@@ -439,7 +517,7 @@ public final class HybridAiService: ObservableObject {
                         guardrails: .permissiveContentTransformations
                     ),
                     compactInstructions,
-                    "Provide calm, factual humanitarian shelter logistics or standard first-aid reference steps for: \(query)",
+                    "\(scopeDirective)\nProvide calm, factual humanitarian shelter logistics or standard first-aid reference steps for: \(query)",
                     "Apple FoundationModels (permissive guardrails)"
                 )
             ]
@@ -519,7 +597,7 @@ public final class HybridAiService: ObservableObject {
                             modelName: candidateModel,
                             systemInstruction: ModelContent(role: "system", parts: instructions)
                         )
-                        let response = try await model.generateContent(query)
+                        let response = try await model.generateContent(scopedQuery)
                         if let text = response.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
                             let appNote = appIdx > 0 ? " [direct app]" : ""
                             return HybridFieldResponse(
@@ -576,7 +654,8 @@ public final class HybridAiService: ObservableObject {
         let destroyed = camps.filter { $0.status == "DESTROYED" }
         let rankedById = Dictionary(uniqueKeysWithValues: ranked.map { ($0.camp.id, $0) })
 
-        // 1. Check for emergency medical protocols first when clinical/purification intent is explicit.
+        // 1. Check for emergency medical protocols first when clinical/purification intent is explicit
+        //    (avoid misclassifying supply-count queries like "number of trauma kits in CAMP-01").
         let asksWaterPurify = lower.contains("purif")
             || lower.contains("boil")
             || lower.contains("bleach")
@@ -585,8 +664,15 @@ public final class HybridAiService: ObservableObject {
             || lower.contains("drink")
             || lower.contains("clean water")
         let asksWaterSupply = lower.contains("water") && !asksWaterPurify
+        let asksSupplyInventory = lower.contains("kit")
+            || lower.contains("how many")
+            || lower.contains("number of")
+            || lower.contains("supply")
+            || lower.contains("supplies")
+            || lower.contains("stock")
+            || lower.contains("reserve")
 
-        if let proto = CrisisSeedData.protocols.first(where: { p in
+        if !asksSupplyInventory, let proto = CrisisSeedData.protocols.first(where: { p in
             if p.id == "proto-water" {
                 return asksWaterPurify
             }
@@ -599,8 +685,44 @@ public final class HybridAiService: ObservableObject {
             return "\(proto.title)\n\(proto.summary)\n\n\(steps)\n\nWarnings: \(proto.warnings.joined(separator: " · "))\(nearest)"
         }
 
-        // 2. Specific camp lookup (by code, id, or distinctive name token)
+        // 2. Specific camp lookup (by code, id, shorthand, or distinctive name token)
         if let matched = matchSpecificCamp(in: lower, camps: camps) {
+            let requestedAttrs = detectRequestedCampAttributes(in: lower)
+            if !requestedAttrs.isEmpty && !isBroadQuery(lower) {
+                var facts: [String] = []
+                for attr in requestedAttrs {
+                    switch attr {
+                    case .traumaKits:
+                        facts.append("\(matched.traumaKits) trauma kits")
+                    case .beds:
+                        facts.append("\(matched.availableBeds)/\(matched.totalBeds) open beds")
+                    case .water:
+                        facts.append("\(matched.waterLiters) L water")
+                    case .power:
+                        facts.append("\(matched.powerHoursLeft) h backup power")
+                    case .safety:
+                        facts.append("safety \(matched.safetyLevel)/10 (uncertainty \(matched.uncertaintyScore)%)")
+                    case .route:
+                        if let r = rankedById[matched.id] {
+                            facts.append("\(r.distanceKm) km (~\(r.etaMinutes) min)")
+                        } else {
+                            facts.append("excluded from safe routes (\(matched.status.lowercased()))")
+                        }
+                    case .status:
+                        facts.append("status \(matched.status)")
+                    }
+                }
+                var reply = "\(matched.name) (\(matched.code)): \(facts.joined(separator: " · "))."
+                if matched.status == "DESTROYED" {
+                    if let alt = ranked.first {
+                        reply += "\nAlert: \(matched.code) is DESTROYED — divert to \(alt.camp.name) (\(alt.camp.code), \(alt.camp.availableBeds) open beds, \(alt.etaMinutes) min)."
+                    } else {
+                        reply += "\nAlert: \(matched.code) is DESTROYED."
+                    }
+                }
+                return reply
+            }
+
             let routeText: String
             if let r = rankedById[matched.id] {
                 routeText = "Route: \(r.distanceKm) km (~\(r.etaMinutes) min)"
@@ -700,22 +822,41 @@ public final class HybridAiService: ObservableObject {
         """
     }
 
-    nonisolated private static func matchSpecificCamp(in lowerQuery: String, camps: [AidCampRecord]) -> AidCampRecord? {
+    nonisolated internal static func matchSpecificCamp(in lowerQuery: String, camps: [AidCampRecord]) -> AidCampRecord? {
+        let normalizedQuery = lowerQuery
+            .replacingOccurrences(of: #"[^a-z0-9]+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
         for camp in camps {
-            if lowerQuery.contains(camp.code.lowercased())
-                || lowerQuery.contains(camp.id.lowercased())
-                || lowerQuery.contains(camp.name.lowercased()) {
+            let codeLower = camp.code.lowercased()
+            let codeSpaced = codeLower.replacingOccurrences(of: "-", with: " ")
+            let idLower = camp.id.lowercased()
+            let idSpaced = idLower.replacingOccurrences(of: "-", with: " ")
+            let nameLower = camp.name.lowercased()
+
+            if lowerQuery.contains(codeLower)
+                || normalizedQuery.contains(codeSpaced)
+                || lowerQuery.contains(idLower)
+                || normalizedQuery.contains(idSpaced)
+                || lowerQuery.contains(nameLower) {
                 return camp
             }
-            let distinctiveTokens = camp.name
-                .lowercased()
+            if codeLower.hasPrefix("camp-"), let digits = Int(codeLower.dropFirst(5)) {
+                let shortCode = "camp \(digits)"
+                if normalizedQuery.range(of: #"\b"# + shortCode + #"\b"#, options: .regularExpression) != nil {
+                    return camp
+                }
+            }
+            let distinctiveTokens = nameLower
                 .components(separatedBy: CharacterSet.alphanumerics.inverted)
                 .filter { token in
                     token.count >= 4 && ![
-                        "camp", "base", "site", "field", "central", "relief", "shelter", "hospital", "clinic", "annex"
+                        "camp", "base", "site", "field", "central", "relief", "shelter", "hospital", "clinic", "annex", "bridge", "ridge"
                     ].contains(token)
                 }
-            if distinctiveTokens.contains(where: { lowerQuery.contains($0) }) {
+            if distinctiveTokens.contains(where: { tok in
+                normalizedQuery.range(of: #"\b"# + NSRegularExpression.escapedPattern(for: tok) + #"\b"#, options: .regularExpression) != nil
+            }) {
                 return camp
             }
         }

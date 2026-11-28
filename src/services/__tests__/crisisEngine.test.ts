@@ -411,5 +411,19 @@ describe('Crisis Connection: Honest Local AI Fallback Telemetry & Dynamic Rules'
     });
     expect(cprReply).toContain('Adult & Child CPR');
     expect(cprReply).toContain('100');
+
+    const narrowReply = buildDeterministicLocalFallback({
+      query: 'What is the number of trauma kits in camp 1?',
+      workerPos: { x: 450, y: 265 },
+      camps: INITIAL_AID_CAMPS,
+      hazards: INITIAL_HAZARD_ZONES,
+      protocols: INITIAL_PROTOCOLS,
+      dangerWeight: 0.45,
+      hasImage: false,
+    });
+    expect(narrowReply).toContain('CAMP-01');
+    expect(narrowReply).toContain('24');
+    expect(narrowReply).not.toContain('backup power');
+    expect(narrowReply).not.toContain('Capabilities:');
   });
 });
