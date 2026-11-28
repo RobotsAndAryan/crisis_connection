@@ -583,4 +583,26 @@ final class SafePathRouterTests: XCTestCase {
         XCTAssertEqual(resetHq.availableBeds, seedHq.availableBeds)
         XCTAssertEqual(resetHq.version, 31)
     }
+
+    func testCloudModelCandidatesAndNeutralOnDeviceContext() {
+        let candidates = HybridAiService.cloudModelCandidates(primary: "gemini-3.5-flash-lite")
+        XCTAssertEqual(
+            candidates,
+            ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash"]
+        )
+        XCTAssertTrue(HybridAiService.isAppCheckOrPermissionError("App Check attestation 403 failed"))
+        XCTAssertTrue(HybridAiService.isNetworkUnavailableError("The Internet connection appears to be offline."))
+
+        let destroyedCamps = CrisisSeedData.initialCamps.map { camp in
+            camp.id == "camp-east" ? HybridAiService.applyingDestroyedState(to: camp) : camp
+        }
+        let ranked = SafePathRouter.rankOperationalCamps(workerX: 450, workerY: 265, camps: destroyedCamps)
+        let neutralContext = HybridAiService.buildOnDeviceContext(
+            camps: destroyedCamps,
+            ranked: ranked,
+            compact: false
+        )
+        XCTAssertTrue(neutralContext.contains("CLOSED_INOPERABLE"))
+        XCTAssertFalse(neutralContext.contains("DESTROYED"))
+    }
 }

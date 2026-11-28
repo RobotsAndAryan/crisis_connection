@@ -17,9 +17,11 @@ private struct DestroyedCampUndo {
 public struct ContentView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
     @StateObject private var service = HybridAiService()
     @StateObject private var bleMesh = BleMeshManager()
+    @FocusState private var isQueryFocused: Bool
     @State private var selectedTab: CrisisTab = .camps
     @State private var camps: [AidCampRecord] = CrisisSeedData.initialCamps
     @State private var selectedCampId: String = "camp-east"
@@ -90,7 +92,20 @@ public struct ContentView: View {
         .tint(offlineMode ? CrisisPalette.caution(colorScheme) : CrisisPalette.accent(colorScheme))
         .onAppear {
             service.refreshOnDeviceAvailability()
+            service.prewarmAppleFoundationModels()
             startBleMesh()
+        }
+        .onChange(of: selectedTab) { _, nextTab in
+            isQueryFocused = false
+            if nextTab == .fieldAi {
+                service.refreshOnDeviceAvailability()
+                service.prewarmAppleFoundationModels()
+            }
+        }
+        .onChange(of: scenePhase) { _, nextPhase in
+            if nextPhase == .active {
+                service.refreshOnDeviceAvailability()
+            }
         }
         .task(id: offlineMode) {
             await syncCloudConnection()
@@ -643,6 +658,52 @@ public struct ContentView: View {
     private var fieldAiTab: some View {
         NavigationStack {
             List {
+                Section("AI engine status") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(
+                                    service.appleFoundationModelsReady
+                                        ? CrisisPalette.safe(colorScheme)
+                                        : CrisisPalette.caution(colorScheme)
+                                )
+                                .frame(width: 8, height: 8)
+                            Text(
+                                service.appleFoundationModelsReady
+                                    ? "Apple Foundation Models ready"
+                                    : "Apple Foundation Models unavailable"
+                            )
+                            .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Text(offlineMode ? "Offline strict" : service.cloudModelName)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(
+                                    offlineMode
+                                        ? CrisisPalette.caution(colorScheme)
+                                        : CrisisPalette.accent(colorScheme)
+                                )
+                        }
+                        Text(service.localAiStatusDetail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 12) {
+                            Button("Refresh status") {
+                                service.refreshOnDeviceAvailability()
+                                service.prewarmAppleFoundationModels()
+                            }
+                            .font(.caption.weight(.semibold))
+                            if offlineMode && !service.appleFoundationModelsReady {
+                                Button("Go Online for Cloud Gemini") {
+                                    offlineMode = false
+                                }
+                                .font(.caption.weight(.semibold))
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
+                    .padding(.vertical, 2)
+                }
+
                 Section("Quick triage prompts") {
                     ForEach([
                         "Safest camp with open beds right now",
@@ -663,6 +724,7 @@ public struct ContentView: View {
                 Section("Query") {
                     TextField("Ask about camps, beds, CPR, or trauma", text: $query, axis: .vertical)
                         .lineLimit(2...5)
+                        .focused($isQueryFocused)
 
                     Button {
                         runQuery(query)
@@ -713,6 +775,16 @@ public struct ContentView: View {
                     .padding(.vertical, 4)
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 20)
+                    .onEnded { value in
+                        if value.translation.height > 28
+                            && abs(value.translation.height) > abs(value.translation.width) {
+                            isQueryFocused = false
+                        }
+                    }
+            )
             #if os(iOS)
             .listStyle(.insetGrouped)
             .navigationBarTitleDisplayMode(.inline)
@@ -728,6 +800,14 @@ public struct ContentView: View {
                         Label(connectionToolbarTitle, systemImage: connectionToolbarIcon)
                     }
                 }
+                #if os(iOS)
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") {
+                        isQueryFocused = false
+                    }
+                }
+                #endif
             }
         }
     }
@@ -804,6 +884,7 @@ public struct ContentView: View {
     private func runQuery(_ prompt: String) {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isLoading else { return }
+        isQueryFocused = false
         query = trimmed
         isLoading = true
         Task {

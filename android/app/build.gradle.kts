@@ -57,6 +57,9 @@ dependencies {
     implementation("com.google.firebase:firebase-ai")
     implementation("com.google.firebase:firebase-ai-ondevice:16.0.0-beta08")
 
+    // Google AI Edge LiteRT-LM for universal on-device Gemma 4 inference on Android devices without AICore
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.10.2")
+
     // Firebase App Check (debug token accepted for local testing, Play Integrity for release)
     implementation("com.google.firebase:firebase-appcheck-debug")
     implementation("com.google.firebase:firebase-appcheck-playintegrity")

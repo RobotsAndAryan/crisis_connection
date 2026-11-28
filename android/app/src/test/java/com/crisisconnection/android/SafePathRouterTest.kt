@@ -109,4 +109,23 @@ class SafePathRouterTest {
         assertTrue(waypoints.none { it.x == 450f && it.y == 265f })
         assertTrue(waypoints.none { it.x == 650f && it.y == 265f })
     }
+
+    @Test
+    fun hybridCloudCandidatesIncludeOrderedUniqueFallbacks() {
+        val candidates = HybridAiRepository.cloudModelCandidates("gemini-3.5-flash-lite")
+        assertEquals(
+            listOf("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash"),
+            candidates
+        )
+        val deduped = HybridAiRepository.cloudModelCandidates("gemini-3.8-flash")
+        assertEquals("gemini-3.8-flash", deduped.first())
+        assertEquals(deduped.size, deduped.toSet().size)
+    }
+
+    @Test
+    fun hybridErrorClassifiersDetectAppCheckAndNetworkFailures() {
+        assertTrue(HybridAiRepository.isAppCheckOrPermissionError("HTTP 403 App attestation failed"))
+        assertTrue(HybridAiRepository.isAppCheckOrPermissionError("Firebase App Check debug token rejected"))
+        assertTrue(HybridAiRepository.isNetworkUnavailableError("Unable to resolve host generativelanguage.googleapis.com"))
+    }
 }

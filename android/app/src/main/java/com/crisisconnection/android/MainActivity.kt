@@ -9,6 +9,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -28,6 +30,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.BluetoothSearching
 import androidx.compose.material.icons.automirrored.outlined.Send
@@ -51,6 +55,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -81,13 +86,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.crisisconnection.android.data.CrisisSeedData
 import com.crisisconnection.android.theme.CrisisConnectionTheme
 import com.crisisconnection.android.theme.LocalCrisisColors
 import com.crisisconnection.android.ui.CampStatusIndicator
 import com.crisisconnection.android.ui.SectorMiniMapCard
+import kotlin.math.abs
 import kotlinx.coroutines.launch
 
 private enum class AndroidTab(val label: String, val icon: ImageVector) {
@@ -97,7 +112,7 @@ private enum class AndroidTab(val label: String, val icon: ImageVector) {
 }
 
 class MainActivity : ComponentActivity() {
-    private val repo by lazy { HybridAiRepository() }
+    private val repo by lazy { HybridAiRepository(applicationContext) }
     private val bleMesh by lazy { BleMeshManager(applicationContext) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -112,6 +127,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         bleMesh.stop()
+        repo.close()
         super.onDestroy()
     }
 }
@@ -566,6 +582,18 @@ fun CrisisConnectionAndroidApp(
                         offlineMode = offlineMode,
                         asking = asking,
                         onQueryChange = { query = it },
+                        onDownloadLocalGemma = {
+                            scope.launch {
+                                val res = repo.downloadLocalGemmaModel()
+                                snackbarHostState.showSnackbar(res.summary)
+                            }
+                        },
+                        onCancelLocalGemmaDownload = {
+                            repo.cancelLocalGemmaDownload()
+                        },
+                        onGoOnline = {
+                            offlineMode = false
+                        },
                         onRunQuery = { prompt ->
                             scope.launch {
                                 asking = true
@@ -1047,9 +1075,38 @@ private fun FieldAiScreen(
     offlineMode: Boolean,
     asking: Boolean,
     onQueryChange: (String) -> Unit,
+    onDownloadLocalGemma: () -> Unit,
+    onCancelLocalGemmaDownload: () -> Unit,
+    onGoOnline: () -> Unit,
     onRunQuery: (String) -> Unit
 ) {
     val semantic = LocalCrisisColors.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val dismissKeyboard: () -> Unit = {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+        }
+    }
+
+    val keyboardDismissNestedScroll = remember(focusManager, keyboardController) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y > 6f) {
+                    focusManager.clearFocus(force = true)
+                    keyboardController?.hide()
+                }
+                return Offset.Zero
+            }
+        }
+    }
+
     val quickPrompts = listOf(
         "Safest camp with open beds right now",
         "Which camps have the most water and trauma kits?",
@@ -1059,7 +1116,31 @@ private fun FieldAiScreen(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .imePadding(),
+            .imePadding()
+            .nestedScroll(keyboardDismissNestedScroll)
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(
+                        requireUnconsumed = false,
+                        pass = PointerEventPass.Initial
+                    )
+                    val startPos = down.position
+                    var dismissedThisGesture = false
+                    while (true) {
+                        val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) break
+                        if (!dismissedThisGesture) {
+                            val dx = change.position.x - startPos.x
+                            val dy = change.position.y - startPos.y
+                            if (dy > viewConfiguration.touchSlop * 1.5f && dy > abs(dx) * 1.2f) {
+                                dismissKeyboard()
+                                dismissedThisGesture = true
+                            }
+                        }
+                    }
+                }
+            },
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -1072,7 +1153,7 @@ private fun FieldAiScreen(
             ) {
                 Column(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1106,6 +1187,59 @@ private fun FieldAiScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = semantic.mutedInk
                     )
+                    val dlPct = aiEngineStatus.gemmaDownloadPercent
+                    if (dlPct != null && dlPct in 0..99) {
+                        LinearProgressIndicator(
+                            progress = { (dlPct / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        TextButton(
+                            onClick = onCancelLocalGemmaDownload,
+                            modifier = Modifier.heightIn(min = 36.dp)
+                        ) {
+                            Text("Cancel Gemma 4 download", color = semantic.caution)
+                        }
+                    } else if (aiEngineStatus.canDownloadLocalGemma || (offlineMode && !aiEngineStatus.onDeviceReady)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (aiEngineStatus.canDownloadLocalGemma) {
+                                OutlinedButton(
+                                    onClick = {
+                                        dismissKeyboard()
+                                        onDownloadLocalGemma()
+                                    },
+                                    enabled = !offlineMode,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 40.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.Download,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (offlineMode) "Go online to get Gemma 4" else "Download Gemma 4",
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                            }
+                            if (offlineMode && !aiEngineStatus.onDeviceReady) {
+                                TextButton(
+                                    onClick = {
+                                        dismissKeyboard()
+                                        onGoOnline()
+                                    },
+                                    modifier = Modifier.heightIn(min = 40.dp)
+                                ) {
+                                    Text("Go Online", color = MaterialTheme.colorScheme.secondary)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1115,7 +1249,10 @@ private fun FieldAiScreen(
                 quickPrompts.forEach { sample ->
                     FilterChip(
                         selected = false,
-                        onClick = { onRunQuery(sample) },
+                        onClick = {
+                            dismissKeyboard()
+                            onRunQuery(sample)
+                        },
                         label = { Text(sample, style = MaterialTheme.typography.bodySmall) },
                         modifier = Modifier.heightIn(min = 48.dp)
                     )
@@ -1129,13 +1266,25 @@ private fun FieldAiScreen(
                 onValueChange = onQueryChange,
                 label = { Text("Ask about camps, supplies, water, CPR, or trauma") },
                 modifier = Modifier.fillMaxWidth(),
-                minLines = 2
+                minLines = 2,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(
+                    onSend = {
+                        dismissKeyboard()
+                        if (!asking && query.isNotBlank()) {
+                            onRunQuery(query)
+                        }
+                    }
+                )
             )
         }
 
         item {
             Button(
-                onClick = { onRunQuery(query) },
+                onClick = {
+                    dismissKeyboard()
+                    onRunQuery(query)
+                },
                 enabled = !asking && query.isNotBlank(),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1149,7 +1298,7 @@ private fun FieldAiScreen(
 
         item {
             val tierColor = when (responseTier) {
-                AiInferenceTier.ON_DEVICE_NANO -> semantic.safe
+                AiInferenceTier.ON_DEVICE_NANO, AiInferenceTier.ON_DEVICE_GEMMA -> semantic.safe
                 AiInferenceTier.CLOUD_GEMINI -> MaterialTheme.colorScheme.secondary
                 AiInferenceTier.OFFLINE_RULES -> semantic.caution
                 null -> semantic.mutedInk

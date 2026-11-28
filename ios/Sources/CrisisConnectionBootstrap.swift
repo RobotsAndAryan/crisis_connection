@@ -42,6 +42,12 @@ public enum CrisisConnectionBootstrap {
     }
 
     @MainActor
+    public static var defaultApp: FirebaseApp? {
+        guard isConfigured else { return nil }
+        return FirebaseApp.allApps?[defaultAppName]
+    }
+
+    @MainActor
     public static func configure() {
         guard !isConfigured else { return }
 

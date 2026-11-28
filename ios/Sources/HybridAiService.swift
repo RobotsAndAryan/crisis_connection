@@ -65,7 +65,7 @@ public final class HybridAiService: ObservableObject {
         return next
     }
 
-    private static func normalizeCloudModel(_ raw: String) -> String {
+    nonisolated private static func normalizeCloudModel(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty
             || trimmed == "gemini-2.5-flash"
@@ -92,8 +92,15 @@ public final class HybridAiService: ObservableObject {
     private func inspectAppleIntelligenceAvailability() -> (available: Bool, detail: String) {
         #if canImport(FoundationModels)
         if #available(iOS 26.0, macOS 26.0, *) {
-            switch FoundationModels.SystemLanguageModel.default.availability {
+            let model = FoundationModels.SystemLanguageModel.default
+            switch model.availability {
             case .available:
+                if !model.supportsLocale(Locale.current) {
+                    return (
+                        true,
+                        "Apple Intelligence ready (locale \(Locale.current.identifier) may differ from Siri language)"
+                    )
+                }
                 return (true, "Apple Intelligence on-device model ready")
             case .unavailable(let reason):
                 switch reason {
@@ -101,12 +108,12 @@ public final class HybridAiService: ObservableObject {
                     #if targetEnvironment(simulator)
                     return (false, "Apple Intelligence unavailable on Simulator")
                     #else
-                    return (false, "Apple Intelligence unavailable: device not eligible")
+                    return (false, "Apple Intelligence unavailable: device not eligible (needs A17 Pro / M1+)")
                     #endif
                 case .appleIntelligenceNotEnabled:
-                    return (false, "Apple Intelligence disabled in Settings")
+                    return (false, "Apple Intelligence disabled in Settings > Apple Intelligence & Siri")
                 case .modelNotReady:
-                    return (false, "Apple Intelligence model assets downloading")
+                    return (false, "Apple Intelligence model assets downloading in Settings")
                 @unknown default:
                     return (false, "Apple Intelligence unavailable on this device")
                 }
@@ -126,6 +133,85 @@ public final class HybridAiService: ObservableObject {
         appleFoundationModelsReady = status.available
         localAiStatusDetail = status.detail
         firebaseConfigured = CrisisConnectionBootstrap.isConfigured
+    }
+
+    /// Pre-warms Apple Foundation Models on iOS/macOS 26+ so first Field AI response is fast.
+    public func prewarmAppleFoundationModels() {
+        #if canImport(FoundationModels)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            guard FoundationModels.SystemLanguageModel.default.isAvailable else { return }
+            let session = FoundationModels.LanguageModelSession(
+                model: FoundationModels.SystemLanguageModel.default
+            )
+            session.prewarm()
+        }
+        #endif
+    }
+
+    nonisolated internal static func cloudModelCandidates(primary: String) -> [String] {
+        let normalized = normalizeCloudModel(primary)
+        let ordered = [normalized, "gemini-3.8-flash", "gemini-2.5-flash-lite", "gemini-2.5-flash"]
+        var unique: [String] = []
+        for candidate in ordered where !candidate.isEmpty && !unique.contains(candidate) {
+            unique.append(candidate)
+        }
+        return unique
+    }
+
+    nonisolated internal static func isAppCheckOrPermissionError(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("app check")
+            || lower.contains("appcheck")
+            || lower.contains("attestation")
+            || lower.contains("debug token")
+            || lower.contains("403")
+            || lower.contains("permission")
+            || lower.contains("unauthenticated")
+            || lower.contains("forbidden")
+    }
+
+    nonisolated internal static func isNetworkUnavailableError(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("offline")
+            || lower.contains("internet connection appears to be offline")
+            || lower.contains("cannot find host")
+            || lower.contains("network connection was lost")
+            || lower.contains("could not connect to the server")
+            || lower.contains("timed out")
+    }
+
+    nonisolated internal static func formatNeutralStatusForOnDevice(_ status: String) -> String {
+        switch status.uppercased() {
+        case "DESTROYED": return "CLOSED_INOPERABLE"
+        case "DAMAGED": return "PARTIAL_SERVICE"
+        case "OVERCROWDED": return "HIGH_OCCUPANCY"
+        default: return "OPEN"
+        }
+    }
+
+    nonisolated internal static func buildOnDeviceContext(
+        camps: [AidCampRecord],
+        ranked: [RankedCampRoute],
+        compact: Bool
+    ) -> String {
+        let rankedById = Dictionary(uniqueKeysWithValues: ranked.map { ($0.camp.id, $0) })
+        let selectedCamps: [AidCampRecord]
+        if compact {
+            let topIds = Set(ranked.prefix(3).map(\.camp.id))
+            selectedCamps = camps.filter { topIds.contains($0.id) || $0.status == "DESTROYED" }
+        } else {
+            selectedCamps = camps
+        }
+        return selectedCamps.map { camp in
+            let routeNote: String
+            if let r = rankedById[camp.id] {
+                routeNote = "Dist=\(r.distanceKm)km (~\(r.etaMinutes)min)"
+            } else {
+                routeNote = "Route=Unavailable"
+            }
+            let neutralStatus = formatNeutralStatusForOnDevice(camp.status)
+            return "- [\(camp.code)] \(camp.name): State=\(neutralStatus), OpenBeds=\(camp.availableBeds)/\(camp.totalBeds), Readiness=\(camp.safetyLevel)/10, Water=\(camp.waterLiters)L, MedKits=\(camp.traumaKits), Power=\(camp.powerHoursLeft)h, \(routeNote)"
+        }.joined(separator: "\n")
     }
 
     private static func conciseError(_ error: Error) -> String {
@@ -322,57 +408,149 @@ public final class HybridAiService: ObservableObject {
         var localFailureReason = localStatus.detail
 
         // 1. Prefer Apple On-Device Foundation Models on iOS/macOS 26+
+        //    Uses neutral logistics framing + automatic retry with permissive guardrails or compact
+        //    context if Apple's default safety filter or 4K token window rejects an emergency prompt.
         #if canImport(FoundationModels)
         if #available(iOS 26.0, macOS 26.0, *), localStatus.available {
-            do {
-                let localSession = FoundationModels.LanguageModelSession(
-                    model: FoundationModels.SystemLanguageModel.default,
-                    instructions: instructions
+            let fullNeutralContext = Self.buildOnDeviceContext(camps: camps, ranked: ranked, compact: false)
+            let compactNeutralContext = Self.buildOnDeviceContext(camps: camps, ranked: ranked, compact: true)
+            let neutralInstructions = """
+            You are a humanitarian logistics and certified first-aid reference assistant.
+            Answer clearly and concisely using only the shelter status data below.
+            SHELTER DATA:
+            \(fullNeutralContext)
+            """
+            let compactInstructions = """
+            Humanitarian logistics & first-aid reference assistant. Be brief and factual.
+            TOP SHELTERS:
+            \(compactNeutralContext)
+            """
+
+            let attempts: [(model: FoundationModels.SystemLanguageModel, sys: String, prompt: String, tag: String)] = [
+                (
+                    FoundationModels.SystemLanguageModel.default,
+                    neutralInstructions,
+                    query,
+                    "Apple FoundationModels"
+                ),
+                (
+                    FoundationModels.SystemLanguageModel(
+                        useCase: .general,
+                        guardrails: .permissiveContentTransformations
+                    ),
+                    compactInstructions,
+                    "Provide calm, factual humanitarian shelter logistics or standard first-aid reference steps for: \(query)",
+                    "Apple FoundationModels (permissive guardrails)"
                 )
-                let response = try await localSession.respond(to: query)
-                let trimmed = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    return HybridFieldResponse(
-                        text: trimmed,
-                        sourceLabel: "On-device · Apple Intelligence",
-                        engineNote: "Answered on-device via Apple FoundationModels.",
-                        ranOnDevice: true
+            ]
+
+            for (index, attempt) in attempts.enumerated() {
+                do {
+                    let localSession = FoundationModels.LanguageModelSession(
+                        model: attempt.model,
+                        instructions: attempt.sys
                     )
+                    let response = try await localSession.respond(to: attempt.prompt)
+                    let trimmed = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        return HybridFieldResponse(
+                            text: trimmed,
+                            sourceLabel: "On-device · Apple Intelligence",
+                            engineNote: "Answered on-device via \(attempt.tag).",
+                            ranOnDevice: true
+                        )
+                    }
+                    localFailureReason = "Apple Intelligence returned an empty response"
+                } catch let genError as FoundationModels.LanguageModelSession.GenerationError {
+                    switch genError {
+                    case .guardrailViolation:
+                        localFailureReason = "Apple Intelligence guardrail filtered prompt"
+                        if index == 0 { continue }
+                    case .refusal:
+                        localFailureReason = "Apple Intelligence declined prompt"
+                        if index == 0 { continue }
+                    case .exceededContextWindowSize:
+                        localFailureReason = "Apple Intelligence context window exceeded"
+                        if index == 0 { continue }
+                    case .unsupportedLanguageOrLocale:
+                        localFailureReason = "Apple Intelligence locale mismatch (match Siri & System language in Settings)"
+                    case .assetsUnavailable:
+                        localFailureReason = "Apple Intelligence model assets unavailable on device"
+                    default:
+                        localFailureReason = "Apple Intelligence error: \(Self.conciseError(genError))"
+                    }
+                    break
+                } catch {
+                    localFailureReason = "Apple Intelligence error: \(Self.conciseError(error))"
+                    if index == 0 { continue }
                 }
-                localFailureReason = "Apple Intelligence returned an empty response"
-            } catch {
-                localFailureReason = "Apple Intelligence error: \(Self.conciseError(error))"
             }
         }
         #endif
 
-        // 2. Cloud Gemini fallback via Firebase AI Logic on App-Check-isolated "crisis-ai" app
-        var cloudFailureReason: String
+        // 2. Cloud Gemini fallback via Firebase AI Logic.
+        //    Tries App-Check-isolated "crisis-ai" first, automatically retries backup Gemini models,
+        //    and if "crisis-ai" fails solely due to an unregistered debug App Check token, falls back
+        //    to [DEFAULT] FirebaseApp (which works whenever App Check is not enforced on Firebase AI Logic).
+        var cloudFailureReason = ""
         if offlineStrict {
             cloudFailureReason = "Offline mode enabled"
         } else if !CrisisConnectionBootstrap.isConfigured {
             cloudFailureReason = CrisisConnectionBootstrap.configurationIssue
                 ?? "Firebase not configured (add GoogleService-Info.plist)"
         } else {
-            do {
-                let ai = FirebaseAI.firebaseAI(app: CrisisConnectionBootstrap.aiApp, backend: .googleAI())
-                let model = ai.generativeModel(
-                    modelName: cloudModelName,
-                    systemInstruction: ModelContent(role: "system", parts: instructions)
-                )
-                let response = try await model.generateContent(query)
-                if let text = response.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
-                    return HybridFieldResponse(
-                        text: text,
-                        sourceLabel: "Cloud · Gemini",
-                        engineNote: "Model \(cloudModelName) via Firebase AI Logic (\(localFailureReason)).",
-                        ranOnDevice: false
-                    )
-                }
-                cloudFailureReason = "Cloud AI returned an empty response"
-            } catch {
-                cloudFailureReason = "Cloud AI error: \(Self.conciseError(error))"
+            let modelCandidates = Self.cloudModelCandidates(primary: cloudModelName)
+            var appCandidates: [(label: String, app: FirebaseApp?)] = [
+                ("crisis-ai", CrisisConnectionBootstrap.aiApp)
+            ]
+            if let fallbackApp = CrisisConnectionBootstrap.defaultApp,
+               fallbackApp.name != CrisisConnectionBootstrap.aiApp?.name {
+                appCandidates.append(("default", fallbackApp))
             }
+
+            var lastErrorMsg = ""
+            outerLoop: for (appIdx, appCandidate) in appCandidates.enumerated() {
+                let ai = FirebaseAI.firebaseAI(app: appCandidate.app, backend: .googleAI())
+                var sawAppCheckError = false
+
+                for candidateModel in modelCandidates {
+                    do {
+                        let model = ai.generativeModel(
+                            modelName: candidateModel,
+                            systemInstruction: ModelContent(role: "system", parts: instructions)
+                        )
+                        let response = try await model.generateContent(query)
+                        if let text = response.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                            let appNote = appIdx > 0 ? " [direct app]" : ""
+                            return HybridFieldResponse(
+                                text: text,
+                                sourceLabel: "Cloud · Gemini",
+                                engineNote: "Model \(candidateModel)\(appNote) via Firebase AI Logic (\(localFailureReason)).",
+                                ranOnDevice: false
+                            )
+                        }
+                        lastErrorMsg = "Cloud AI returned an empty response"
+                    } catch {
+                        let concise = Self.conciseError(error)
+                        lastErrorMsg = "Cloud AI error: \(concise)"
+                        if Self.isNetworkUnavailableError(concise) {
+                            break outerLoop
+                        }
+                        if Self.isAppCheckOrPermissionError(concise) {
+                            sawAppCheckError = true
+                            break
+                        }
+                    }
+                }
+
+                if !sawAppCheckError {
+                    break
+                }
+            }
+
+            cloudFailureReason = lastErrorMsg.isEmpty
+                ? "Cloud AI unavailable"
+                : lastErrorMsg
         }
 
         // 3. Honest deterministic offline rules fallback

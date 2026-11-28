@@ -1,5 +1,6 @@
 package com.crisisconnection.android
 
+import android.content.Context
 import com.crisisconnection.android.data.CrisisSeedData
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
@@ -25,6 +26,7 @@ import kotlinx.coroutines.tasks.await
 
 enum class AiInferenceTier {
     ON_DEVICE_NANO,
+    ON_DEVICE_GEMMA,
     CLOUD_GEMINI,
     OFFLINE_RULES
 }
@@ -33,7 +35,9 @@ data class AiEngineStatus(
     val onDeviceStatusLabel: String,
     val onDeviceReady: Boolean,
     val cloudModelLabel: String,
-    val detail: String
+    val detail: String,
+    val canDownloadLocalGemma: Boolean = false,
+    val gemmaDownloadPercent: Int? = null
 )
 
 data class WarmUpResult(
@@ -69,10 +73,11 @@ data class RemoteCampSnapshot(
  * - Honest Fallback: Deterministic offline responder always labeled `Offline rules fallback` with exact diagnostic reason
  */
 @OptIn(PublicPreviewAPI::class)
-class HybridAiRepository {
+class HybridAiRepository(context: Context? = null) {
     companion object {
         const val DEFAULT_CLOUD_MODEL = "gemini-3.5-flash-lite"
         const val SOURCE_ON_DEVICE_NANO = "On-device · Gemini Nano"
+        const val SOURCE_ON_DEVICE_GEMMA = "On-device · Gemma 4 (LiteRT-LM)"
         const val SOURCE_OFFLINE_RULES = "Offline rules fallback"
 
         fun formatCloudModelLabel(modelName: String): String {
@@ -80,10 +85,49 @@ class HybridAiRepository {
                 "gemini-3.5-flash-lite" -> "Gemini 3.5 Flash-Lite"
                 "gemini-3.8-flash" -> "Gemini 3.8 Flash"
                 "gemini-3-flash" -> "Gemini 3 Flash"
+                "gemini-2.5-flash-lite" -> "Gemini 2.5 Flash-Lite"
+                "gemini-2.5-flash" -> "Gemini 2.5 Flash"
                 else -> modelName.trim().ifBlank { "Gemini 3.5 Flash-Lite" }
             }
         }
+
+        internal fun cloudModelCandidates(primary: String): List<String> {
+            val ordered = listOf(
+                primary.trim().ifBlank { DEFAULT_CLOUD_MODEL },
+                "gemini-3.8-flash",
+                "gemini-2.5-flash-lite",
+                "gemini-2.5-flash"
+            )
+            return ordered.distinct()
+        }
+
+        internal fun isAppCheckOrPermissionError(message: String): Boolean {
+            val lower = message.lowercase()
+            return lower.contains("app check") ||
+                lower.contains("appcheck") ||
+                lower.contains("attestation") ||
+                lower.contains("debug token") ||
+                lower.contains("403") ||
+                lower.contains("permission") ||
+                lower.contains("unauthenticated") ||
+                lower.contains("forbidden")
+        }
+
+        internal fun isNetworkUnavailableError(message: String): Boolean {
+            val lower = message.lowercase()
+            return lower.contains("unable to resolve host") ||
+                lower.contains("failed to connect") ||
+                lower.contains("network is unreachable") ||
+                lower.contains("no address associated") ||
+                lower.contains("timeout") ||
+                lower.contains("offline")
+        }
     }
+
+    private val localGemmaEngine: LocalGemmaEngine? = context?.let { LocalGemmaEngine(it.applicationContext) }
+    private val fallbackGemmaState = MutableStateFlow<LocalGemmaState>(LocalGemmaState.NotDownloaded)
+    val localGemmaState: StateFlow<LocalGemmaState>
+        get() = localGemmaEngine?.state ?: fallbackGemmaState.asStateFlow()
 
     private val firebaseAvailable: Boolean
         get() = runCatching { FirebaseApp.getInstance(); true }.getOrDefault(false)
@@ -93,6 +137,9 @@ class HybridAiRepository {
             .getOrElse { FirebaseApp.getInstance() }
         Firebase.ai(app = targetApp, backend = GenerativeBackend.googleAI())
     }
+    private val defaultAppAi by lazy {
+        Firebase.ai(app = FirebaseApp.getInstance(), backend = GenerativeBackend.googleAI())
+    }
     private val firestore by lazy { FirebaseFirestore.getInstance() }
     private val remoteConfig by lazy { FirebaseRemoteConfig.getInstance() }
     private val auth by lazy { FirebaseAuth.getInstance() }
@@ -100,6 +147,77 @@ class HybridAiRepository {
     private var cloudModelName: String = DEFAULT_CLOUD_MODEL
     private var cachedNanoModelName: String? = null
     private var lastNanoDiagnostic: String = "AICore status not checked yet"
+    private var aiCoreAvailable: Boolean = false
+
+    fun close() {
+        localGemmaEngine?.close()
+    }
+
+    fun cancelLocalGemmaDownload() {
+        localGemmaEngine?.cancelDownload()
+    }
+
+    suspend fun downloadLocalGemmaModel(): WarmUpResult {
+        val cloudLabel = formatCloudModelLabel(cloudModelName)
+        val engine = localGemmaEngine
+            ?: return WarmUpResult(
+                warmed = false,
+                summary = "Local Gemma engine unavailable in this build.",
+                detail = "Missing Android application context"
+            )
+
+        val dlResult = engine.downloadModel { dlMb, totalMb, pct ->
+            _aiEngineStatus.value = AiEngineStatus(
+                onDeviceStatusLabel = "Downloading Gemma 4 ($pct%)",
+                onDeviceReady = false,
+                cloudModelLabel = cloudLabel,
+                detail = "Downloading Gemma 4 E2B LiteRT-LM ($dlMb / $totalMb MB)",
+                canDownloadLocalGemma = false,
+                gemmaDownloadPercent = pct
+            )
+        }
+
+        return dlResult.fold(
+            onSuccess = { file ->
+                _aiEngineStatus.value = AiEngineStatus(
+                    onDeviceStatusLabel = "Warming Gemma 4...",
+                    onDeviceReady = false,
+                    cloudModelLabel = cloudLabel,
+                    detail = "Initializing LiteRT-LM runtime for ${file.name}",
+                    canDownloadLocalGemma = false,
+                    gemmaDownloadPercent = 100
+                )
+                val warmRes = engine.warmUp()
+                probeOnDeviceStatus()
+                warmRes.fold(
+                    onSuccess = { backendInfo ->
+                        WarmUpResult(
+                            warmed = true,
+                            summary = "Gemma 4 downloaded and ready offline ($backendInfo).",
+                            detail = "On-device LiteRT-LM ready: $backendInfo"
+                        )
+                    },
+                    onFailure = { err ->
+                        val reason = summarizeError(err)
+                        WarmUpResult(
+                            warmed = false,
+                            summary = "Gemma 4 downloaded, init deferred: $reason",
+                            detail = reason
+                        )
+                    }
+                )
+            },
+            onFailure = { err ->
+                val reason = summarizeError(err)
+                probeOnDeviceStatus()
+                WarmUpResult(
+                    warmed = false,
+                    summary = "Gemma 4 download stopped: $reason",
+                    detail = reason
+                )
+            }
+        )
+    }
 
     private val _dangerWeight = MutableStateFlow(0.45)
     val dangerWeight: StateFlow<Double> = _dangerWeight.asStateFlow()
@@ -178,96 +296,117 @@ class HybridAiRepository {
      */
     suspend fun probeOnDeviceStatus(): AiEngineStatus {
         val cloudLabel = formatCloudModelLabel(cloudModelName)
-        if (!firebaseAvailable) {
-            lastNanoDiagnostic = "Firebase not configured (missing google-services.json)"
+        val gemmaState = localGemmaEngine?.refreshModelPresence() ?: LocalGemmaState.NotDownloaded
+
+        if (gemmaState is LocalGemmaState.Downloading) {
             return AiEngineStatus(
-                onDeviceStatusLabel = "AICore unconfigured",
+                onDeviceStatusLabel = "Downloading Gemma 4 (${gemmaState.percent}%)",
                 onDeviceReady = false,
                 cloudModelLabel = cloudLabel,
-                detail = lastNanoDiagnostic
+                detail = "Downloading Gemma 4 E2B LiteRT-LM (${gemmaState.downloadedMb} / ${gemmaState.totalMb} MB)",
+                canDownloadLocalGemma = false,
+                gemmaDownloadPercent = gemmaState.percent
             ).also { _aiEngineStatus.value = it }
         }
 
-        val status = runCatching {
-            val model = ai.generativeModel(
-                modelName = cloudModelName,
-                onDeviceConfig = OnDeviceConfig(mode = InferenceMode.ONLY_ON_DEVICE)
-            )
-            val ext = model.onDeviceExtension
-                ?: return@runCatching AiEngineStatus(
-                    onDeviceStatusLabel = "AICore extension missing",
-                    onDeviceReady = false,
-                    cloudModelLabel = cloudLabel,
-                    detail = "firebase-ai-ondevice extension is not registered in this build"
+        aiCoreAvailable = false
+        val aiCoreStatus = if (!firebaseAvailable) {
+            lastNanoDiagnostic = "Firebase not configured (missing google-services.json)"
+            null
+        } else {
+            runCatching {
+                val model = ai.generativeModel(
+                    modelName = cloudModelName,
+                    onDeviceConfig = OnDeviceConfig(mode = InferenceMode.ONLY_ON_DEVICE)
                 )
+                val ext = model.onDeviceExtension
+                if (ext == null) {
+                    lastNanoDiagnostic = "firebase-ai-ondevice extension is not registered in this build"
+                    null
+                } else {
+                    val modelStatus = ext.checkStatus()
+                    when (modelStatus) {
+                        OnDeviceModelStatus.AVAILABLE -> {
+                            aiCoreAvailable = true
+                            val nanoName = runCatching { ext.getModelName() }.getOrNull()
+                                ?.takeIf { it.isNotBlank() }
+                            cachedNanoModelName = nanoName
+                            lastNanoDiagnostic = "AICore Gemini Nano ready${nanoName?.let { " ($it)" } ?: ""}"
+                            AiEngineStatus(
+                                onDeviceStatusLabel = "Gemini Nano ready",
+                                onDeviceReady = true,
+                                cloudModelLabel = cloudLabel,
+                                detail = lastNanoDiagnostic,
+                                canDownloadLocalGemma = false
+                            )
+                        }
 
-            when (val modelStatus = ext.checkStatus()) {
-                OnDeviceModelStatus.AVAILABLE -> {
-                    val nanoName = runCatching { ext.getModelName() }.getOrNull()
-                        ?.takeIf { it.isNotBlank() }
-                    cachedNanoModelName = nanoName
-                    lastNanoDiagnostic = "AICore Gemini Nano ready${nanoName?.let { " ($it)" } ?: ""}"
-                    AiEngineStatus(
-                        onDeviceStatusLabel = "Gemini Nano ready",
-                        onDeviceReady = true,
-                        cloudModelLabel = cloudLabel,
-                        detail = lastNanoDiagnostic
-                    )
-                }
+                        OnDeviceModelStatus.DOWNLOADABLE -> {
+                            lastNanoDiagnostic = "Gemini Nano downloadable via AICore (tap Cache offline field pack)"
+                            AiEngineStatus(
+                                onDeviceStatusLabel = "Gemini Nano downloadable",
+                                onDeviceReady = false,
+                                cloudModelLabel = cloudLabel,
+                                detail = lastNanoDiagnostic,
+                                canDownloadLocalGemma = localGemmaEngine != null && gemmaState !is LocalGemmaState.Ready
+                            )
+                        }
 
-                OnDeviceModelStatus.DOWNLOADABLE -> {
-                    lastNanoDiagnostic = "Gemini Nano downloadable via AICore (tap Cache offline field pack)"
-                    AiEngineStatus(
-                        onDeviceStatusLabel = "Gemini Nano downloadable",
-                        onDeviceReady = false,
-                        cloudModelLabel = cloudLabel,
-                        detail = lastNanoDiagnostic
-                    )
-                }
+                        OnDeviceModelStatus.DOWNLOADING -> {
+                            lastNanoDiagnostic = "AICore is downloading Gemini Nano in background"
+                            AiEngineStatus(
+                                onDeviceStatusLabel = "Gemini Nano downloading",
+                                onDeviceReady = false,
+                                cloudModelLabel = cloudLabel,
+                                detail = lastNanoDiagnostic,
+                                canDownloadLocalGemma = false
+                            )
+                        }
 
-                OnDeviceModelStatus.DOWNLOADING -> {
-                    lastNanoDiagnostic = "AICore is downloading Gemini Nano in background"
-                    AiEngineStatus(
-                        onDeviceStatusLabel = "Gemini Nano downloading",
-                        onDeviceReady = false,
-                        cloudModelLabel = cloudLabel,
-                        detail = lastNanoDiagnostic
-                    )
+                        else -> {
+                            lastNanoDiagnostic = "AICore unavailable on this device"
+                            null
+                        }
+                    }
                 }
-
-                OnDeviceModelStatus.UNAVAILABLE -> {
-                    lastNanoDiagnostic = "AICore unavailable on this device"
-                    AiEngineStatus(
-                        onDeviceStatusLabel = "AICore unavailable",
-                        onDeviceReady = false,
-                        cloudModelLabel = cloudLabel,
-                        detail = "AICore / Gemini Nano unsupported on this device; offline queries use rules fallback"
-                    )
-                }
-
-                else -> {
-                    lastNanoDiagnostic = "AICore status: $modelStatus"
-                    AiEngineStatus(
-                        onDeviceStatusLabel = "AICore unavailable",
-                        onDeviceReady = false,
-                        cloudModelLabel = cloudLabel,
-                        detail = lastNanoDiagnostic
-                    )
-                }
+            }.getOrElse { err ->
+                lastNanoDiagnostic = "AICore check failed: ${summarizeError(err)}"
+                null
             }
-        }.getOrElse { err ->
-            val reason = summarizeError(err)
-            lastNanoDiagnostic = "AICore check failed: $reason"
-            AiEngineStatus(
+        }
+
+        val resolved = when {
+            aiCoreStatus != null && aiCoreStatus.onDeviceReady -> aiCoreStatus
+            gemmaState is LocalGemmaState.Ready -> AiEngineStatus(
+                onDeviceStatusLabel = "Gemma 4 local ready",
+                onDeviceReady = true,
+                cloudModelLabel = cloudLabel,
+                detail = "On-device ${gemmaState.modelName} (LiteRT-LM) ready offline · $lastNanoDiagnostic",
+                canDownloadLocalGemma = false
+            )
+            aiCoreStatus != null -> aiCoreStatus
+            gemmaState is LocalGemmaState.Error -> AiEngineStatus(
+                onDeviceStatusLabel = "Local AI unavailable",
+                onDeviceReady = false,
+                cloudModelLabel = cloudLabel,
+                detail = "$lastNanoDiagnostic · Gemma 4 error: ${gemmaState.message}",
+                canDownloadLocalGemma = localGemmaEngine != null
+            )
+            else -> AiEngineStatus(
                 onDeviceStatusLabel = "AICore unavailable",
                 onDeviceReady = false,
                 cloudModelLabel = cloudLabel,
-                detail = lastNanoDiagnostic
+                detail = if (localGemmaEngine != null) {
+                    "AICore unsupported on this phone · Download Gemma 4 for offline AI or stay Online for Cloud Gemini"
+                } else {
+                    "$lastNanoDiagnostic; offline queries use rules fallback"
+                },
+                canDownloadLocalGemma = localGemmaEngine != null
             )
         }
 
-        _aiEngineStatus.value = status
-        return status
+        _aiEngineStatus.value = resolved
+        return resolved
     }
 
     /**
@@ -379,24 +518,43 @@ class HybridAiRepository {
                     detail = detail
                 )
             } else {
+                // AICore unavailable on this handset — warm up downloaded Local Gemma 4 if installed
+                val gemmaEngine = localGemmaEngine
+                if (gemmaEngine != null && gemmaEngine.isModelDownloaded()) {
+                    val gemmaWarm = gemmaEngine.warmUp()
+                    probeOnDeviceStatus()
+                    return@runCatching gemmaWarm.fold(
+                        onSuccess = { info ->
+                            WarmUpResult(
+                                warmed = true,
+                                summary = "Field pack cached and Local Gemma 4 warmed ($info).",
+                                detail = "LiteRT-LM warmed: $info"
+                            )
+                        },
+                        onFailure = { err ->
+                            val reason = summarizeError(err)
+                            WarmUpResult(
+                                warmed = false,
+                                summary = "Field pack cached. Local Gemma 4 init deferred: $reason",
+                                detail = reason
+                            )
+                        }
+                    )
+                }
+
                 val detail = when (status) {
                     OnDeviceModelStatus.DOWNLOADING -> "AICore is still downloading Gemini Nano"
                     else -> "AICore unavailable on this device"
                 }
                 lastNanoDiagnostic = detail
-                _aiEngineStatus.value = AiEngineStatus(
-                    onDeviceStatusLabel = if (status == OnDeviceModelStatus.DOWNLOADING) {
-                        "Gemini Nano downloading"
-                    } else {
-                        "AICore unavailable"
-                    },
-                    onDeviceReady = false,
-                    cloudModelLabel = cloudLabel,
-                    detail = "$detail; offline queries use deterministic rules fallback"
-                )
+                probeOnDeviceStatus()
                 WarmUpResult(
                     warmed = false,
-                    summary = "Offline pack cached. $detail (rules fallback active offline).",
+                    summary = if (gemmaEngine != null && status != OnDeviceModelStatus.DOWNLOADING) {
+                        "Offline pack cached. Open Field AI to download Local Gemma 4 for offline neural AI."
+                    } else {
+                        "Offline pack cached. $detail (rules fallback active offline)."
+                    },
                     detail = detail
                 )
             }
@@ -452,9 +610,13 @@ class HybridAiRepository {
     }
 
     /**
-     * Field Worker Hybrid Query: attempts real on-device Gemini Nano via AICore first,
-     * falls through to Cloud Gemini 3.5 Flash-Lite when online (`PREFER_ON_DEVICE`),
-     * and only falls back to `Offline rules fallback` with explicit diagnostic cause when neither ran.
+     * Field Worker Hybrid Query:
+     * 1A. Real on-device Gemini Nano via Android AICore (`firebase-ai-ondevice`) when available.
+     * 1B. Real on-device Gemma 4 via LiteRT-LM (`LocalGemmaEngine`) when downloaded (works on any Android phone!).
+     * 2. Resilient Cloud Gemini via Firebase AI Logic when online (`!offlineStrict`), retrying
+     *    backup Gemini models and falling back to `[DEFAULT]` FirebaseApp if `"crisis-ai"` fails
+     *    due to an unregistered debug App Check token.
+     * 3. Honest deterministic `Offline rules fallback` with exact diagnostic cause when none ran.
      */
     suspend fun askFieldAssistant(
         query: String,
@@ -464,53 +626,39 @@ class HybridAiRepository {
         workerY: Double = SafePathRouter.WORKER_Y
     ): HybridResponse {
         val ranked = SafePathRouter.rankOperationalCamps(workerX, workerY, camps, _dangerWeight.value)
-        val cloudLabel = formatCloudModelLabel(cloudModelName)
+        val localStatus = probeOnDeviceStatus()
 
-        if (!firebaseAvailable) {
-            return HybridResponse(
-                text = buildLocalFallback(query, ranked, camps),
-                sourceLabel = SOURCE_OFFLINE_RULES,
-                engineDetail = "Firebase not configured on this build (missing google-services.json)",
-                tier = AiInferenceTier.OFFLINE_RULES,
-                ranOnDevice = false
-            )
+        val campContext = camps.joinToString("\n") { c ->
+            val route = ranked.firstOrNull { it.camp.id == c.id }
+            val routeText = route?.let { "Dist=${it.distanceKm}km, ETA=${it.etaMinutes}m" } ?: "Excluded from safe routes"
+            "- [${c.code}] ${c.name}: Status=${c.status}, Beds=${c.availableBeds}/${c.totalBeds}, Safety=${c.safetyLevel}/10, Water=${c.waterLiters}L, TraumaKits=${c.traumaKits}, Power=${c.powerHoursLeft}h, $routeText"
         }
+        val systemInstructions = """
+            YOU ARE CRISIS CONNECTION ANDROID FIELD AI.
+            Use the live aid camp data below to give concise, actionable triage, supply, and evacuation guidance.
+            Do not invent numbers that contradict the camp data.
 
-        val nanoStatus = probeOnDeviceStatus()
+            FIELD WORKER POSITION: (${workerX.toInt()}, ${workerY.toInt()}) in Sector Meridian (1000x580)
 
-        val attempt = runCatching {
-            val mode = if (offlineStrict) InferenceMode.ONLY_ON_DEVICE else InferenceMode.PREFER_ON_DEVICE
-            val model = ai.generativeModel(
-                modelName = cloudModelName,
-                onDeviceConfig = OnDeviceConfig(mode = mode)
-            )
-            val campContext = camps.joinToString("\n") { c ->
-                val route = ranked.firstOrNull { it.camp.id == c.id }
-                val routeText = route?.let { "Dist=${it.distanceKm}km, ETA=${it.etaMinutes}m" } ?: "Excluded from safe routes"
-                "- [${c.code}] ${c.name}: Status=${c.status}, Beds=${c.availableBeds}/${c.totalBeds}, Safety=${c.safetyLevel}/10, Water=${c.waterLiters}L, TraumaKits=${c.traumaKits}, Power=${c.powerHoursLeft}h, $routeText"
-            }
-            val promptText = """
-                YOU ARE CRISIS CONNECTION ANDROID FIELD AI.
-                Use the live aid camp data below to give concise, actionable triage, supply, and evacuation guidance.
-                Do not invent numbers that contradict the camp data.
+            LIVE AID CAMPS:
+            $campContext
+        """.trimIndent()
+        val promptText = "$systemInstructions\n\nFIELD WORKER QUERY:\n$query"
 
-                FIELD WORKER POSITION: (${workerX.toInt()}, ${workerY.toInt()}) in Sector Meridian (1000x580)
+        var localFailureNote = lastNanoDiagnostic
 
-                LIVE AID CAMPS:
-                $campContext
-
-                FIELD WORKER QUERY:
-                $query
-            """.trimIndent()
-
-            val response = model.generateContent(promptText)
-            val generatedText = response.text?.trim()
-            if (generatedText.isNullOrBlank()) {
-                throw IllegalStateException("Model returned an empty response")
-            }
-
-            val onDevice = response.inferenceSource == InferenceSource.ON_DEVICE
-            if (onDevice) {
+        // Tier 1A: On-device Gemini Nano via Android AICore (`firebase-ai-ondevice`)
+        if (firebaseAvailable && aiCoreAvailable) {
+            val nanoAttempt = runCatching {
+                val model = ai.generativeModel(
+                    modelName = cloudModelName,
+                    onDeviceConfig = OnDeviceConfig(mode = InferenceMode.ONLY_ON_DEVICE)
+                )
+                val response = model.generateContent(promptText)
+                val generatedText = response.text?.trim()
+                if (generatedText.isNullOrBlank()) {
+                    throw IllegalStateException("Gemini Nano returned an empty response")
+                }
                 val modelId = response.modelVersion?.takeIf { it.isNotBlank() }
                     ?: cachedNanoModelName
                     ?: "Gemini Nano"
@@ -521,40 +669,128 @@ class HybridAiRepository {
                     tier = AiInferenceTier.ON_DEVICE_NANO,
                     ranOnDevice = true
                 )
-            } else {
-                val modelId = response.modelVersion?.takeIf { it.isNotBlank() } ?: cloudModelName
-                val nanoNote = if (!nanoStatus.onDeviceReady) {
-                    "; on-device skipped (${nanoStatus.onDeviceStatusLabel})"
-                } else {
-                    ""
-                }
-                HybridResponse(
-                    text = generatedText,
-                    sourceLabel = "Cloud · $cloudLabel",
-                    engineDetail = "Cloud LLM via Firebase AI Logic ($modelId)$nanoNote",
-                    tier = AiInferenceTier.CLOUD_GEMINI,
-                    ranOnDevice = false
-                )
+            }
+            nanoAttempt.getOrNull()?.let { return it }
+            nanoAttempt.exceptionOrNull()?.let { err ->
+                localFailureNote = "Gemini Nano error: ${summarizeError(err)}"
             }
         }
 
-        attempt.getOrNull()?.let { return it }
+        // Tier 1B: Universal On-device Gemma 4 via Google AI Edge LiteRT-LM (works on all Android phones)
+        val gemmaEngine = localGemmaEngine
+        if (gemmaEngine != null && gemmaEngine.isModelDownloaded()) {
+            val gemmaAttempt = runCatching {
+                val (replyText, engineLabel) = gemmaEngine.generate(
+                    systemInstruction = systemInstructions,
+                    prompt = query
+                )
+                HybridResponse(
+                    text = replyText,
+                    sourceLabel = SOURCE_ON_DEVICE_GEMMA,
+                    engineDetail = "On-device local LLM via $engineLabel",
+                    tier = AiInferenceTier.ON_DEVICE_GEMMA,
+                    ranOnDevice = true
+                )
+            }
+            gemmaAttempt.getOrNull()?.let { return it }
+            gemmaAttempt.exceptionOrNull()?.let { err ->
+                localFailureNote = "Local Gemma 4 error: ${summarizeError(err)}"
+            }
+        }
 
-        val err = attempt.exceptionOrNull()
-        val errorSummary = err?.let { summarizeError(it) } ?: "Unknown inference error"
-        val fallbackReason = if (offlineStrict) {
-            "${nanoStatus.onDeviceStatusLabel}; offline strict blocked cloud fallback ($errorSummary)"
-        } else {
-            val cloudPrefix = if (
-                errorSummary.contains("app check", ignoreCase = true) ||
-                errorSummary.contains("appcheck", ignoreCase = true) ||
-                errorSummary.contains("403")
-            ) {
+        // Tier 2: Resilient Cloud Gemini via Firebase AI Logic when Online (`!offlineStrict`)
+        if (!offlineStrict && firebaseAvailable) {
+            val modelCandidates = cloudModelCandidates(cloudModelName)
+            val hasSeparateAiApp = runCatching {
+                FirebaseApp.getInstance("crisis-ai").name != FirebaseApp.getInstance().name
+            }.getOrDefault(false)
+            val aiClients = if (hasSeparateAiApp) {
+                listOf("crisis-ai" to ai, "default" to defaultAppAi)
+            } else {
+                listOf("default" to ai)
+            }
+
+            var lastCloudError = ""
+            outer@ for ((clientIdx, pair) in aiClients.withIndex()) {
+                val clientAi = pair.second
+                var sawAppCheckError = false
+
+                for (candidateModel in modelCandidates) {
+                    val cloudAttempt = runCatching {
+                        // Use PREFER_ON_DEVICE only on the primary call if AICore was ready; otherwise pure cloud
+                        // avoids firebase-ai-ondevice failing before reaching the Gemini cloud endpoint.
+                        val model = clientAi.generativeModel(modelName = candidateModel)
+                        val response = model.generateContent(promptText)
+                        val generatedText = response.text?.trim()
+                        if (generatedText.isNullOrBlank()) {
+                            throw IllegalStateException("Cloud Gemini returned an empty response")
+                        }
+                        val onDevice = response.inferenceSource == InferenceSource.ON_DEVICE
+                        if (onDevice) {
+                            val modelId = response.modelVersion?.takeIf { it.isNotBlank() }
+                                ?: cachedNanoModelName
+                                ?: "Gemini Nano"
+                            HybridResponse(
+                                text = generatedText,
+                                sourceLabel = SOURCE_ON_DEVICE_NANO,
+                                engineDetail = "On-device NPU inference via Android AICore ($modelId)",
+                                tier = AiInferenceTier.ON_DEVICE_NANO,
+                                ranOnDevice = true
+                            )
+                        } else {
+                            val modelId = response.modelVersion?.takeIf { it.isNotBlank() } ?: candidateModel
+                            val candidateLabel = formatCloudModelLabel(candidateModel)
+                            val directNote = if (clientIdx > 0) " [direct app]" else ""
+                            HybridResponse(
+                                text = generatedText,
+                                sourceLabel = "Cloud · $candidateLabel",
+                                engineDetail = "Cloud LLM via Firebase AI Logic ($modelId)$directNote; local skipped ($localFailureNote)",
+                                tier = AiInferenceTier.CLOUD_GEMINI,
+                                ranOnDevice = false
+                            )
+                        }
+                    }
+
+                    cloudAttempt.getOrNull()?.let { return it }
+
+                    val errMsg = cloudAttempt.exceptionOrNull()?.let { summarizeError(it) } ?: "Unknown cloud error"
+                    lastCloudError = errMsg
+                    if (isNetworkUnavailableError(errMsg)) {
+                        break@outer
+                    }
+                    if (isAppCheckOrPermissionError(errMsg)) {
+                        sawAppCheckError = true
+                        break
+                    }
+                }
+
+                if (!sawAppCheckError) {
+                    break
+                }
+            }
+
+            val cloudPrefix = if (isAppCheckOrPermissionError(lastCloudError)) {
                 "Cloud App Check error"
             } else {
                 "Cloud error"
             }
-            "${nanoStatus.onDeviceStatusLabel}; $cloudPrefix: $errorSummary"
+            return HybridResponse(
+                text = buildLocalFallback(query, ranked, camps),
+                sourceLabel = SOURCE_OFFLINE_RULES,
+                engineDetail = "${localStatus.onDeviceStatusLabel}; $cloudPrefix: $lastCloudError",
+                tier = AiInferenceTier.OFFLINE_RULES,
+                ranOnDevice = false
+            )
+        }
+
+        // Tier 3: Honest deterministic offline rules fallback
+        val fallbackReason = when {
+            !firebaseAvailable && localGemmaEngine?.isModelDownloaded() != true ->
+                "Firebase not configured and Local Gemma 4 not downloaded"
+            offlineStrict ->
+                "${localStatus.onDeviceStatusLabel}; offline strict blocked cloud fallback (download Local Gemma 4 or switch to Online)"
+            else ->
+                "${localStatus.onDeviceStatusLabel}; $localFailureNote"
         }
 
         return HybridResponse(
