@@ -150,46 +150,53 @@ class SafePathRouterTest {
     }
 
     @Test
-    fun turningWifiOffAutomaticallySwitchesToOfflineAndRestoresOnWifiReturn() {
-        // 1. Start online on Wi-Fi
+    fun networkPolicyStaysOnlineOnMobileDataAndSwitchesOfflineWhenSignalLostOrDeadWifi() {
+        // 1. Online on Wi-Fi with verified live signal
         var state = NetworkOfflinePolicy.onNetworkChanged(
             current = OfflineModeState(),
-            snapshot = NetworkSnapshot(hasInternet = true, hasWifi = true),
-            isInitial = true
+            snapshot = NetworkSnapshot(hasWifiTransport = true, hasCellularTransport = false, hasUsableSignal = true)
         )
         assertTrue(!state.offlineMode)
 
-        // 2. Turn Wi-Fi OFF (even while cellular internet remains available) -> auto-offline
+        // 2. Wi-Fi turned OFF while mobile data has a live signal -> MUST stay Online
         state = NetworkOfflinePolicy.onNetworkChanged(
             current = state,
-            snapshot = NetworkSnapshot(hasInternet = true, hasWifi = false),
-            isInitial = false
-        )
-        assertTrue(state.offlineMode)
-        assertEquals("Wi-Fi turned off", state.autoOfflineReason)
-
-        // 3. Turn Wi-Fi back ON -> auto-online again
-        state = NetworkOfflinePolicy.onNetworkChanged(
-            current = state,
-            snapshot = NetworkSnapshot(hasInternet = true, hasWifi = true),
-            isInitial = false
+            snapshot = NetworkSnapshot(hasWifiTransport = false, hasCellularTransport = true, hasUsableSignal = true)
         )
         assertTrue(!state.offlineMode)
         assertEquals(null, state.autoOfflineReason)
 
-        // 4. Manual Offline toggle stays offline even if Wi-Fi reconnects
+        // 3. Both Wi-Fi and mobile data turned OFF -> automatically switches to Offline
+        state = NetworkOfflinePolicy.onNetworkChanged(
+            current = state,
+            snapshot = NetworkSnapshot(hasWifiTransport = false, hasCellularTransport = false, hasUsableSignal = false)
+        )
+        assertTrue(state.offlineMode)
+        assertEquals("No Wi-Fi or mobile signal", state.autoOfflineReason)
+
+        // 4. Wi-Fi turned ON to dead router (connected transport, NO live internet signal) -> stays Offline with Wi-Fi no-signal reason
+        state = NetworkOfflinePolicy.onNetworkChanged(
+            current = state,
+            snapshot = NetworkSnapshot(hasWifiTransport = true, hasCellularTransport = false, hasUsableSignal = false)
+        )
+        assertTrue(state.offlineMode)
+        assertEquals("Wi-Fi has no internet signal", state.autoOfflineReason)
+
+        // 5. Real signal returns on Wi-Fi -> automatically returns Online
+        state = NetworkOfflinePolicy.onNetworkChanged(
+            current = state,
+            snapshot = NetworkSnapshot(hasWifiTransport = true, hasCellularTransport = false, hasUsableSignal = true)
+        )
+        assertTrue(!state.offlineMode)
+        assertEquals(null, state.autoOfflineReason)
+
+        // 6. Manual Offline override stays Offline even when signal is healthy
         state = NetworkOfflinePolicy.onManualToggle(state)
         assertTrue(state.offlineMode)
         assertTrue(state.manualOffline)
         state = NetworkOfflinePolicy.onNetworkChanged(
             current = state,
-            snapshot = NetworkSnapshot(hasInternet = true, hasWifi = false),
-            isInitial = false
-        )
-        state = NetworkOfflinePolicy.onNetworkChanged(
-            current = state,
-            snapshot = NetworkSnapshot(hasInternet = true, hasWifi = true),
-            isInitial = false
+            snapshot = NetworkSnapshot(hasWifiTransport = true, hasCellularTransport = false, hasUsableSignal = true)
         )
         assertTrue(state.offlineMode)
     }

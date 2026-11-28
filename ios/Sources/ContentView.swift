@@ -104,11 +104,9 @@ public struct ContentView: View {
         }
         .onChange(of: networkMonitor.snapshot) { _, nextSnapshot in
             guard networkMonitor.hasReceivedInitialPath else { return }
-            let isInitial = !didApplyInitialNetworkState
             offlineState = NetworkOfflinePolicy.onNetworkChanged(
                 current: offlineState,
-                snapshot: nextSnapshot,
-                isInitial: isInitial
+                snapshot: nextSnapshot
             )
             didApplyInitialNetworkState = true
         }
@@ -116,8 +114,7 @@ public struct ContentView: View {
             guard received, !didApplyInitialNetworkState else { return }
             offlineState = NetworkOfflinePolicy.onNetworkChanged(
                 current: offlineState,
-                snapshot: networkMonitor.snapshot,
-                isInitial: true
+                snapshot: networkMonitor.snapshot
             )
             didApplyInitialNetworkState = true
         }
@@ -131,6 +128,7 @@ public struct ContentView: View {
         .onChange(of: scenePhase) { _, nextPhase in
             if nextPhase == .active {
                 service.refreshOnDeviceAvailability()
+                networkMonitor.checkSignalNow()
             }
         }
         .task(id: offlineMode) {
@@ -639,6 +637,9 @@ public struct ContentView: View {
 
                     Button {
                         offlineState = NetworkOfflinePolicy.onManualToggle(current: offlineState)
+                        if !offlineState.offlineMode {
+                            networkMonitor.checkSignalNow()
+                        }
                     } label: {
                         Label(connectionToolbarTitle, systemImage: connectionToolbarIcon)
                     }
@@ -725,6 +726,7 @@ public struct ContentView: View {
                             if offlineMode && !service.appleFoundationModelsReady {
                                 Button("Go Online for Cloud Gemini") {
                                     offlineState = NetworkOfflinePolicy.onForceOnline(current: offlineState)
+                                    networkMonitor.checkSignalNow()
                                 }
                                 .font(.caption.weight(.semibold))
                             }
@@ -826,6 +828,9 @@ public struct ContentView: View {
                 ToolbarItem(placement: .automatic) {
                     Button {
                         offlineState = NetworkOfflinePolicy.onManualToggle(current: offlineState)
+                        if !offlineState.offlineMode {
+                            networkMonitor.checkSignalNow()
+                        }
                     } label: {
                         Label(connectionToolbarTitle, systemImage: connectionToolbarIcon)
                     }

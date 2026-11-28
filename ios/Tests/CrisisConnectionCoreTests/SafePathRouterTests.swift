@@ -632,39 +632,44 @@ final class SafePathRouterTests: XCTestCase {
         XCTAssertFalse(HybridAiService.isNarrowFactQuery("Status of St. Jude Field Hospital?", camps: camps))
     }
 
-    func testTurningWifiOffAutomaticallySwitchesToOfflineAndRestoresOnWifiReturn() {
-        // 1. Start online on Wi-Fi
+    func testNetworkPolicyStaysOnlineOnMobileDataAndSwitchesOfflineWhenSignalLostOrDeadWifi() {
+        // 1. Online on Wi-Fi with live verified signal
         var state = NetworkOfflinePolicy.onNetworkChanged(
             current: OfflineModeState(),
-            snapshot: NetworkSnapshot(hasInternet: true, hasWifi: true),
-            isInitial: true
+            snapshot: NetworkSnapshot(hasWifiTransport: true, hasCellularTransport: false, hasUsableSignal: true)
         )
         XCTAssertFalse(state.offlineMode)
 
-        // 2. Turn Wi-Fi OFF (even while cellular internet remains active) -> auto-offline
+        // 2. Wi-Fi turned OFF while mobile data has a live signal -> MUST stay Online
         state = NetworkOfflinePolicy.onNetworkChanged(
             current: state,
-            snapshot: NetworkSnapshot(hasInternet: true, hasWifi: false),
-            isInitial: false
-        )
-        XCTAssertTrue(state.offlineMode)
-        XCTAssertEqual(state.autoOfflineReason, "Wi-Fi turned off")
-
-        // 3. Turn Wi-Fi back ON -> auto-online again
-        state = NetworkOfflinePolicy.onNetworkChanged(
-            current: state,
-            snapshot: NetworkSnapshot(hasInternet: true, hasWifi: true),
-            isInitial: false
+            snapshot: NetworkSnapshot(hasWifiTransport: false, hasCellularTransport: true, hasUsableSignal: true)
         )
         XCTAssertFalse(state.offlineMode)
         XCTAssertNil(state.autoOfflineReason)
 
-        // 4. Launching with no internet starts offline immediately
-        let initialNoNet = NetworkOfflinePolicy.onNetworkChanged(
-            current: OfflineModeState(),
-            snapshot: NetworkSnapshot(hasInternet: false, hasWifi: false),
-            isInitial: true
+        // 3. Both Wi-Fi and mobile data turned OFF -> automatically switches to Offline
+        state = NetworkOfflinePolicy.onNetworkChanged(
+            current: state,
+            snapshot: NetworkSnapshot(hasWifiTransport: false, hasCellularTransport: false, hasUsableSignal: false)
         )
-        XCTAssertTrue(initialNoNet.offlineMode)
+        XCTAssertTrue(state.offlineMode)
+        XCTAssertEqual(state.autoOfflineReason, "No Wi-Fi or mobile signal")
+
+        // 4. Wi-Fi connected to dead router (no actual internet signal) -> Offline with Wi-Fi no-signal reason
+        state = NetworkOfflinePolicy.onNetworkChanged(
+            current: state,
+            snapshot: NetworkSnapshot(hasWifiTransport: true, hasCellularTransport: false, hasUsableSignal: false)
+        )
+        XCTAssertTrue(state.offlineMode)
+        XCTAssertEqual(state.autoOfflineReason, "Wi-Fi has no internet signal")
+
+        // 5. Real internet signal returns -> automatically restores Online
+        state = NetworkOfflinePolicy.onNetworkChanged(
+            current: state,
+            snapshot: NetworkSnapshot(hasWifiTransport: true, hasCellularTransport: false, hasUsableSignal: true)
+        )
+        XCTAssertFalse(state.offlineMode)
+        XCTAssertNil(state.autoOfflineReason)
     }
 }

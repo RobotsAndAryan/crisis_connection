@@ -157,7 +157,7 @@ fun CrisisConnectionAndroidApp(
 
     var activeTab by remember { mutableStateOf(AndroidTab.CAMPS) }
     var offlineState by remember { mutableStateOf(OfflineModeState()) }
-    var initializedNetworkState by remember { mutableStateOf(false) }
+    var hasProcessedFirstNetworkSnapshot by remember { mutableStateOf(false) }
     val offlineMode = offlineState.offlineMode
     var packCached by remember { mutableStateOf(false) }
     var camps by remember { mutableStateOf(CrisisSeedData.initialCamps) }
@@ -203,7 +203,7 @@ fun CrisisConnectionAndroidApp(
         }
     }
 
-    // Observe device Wi-Fi / internet connectivity so turning Wi-Fi off switches to Offline mode automatically
+    // Observe device Wi-Fi / mobile data AND live internet signal reachability
     DisposableEffect(networkMonitor) {
         networkMonitor.start()
         onDispose {
@@ -212,19 +212,18 @@ fun CrisisConnectionAndroidApp(
     }
 
     LaunchedEffect(networkSnapshot) {
-        val isInitial = !initializedNetworkState
+        val isInitial = !hasProcessedFirstNetworkSnapshot
         val previous = offlineState
         val next = NetworkOfflinePolicy.onNetworkChanged(
             current = previous,
-            snapshot = networkSnapshot,
-            isInitial = isInitial
+            snapshot = networkSnapshot
         )
-        initializedNetworkState = true
+        hasProcessedFirstNetworkSnapshot = true
         offlineState = next
         if (!isInitial && !previous.offlineMode && next.offlineMode && next.autoOfflineReason != null) {
             snackbarHostState.showSnackbar("${next.autoOfflineReason} · Switched to Offline mode.")
         } else if (!isInitial && previous.offlineMode && !next.offlineMode && previous.autoOfflineReason != null) {
-            snackbarHostState.showSnackbar("Wi-Fi restored · Back in Online mode.")
+            snackbarHostState.showSnackbar("Internet signal restored · Back in Online mode.")
         }
     }
 
@@ -494,7 +493,13 @@ fun CrisisConnectionAndroidApp(
                             )
                         }
                         TextButton(
-                            onClick = { offlineState = NetworkOfflinePolicy.onManualToggle(offlineState) },
+                            onClick = {
+                                val next = NetworkOfflinePolicy.onManualToggle(offlineState)
+                                offlineState = next
+                                if (!next.offlineMode) {
+                                    networkMonitor.checkSignalNow()
+                                }
+                            },
                             modifier = Modifier.heightIn(min = 48.dp)
                         ) {
                             Icon(
@@ -633,6 +638,7 @@ fun CrisisConnectionAndroidApp(
                         },
                         onGoOnline = {
                             offlineState = NetworkOfflinePolicy.onForceOnline(offlineState)
+                            networkMonitor.checkSignalNow()
                         },
                         onRunQuery = { prompt ->
                             scope.launch {
