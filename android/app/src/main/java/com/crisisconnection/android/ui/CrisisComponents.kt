@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -228,9 +229,9 @@ fun BedHistoryTrend(
 }
 
 /**
- * Compact, tappable Sector Meridian tactical mini-map card rendered with Compose Canvas.
+ * Compact, interactive Sector Meridian tactical mini-map card rendered with Compose Canvas.
  * Mirrors the 1000x580 coordinate space: road corridors, 3 default hazard zones,
- * safest evacuation route polyline from worker (450, 265), worker marker, and 5 live camp pins.
+ * live safest evacuation route polyline from movable worker pin, and 5 live camp pins.
  */
 @Composable
 fun SectorMiniMapCard(
@@ -239,6 +240,9 @@ fun SectorMiniMapCard(
     selectedCampId: String,
     dangerWeight: Double,
     onSelectCamp: (String) -> Unit,
+    workerX: Double = SafePathRouter.WORKER_X,
+    workerY: Double = SafePathRouter.WORKER_Y,
+    onMoveWorker: (Double, Double) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val semantic = LocalCrisisColors.current
@@ -246,16 +250,19 @@ fun SectorMiniMapCard(
     val textMeasurer = rememberTextMeasurer(cacheSize = 16)
     val currentCamps by rememberUpdatedState(camps)
     val currentOnSelectCamp by rememberUpdatedState(onSelectCamp)
+    val currentOnMoveWorker by rememberUpdatedState(onMoveWorker)
 
     val nodeById = remember { SafePathRouter.roadNodes.associateBy { it.id } }
-    val optimalWaypoints = remember(optimalRoute?.camp?.id, dangerWeight) {
+    val optimalWaypoints = remember(optimalRoute?.camp?.id, workerX, workerY, dangerWeight) {
         val camp = optimalRoute?.camp ?: return@remember emptyList()
         SafePathRouter.safestRouteWaypoints(
+            workerX = workerX,
+            workerY = workerY,
             targetCampId = camp.id,
             dangerWeight = dangerWeight
         ).ifEmpty {
             listOf(
-                SectorMapPoint(SafePathRouter.WORKER_X.toFloat(), SafePathRouter.WORKER_Y.toFloat()),
+                SectorMapPoint(workerX.toFloat(), workerY.toFloat()),
                 SectorMapPoint(camp.x.toFloat(), camp.y.toFloat())
             )
         }
@@ -304,7 +311,7 @@ fun SectorMiniMapCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Sector Meridian · tap camp",
+                    text = "Sector Meridian · drag pin or tap camp",
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurface
                 )
@@ -351,7 +358,7 @@ fun SectorMiniMapCard(
                     if (optimalRoute != null) {
                         append("Safest route leads to ${optimalRoute.camp.name} in ${optimalRoute.etaMinutes} minutes. ")
                     }
-                    append("Tap any camp pin to select it.")
+                    append("Tap any camp pin to select it, or tap and drag on open space to move your position.")
                 }
 
                 Box(
@@ -370,7 +377,7 @@ fun SectorMiniMapCard(
                                 val scale = minOf(
                                     availW / SafePathRouter.MAP_WIDTH,
                                     availH / SafePathRouter.MAP_HEIGHT
-                                )
+                                ).coerceAtLeast(0.0001f)
                                 val originX = (size.width.toFloat() - SafePathRouter.MAP_WIDTH * scale) / 2f
                                 val originY = (size.height.toFloat() - SafePathRouter.MAP_HEIGHT * scale) / 2f
                                 val hitRadiusPx = with(density) { 32.dp.toPx() }
@@ -387,8 +394,37 @@ fun SectorMiniMapCard(
 
                                 if (hitCamp != null) {
                                     currentOnSelectCamp(hitCamp.id)
+                                } else {
+                                    val mapX = ((tapOffset.x - originX) / scale).coerceIn(24f, 976f)
+                                    val mapY = ((tapOffset.y - originY) / scale).coerceIn(24f, 556f)
+                                    currentOnMoveWorker(mapX.toDouble(), mapY.toDouble())
                                 }
                             }
+                        }
+                        .pointerInput(Unit) {
+                            fun updateWorkerFromOffset(offset: Offset) {
+                                val padPx = with(density) { 10.dp.toPx() }
+                                val availW = (size.width.toFloat() - padPx * 2f).coerceAtLeast(1f)
+                                val availH = (size.height.toFloat() - padPx * 2f).coerceAtLeast(1f)
+                                val scale = minOf(
+                                    availW / SafePathRouter.MAP_WIDTH,
+                                    availH / SafePathRouter.MAP_HEIGHT
+                                ).coerceAtLeast(0.0001f)
+                                val originX = (size.width.toFloat() - SafePathRouter.MAP_WIDTH * scale) / 2f
+                                val originY = (size.height.toFloat() - SafePathRouter.MAP_HEIGHT * scale) / 2f
+                                val mapX = ((offset.x - originX) / scale).coerceIn(24f, 976f)
+                                val mapY = ((offset.y - originY) / scale).coerceIn(24f, 556f)
+                                currentOnMoveWorker(mapX.toDouble(), mapY.toDouble())
+                            }
+                            detectDragGestures(
+                                onDragStart = { startOffset ->
+                                    updateWorkerFromOffset(startOffset)
+                                },
+                                onDrag = { change, _ ->
+                                    change.consume()
+                                    updateWorkerFromOffset(change.position)
+                                }
+                            )
                         }
                 ) {
                     Canvas(modifier = Modifier.matchParentSize()) {
@@ -478,7 +514,7 @@ fun SectorMiniMapCard(
                             )
                         }
 
-                        // Safest evacuation route polyline from worker (450, 265) to optimal camp
+                        // Safest evacuation route polyline from live worker position to optimal camp
                         if (optimalWaypoints.size >= 2) {
                             val routePath = Path().apply {
                                 val first = project(optimalWaypoints.first().x, optimalWaypoints.first().y)
@@ -520,10 +556,10 @@ fun SectorMiniMapCard(
                             }
                         }
 
-                        // Worker position marker at (450, 265)
+                        // Live worker position marker
                         val workerPt = project(
-                            SafePathRouter.WORKER_X.toFloat(),
-                            SafePathRouter.WORKER_Y.toFloat()
+                            workerX.toFloat(),
+                            workerY.toFloat()
                         )
                         drawCircle(color = mapAccent.copy(alpha = 0.22f), radius = 10.dp.toPx(), center = workerPt)
                         drawCircle(color = mapBackground, radius = 5.5.dp.toPx(), center = workerPt)

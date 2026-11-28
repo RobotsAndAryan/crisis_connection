@@ -459,9 +459,11 @@ class HybridAiRepository {
     suspend fun askFieldAssistant(
         query: String,
         camps: List<AidCampRecord>,
-        offlineStrict: Boolean
+        offlineStrict: Boolean,
+        workerX: Double = SafePathRouter.WORKER_X,
+        workerY: Double = SafePathRouter.WORKER_Y
     ): HybridResponse {
-        val ranked = SafePathRouter.rankOperationalCamps(450.0, 265.0, camps, _dangerWeight.value)
+        val ranked = SafePathRouter.rankOperationalCamps(workerX, workerY, camps, _dangerWeight.value)
         val cloudLabel = formatCloudModelLabel(cloudModelName)
 
         if (!firebaseAvailable) {
@@ -491,6 +493,8 @@ class HybridAiRepository {
                 YOU ARE CRISIS CONNECTION ANDROID FIELD AI.
                 Use the live aid camp data below to give concise, actionable triage, supply, and evacuation guidance.
                 Do not invent numbers that contradict the camp data.
+
+                FIELD WORKER POSITION: (${workerX.toInt()}, ${workerY.toInt()}) in Sector Meridian (1000x580)
 
                 LIVE AID CAMPS:
                 $campContext
@@ -810,6 +814,56 @@ class HybridAiRepository {
             firestore.collection("aidCamps")
                 .document(restoredCamp.id)
                 .set(buildCampDocumentMap(restoredCamp, nowIso, "Android Field Unit (Undo)"), SetOptions.merge())
+        }
+    }
+
+    /**
+     * Resets all aid camps in Firestore in a single batch using merge-set (preserving cross-platform
+     * schema and echo-loop callsign attribution) and clears stale demo-generated emergency alerts.
+     */
+    suspend fun resetDemoInCloud(
+        resetCamps: List<AidCampRecord>,
+        callsign: String = ""
+    ) {
+        if (!firebaseAvailable) return
+        if (!ensureAuthenticated()) return
+        runCatching {
+            val updatedBy = if (callsign.isNotBlank()) {
+                "Android Field Unit ($callsign) (Undo)"
+            } else {
+                "Android Field Unit (Undo)"
+            }
+            val batch = firestore.batch()
+            resetCamps.forEach { camp ->
+                val nowIso = isoFromCamp(camp)
+                val docRef = firestore.collection("aidCamps").document(camp.id)
+                batch.set(docRef, buildCampDocumentMap(camp, nowIso, updatedBy), SetOptions.merge())
+            }
+            batch.commit().await()
+
+            runCatching {
+                val alertSnap = firestore.collection("emergencyAlerts").get().await()
+                if (!alertSnap.isEmpty) {
+                    val alertBatch = firestore.batch()
+                    var ops = 0
+                    for (doc in alertSnap.documents) {
+                        val id = doc.id
+                        val title = doc.getString("title").orEmpty()
+                        if (
+                            id.startsWith("alert-android-") ||
+                            id.startsWith("alert-ble-") ||
+                            id.startsWith("alert-ios-") ||
+                            title.contains("destroyed", ignoreCase = true)
+                        ) {
+                            alertBatch.delete(doc.reference)
+                            ops++
+                        }
+                    }
+                    if (ops > 0) {
+                        alertBatch.commit().await()
+                    }
+                }
+            }
         }
     }
 

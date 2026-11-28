@@ -23,6 +23,8 @@ public struct ContentView: View {
     @State private var selectedTab: CrisisTab = .camps
     @State private var camps: [AidCampRecord] = CrisisSeedData.initialCamps
     @State private var selectedCampId: String = "camp-east"
+    @State private var workerX: Double = 450
+    @State private var workerY: Double = 265
     @State private var offlineMode: Bool = false
 
     @State private var lastCampUpdatedMs: [String: Int64] = [:]
@@ -38,13 +40,14 @@ public struct ContentView: View {
 
     @State private var campPendingDestroy: AidCampRecord?
     @State private var lastDestroyedUndo: DestroyedCampUndo?
+    @State private var showResetConfirmation: Bool = false
 
     public init() {}
 
     private var rankedRoutes: [RankedCampRoute] {
         SafePathRouter.rankOperationalCamps(
-            workerX: 450,
-            workerY: 265,
+            workerX: workerX,
+            workerY: workerY,
             camps: camps,
             dangerWeight: service.dangerWeight
         )
@@ -134,6 +137,7 @@ public struct ContentView: View {
 
             let isRemoteUndo = (local.status == "DESTROYED" && remote.status != "DESTROYED")
                 || remote.latestChangeNote.localizedCaseInsensitiveContains("Undo")
+                || remote.latestChangeNote.localizedCaseInsensitiveContains("Reset")
 
             if pendingOfflineSyncCampIds.contains(remote.id) && local.version >= remote.version && !isRemoteUndo {
                 // Keep offline local/BLE mutation and bridge it up to Firestore now that we are online.
@@ -298,6 +302,38 @@ public struct ContentView: View {
         }
     }
 
+    private func resetDemoScenario() {
+        let resetCamps = HybridAiService.buildingResetCamps(
+            currentCamps: camps,
+            seedCamps: CrisisSeedData.initialCamps
+        )
+        let nowMs = BleMeshPacket.nowEpochMs()
+
+        withAnimation(reduceMotion ? nil : .default) {
+            workerX = SectorMeridianMapData.workerPoint.x
+            workerY = SectorMeridianMapData.workerPoint.y
+            selectedCampId = "camp-east"
+            campPendingDestroy = nil
+            lastDestroyedUndo = nil
+            camps = resetCamps
+        }
+
+        for camp in resetCamps {
+            lastCampUpdatedMs[camp.id] = nowMs
+            lastBroadcastSignatureByCamp[camp.id] = BleCampStateSignature(camp: camp)
+            _ = bleMesh.broadcastCamp(camp, isUndo: true)
+            if offlineMode {
+                pendingOfflineSyncCampIds.insert(camp.id)
+            } else {
+                pendingOfflineSyncCampIds.remove(camp.id)
+            }
+        }
+
+        if !offlineMode {
+            Task { await service.resetDemoInCloud(resetCamps) }
+        }
+    }
+
     @ViewBuilder
     private var syncStatusBannerRow: some View {
         if offlineMode {
@@ -416,6 +452,8 @@ public struct ContentView: View {
                         camps: camps,
                         optimalRoute: rankedRoutes.first,
                         selectedCampId: $selectedCampId,
+                        workerX: $workerX,
+                        workerY: $workerY,
                         dangerWeight: service.dangerWeight
                     )
                     .listRowInsets(EdgeInsets(top: 8, leading: 10, bottom: 8, trailing: 10))
@@ -545,7 +583,15 @@ public struct ContentView: View {
             #endif
             .navigationTitle("Crisis Connection")
             .toolbar {
-                ToolbarItem(placement: .automatic) {
+                ToolbarItemGroup(placement: .automatic) {
+                    Button {
+                        showResetConfirmation = true
+                    } label: {
+                        Image(systemName: "arrow.counterclockwise")
+                    }
+                    .accessibilityLabel("Reset demo")
+                    .help("Reset demo scenario")
+
                     Button {
                         offlineMode.toggle()
                     } label: {
@@ -577,6 +623,18 @@ public struct ContentView: View {
             } message: {
                 Text("This marks the camp inoperable, zeros open beds, and recalculates evacuation routes.")
             }
+        }
+        .confirmationDialog(
+            "Reset demo scenario?",
+            isPresented: $showResetConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Reset demo", role: .destructive) {
+                resetDemoScenario()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Restores all aid camps, open beds, and your map position to initial defaults.")
         }
     }
 
@@ -752,7 +810,9 @@ public struct ContentView: View {
             let res = await service.askFieldAssistant(
                 query: trimmed,
                 camps: camps,
-                offlineStrict: offlineMode
+                offlineStrict: offlineMode,
+                workerX: workerX,
+                workerY: workerY
             )
             answer = res.text
             sourceLabel = res.sourceLabel

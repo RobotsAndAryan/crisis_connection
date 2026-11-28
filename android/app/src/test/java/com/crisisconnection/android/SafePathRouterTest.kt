@@ -52,4 +52,61 @@ class SafePathRouterTest {
         assertEquals(520f, waypoints[1].x, 0.01f)
         assertEquals(110f, waypoints[1].y, 0.01f)
     }
+
+    @Test
+    fun freeMoveNearWestPicksCampWestAndStartsFromExactWorkerPoint() {
+        val ranked = SafePathRouter.rankOperationalCamps(220.0, 440.0, CrisisSeedData.initialCamps)
+        assertEquals("camp-west", ranked.first().camp.id)
+
+        val waypoints = SafePathRouter.safestRouteWaypoints(220.0, 440.0, "camp-west")
+        assertTrue(waypoints.size >= 2)
+        assertEquals(220f, waypoints.first().x, 0.01f)
+        assertEquals(440f, waypoints.first().y, 0.01f)
+        assertEquals(255f, waypoints.last().x, 0.01f)
+        assertEquals(455f, waypoints.last().y, 0.01f)
+        assertTrue(waypoints.none { it.x == 485f && it.y == 370f })
+        assertTrue(waypoints.none { it.x == 650f && it.y == 265f })
+    }
+
+    @Test
+    fun freeMoveNearEastPicksCampEastAndAvoidsCollapsedOverpass() {
+        val ranked = SafePathRouter.rankOperationalCamps(790.0, 140.0, CrisisSeedData.initialCamps)
+        assertEquals("camp-east", ranked.first().camp.id)
+
+        val waypoints = SafePathRouter.safestRouteWaypoints(790.0, 140.0, "camp-east")
+        assertTrue(waypoints.size >= 2)
+        assertEquals(790f, waypoints.first().x, 0.01f)
+        assertEquals(140f, waypoints.first().y, 0.01f)
+        assertEquals(830f, waypoints.last().x, 0.01f)
+        assertEquals(265f, waypoints.last().y, 0.01f)
+        assertTrue(waypoints.none { it.x == 650f && it.y == 265f })
+    }
+
+    @Test
+    fun freeMoveNearOverpassHazardAvoidsSnappingIntoHazardJunction() {
+        // (610, 180) is closer by raw Euclidean distance to j-east-direct (650, 265) than to j-north-east (715, 135),
+        // yet routing must bypass Overpass Corridor via North Bypass instead of snapping into the hazard.
+        val waypoints = SafePathRouter.safestRouteWaypoints(610.0, 180.0, "camp-east")
+        assertTrue(waypoints.size >= 3)
+        assertEquals(610f, waypoints.first().x, 0.01f)
+        assertEquals(180f, waypoints.first().y, 0.01f)
+        assertEquals(830f, waypoints.last().x, 0.01f)
+        assertEquals(265f, waypoints.last().y, 0.01f)
+        assertTrue(waypoints.any { it.x == 715f && it.y == 135f })
+        assertTrue(waypoints.none { it.x == 650f && it.y == 265f })
+    }
+
+    @Test
+    fun freeMoveWestOfOverpassReroutesNorthWithoutSnappingBackwards() {
+        val waypoints = SafePathRouter.safestRouteWaypoints(540.0, 265.0, "camp-east")
+        assertTrue(waypoints.size >= 4)
+        assertEquals(540f, waypoints.first().x, 0.01f)
+        assertEquals(265f, waypoints.first().y, 0.01f)
+        assertEquals(830f, waypoints.last().x, 0.01f)
+        assertEquals(265f, waypoints.last().y, 0.01f)
+        assertTrue(waypoints.any { it.x == 520f && it.y == 110f })
+        assertTrue(waypoints.any { it.x == 715f && it.y == 135f })
+        assertTrue(waypoints.none { it.x == 450f && it.y == 265f })
+        assertTrue(waypoints.none { it.x == 650f && it.y == 265f })
+    }
 }

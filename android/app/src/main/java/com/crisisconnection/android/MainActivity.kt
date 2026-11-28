@@ -42,6 +42,7 @@ import androidx.compose.material.icons.outlined.Map
 import androidx.compose.material.icons.outlined.MedicalServices
 import androidx.compose.material.icons.outlined.QuestionAnswer
 import androidx.compose.material.icons.outlined.ReportProblem
+import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -49,6 +50,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -133,8 +135,11 @@ fun CrisisConnectionAndroidApp(
     var offlineMode by remember { mutableStateOf(false) }
     var packCached by remember { mutableStateOf(false) }
     var camps by remember { mutableStateOf(CrisisSeedData.initialCamps) }
+    var workerX by remember { mutableStateOf(SafePathRouter.WORKER_X) }
+    var workerY by remember { mutableStateOf(SafePathRouter.WORKER_Y) }
     var selectedCampId by remember { mutableStateOf("camp-east") }
     var campPendingDestroy by remember { mutableStateOf<AidCampRecord?>(null) }
+    var showResetConfirm by remember { mutableStateOf(false) }
 
     var query by remember { mutableStateOf("") }
     var answer by remember {
@@ -157,8 +162,8 @@ fun CrisisConnectionAndroidApp(
         bleMesh.refreshState()
     }
 
-    val rankedRoutes = remember(camps, dangerWeight) {
-        SafePathRouter.rankOperationalCamps(450.0, 265.0, camps, dangerWeight)
+    val rankedRoutes = remember(camps, workerX, workerY, dangerWeight) {
+        SafePathRouter.rankOperationalCamps(workerX, workerY, camps, dangerWeight)
     }
     val optimalRoute = rankedRoutes.firstOrNull()
     val selectedCamp = camps.firstOrNull { it.id == selectedCampId } ?: camps.first()
@@ -218,7 +223,8 @@ fun CrisisConnectionAndroidApp(
                     val nextUncertainty = remote.uncertaintyScore ?: base.uncertaintyScore
                     val nextVersion = remote.version ?: base.version
                     val nextUpdatedMs = remote.lastUpdatedMs
-                    val isRemoteUndo = remote.lastUpdatedBy.contains("Undo", ignoreCase = true)
+                    val isRemoteUndo = remote.lastUpdatedBy.contains("Undo", ignoreCase = true) ||
+                        remote.lastUpdatedBy.contains("Reset", ignoreCase = true)
 
                     val fieldsDiffer = nextStatus != base.status ||
                         nextBeds != base.availableBeds ||
@@ -345,6 +351,55 @@ fun CrisisConnectionAndroidApp(
         )
     }
 
+    if (showResetConfirm) {
+        AlertDialog(
+            onDismissRequest = { showResetConfirm = false },
+            title = { Text("Reset demo scenario?") },
+            text = {
+                Text(
+                    "This restores all 5 Sector Meridian camps, resets your position to (450, 265), broadcasts over BLE mesh, and syncs to cloud when online."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showResetConfirm = false
+                        val nowMs = System.currentTimeMillis()
+                        val existingById = latestCamps.associateBy { it.id }
+                        val resetCamps = CrisisSeedData.initialCamps.map { seed ->
+                            val existing = existingById[seed.id]
+                            val bumpedVersion = maxOf(existing?.version ?: seed.version, seed.version) + 1
+                            seed.copy(
+                                version = bumpedVersion,
+                                lastUpdatedMs = nowMs
+                            )
+                        }
+                        workerX = SafePathRouter.WORKER_X
+                        workerY = SafePathRouter.WORKER_Y
+                        selectedCampId = "camp-east"
+                        camps = resetCamps
+                        resetCamps.forEach { camp ->
+                            bleMesh.broadcastCamp(camp, undoOverride = true, timestampMs = nowMs)
+                        }
+                        scope.launch {
+                            if (!latestOfflineMode) {
+                                repo.resetDemoInCloud(resetCamps, callsign = bleMesh.callsign)
+                            }
+                            snackbarHostState.showSnackbar("Demo scenario reset.")
+                        }
+                    }
+                ) {
+                    Text("Reset demo")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetConfirm = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useRail = maxWidth >= 600.dp
 
@@ -372,6 +427,16 @@ fun CrisisConnectionAndroidApp(
                         }
                     },
                     actions = {
+                        IconButton(
+                            onClick = { showResetConfirm = true },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.RestartAlt,
+                                contentDescription = "Reset demo scenario",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                         TextButton(
                             onClick = { offlineMode = !offlineMode },
                             modifier = Modifier.heightIn(min = 48.dp)
@@ -431,6 +496,8 @@ fun CrisisConnectionAndroidApp(
                 when (activeTab) {
                     AndroidTab.CAMPS -> CampsScreen(
                         camps = camps,
+                        workerX = workerX,
+                        workerY = workerY,
                         optimalRoute = optimalRoute,
                         selectedCamp = selectedCamp,
                         dangerWeight = dangerWeight,
@@ -453,6 +520,10 @@ fun CrisisConnectionAndroidApp(
                             }
                         },
                         onSelectCamp = { selectedCampId = it },
+                        onMoveWorker = { nextX, nextY ->
+                            workerX = nextX
+                            workerY = nextY
+                        },
                         onWarmUpPack = {
                             scope.launch {
                                 packing = true
@@ -500,7 +571,13 @@ fun CrisisConnectionAndroidApp(
                                 asking = true
                                 query = prompt
                                 runCatching {
-                                    val res = repo.askFieldAssistant(prompt, camps, offlineStrict = offlineMode)
+                                    val res = repo.askFieldAssistant(
+                                        query = prompt,
+                                        camps = camps,
+                                        offlineStrict = offlineMode,
+                                        workerX = workerX,
+                                        workerY = workerY
+                                    )
                                     answer = res.text
                                     sourceLabel = res.sourceLabel
                                     engineDetail = res.engineDetail
@@ -528,7 +605,13 @@ fun CrisisConnectionAndroidApp(
                                 val prompt = "Walk me through $title and give the nearest safe evacuation camp."
                                 query = prompt
                                 runCatching {
-                                    val res = repo.askFieldAssistant(prompt, camps, offlineStrict = offlineMode)
+                                    val res = repo.askFieldAssistant(
+                                        query = prompt,
+                                        camps = camps,
+                                        offlineStrict = offlineMode,
+                                        workerX = workerX,
+                                        workerY = workerY
+                                    )
                                     answer = res.text
                                     sourceLabel = res.sourceLabel
                                     engineDetail = res.engineDetail
@@ -706,6 +789,8 @@ private fun BestEvacuationCampCard(
 @Composable
 private fun CampsScreen(
     camps: List<AidCampRecord>,
+    workerX: Double,
+    workerY: Double,
     optimalRoute: RankedCampRoute?,
     selectedCamp: AidCampRecord,
     dangerWeight: Double,
@@ -718,6 +803,7 @@ private fun CampsScreen(
     lastMeshEvent: String?,
     onBlePillClick: () -> Unit,
     onSelectCamp: (String) -> Unit,
+    onMoveWorker: (Double, Double) -> Unit,
     onWarmUpPack: () -> Unit,
     onAdjustBeds: (AidCampRecord, Int) -> Unit,
     onRequestDestroy: (AidCampRecord) -> Unit
@@ -753,6 +839,9 @@ private fun CampsScreen(
                         selectedCampId = selectedCamp.id,
                         dangerWeight = dangerWeight,
                         onSelectCamp = onSelectCamp,
+                        workerX = workerX,
+                        workerY = workerY,
+                        onMoveWorker = onMoveWorker,
                         modifier = Modifier.weight(1.35f)
                     )
                     BestEvacuationCampCard(
@@ -769,7 +858,10 @@ private fun CampsScreen(
                     optimalRoute = optimalRoute,
                     selectedCampId = selectedCamp.id,
                     dangerWeight = dangerWeight,
-                    onSelectCamp = onSelectCamp
+                    onSelectCamp = onSelectCamp,
+                    workerX = workerX,
+                    workerY = workerY,
+                    onMoveWorker = onMoveWorker
                 )
             }
 

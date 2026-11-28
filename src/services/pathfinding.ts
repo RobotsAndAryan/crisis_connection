@@ -42,6 +42,27 @@ interface EdgeEvaluation {
   hazardsCrossed: string[];
 }
 
+function evaluateSegmentDanger(
+  fromCoords: Coordinates,
+  toCoords: Coordinates,
+  hazards: HazardZone[],
+  baseDanger = 1
+): EdgeEvaluation {
+  const crossed: string[] = [];
+  let maxHazard = baseDanger;
+
+  for (const hz of hazards) {
+    if (!hz.active) continue;
+    const dist = pointToSegmentDistance(hz.coords, fromCoords, toCoords);
+    if (dist <= hz.radius) {
+      crossed.push(hz.name);
+      maxHazard = Math.max(maxHazard, hz.dangerLevel);
+    }
+  }
+
+  return { dangerLevel: maxHazard, hazardsCrossed: crossed };
+}
+
 function evaluateEdgeDanger(
   fromNode: MapNode,
   toNode: MapNode,
@@ -53,24 +74,16 @@ function evaluateEdgeDanger(
   if (edge.roadCondition === 'FLOODED') baseDanger = 5;
   if (edge.roadCondition === 'COMPROMISED') baseDanger = 7;
 
-  const crossed: string[] = [];
-  let maxHazard = baseDanger;
-
-  for (const hz of hazards) {
-    if (!hz.active) continue;
-    const dist = pointToSegmentDistance(hz.coords, fromNode.coords, toNode.coords);
-    if (dist <= hz.radius) {
-      crossed.push(hz.name);
-      maxHazard = Math.max(maxHazard, hz.dangerLevel);
-    }
-  }
-
-  return { dangerLevel: maxHazard, hazardsCrossed: crossed };
+  return evaluateSegmentDanger(fromNode.coords, toNode.coords, hazards, baseDanger);
 }
 
+const OFF_ROAD_ENTRY_MULTIPLIER = 1.5;
+const MAX_ENTRY_CANDIDATES = 4;
+
 /**
- * Computes optimal route from worker position to a specific aid camp using Dijkstra.
- * Whiteboard algorithm:
+ * Computes optimal route from arbitrary worker position `(x, y)` to a specific aid camp
+ * using multi-entry Dijkstra (evaluating top nearby graph entry nodes with hazard-aware
+ * approach costs so the worker never walks blindly into a hazard to reach a snapped node).
  *   - Pure shortest mode (`dangerWeight = 0`): minimizes raw distanceKm
  *   - Safest & Shortest mode (`dangerWeight > 0`): minimizes `distance * (1 + dangerWeight * dangerLevel)`
  */
@@ -83,9 +96,13 @@ export function computeRouteToCamp(
   edges: MapEdge[] = TACTICAL_MAP_EDGES
 ): ComputedRoute | null {
   const nodeMap = new Map<string, MapNode>(nodes.map((n) => [n.id, n]));
-  const startNode = findNearestMapNode(workerPos, nodes);
   const targetNode = nodeMap.get(targetCamp.id);
-  if (!startNode || !targetNode) return null;
+  if (!targetNode || nodes.length === 0) return null;
+
+  // Pick top nearest graph nodes as virtual approach candidates from arbitrary workerPos
+  const candidateEntries = [...nodes]
+    .sort((a, b) => euclidean(workerPos, a.coords) - euclidean(workerPos, b.coords))
+    .slice(0, Math.min(MAX_ENTRY_CANDIDATES, nodes.length));
 
   // Build undirected adjacency list
   const adj = new Map<string, Array<{ to: string; edge: MapEdge }>>();
@@ -103,7 +120,23 @@ export function computeRouteToCamp(
     distCost.set(n.id, Infinity);
     prev.set(n.id, null);
   }
-  distCost.set(startNode.id, 0);
+
+  for (const entry of candidateEntries) {
+    const entryDistKm = euclidean(workerPos, entry.coords) / 110;
+    const entryEval =
+      entryDistKm > 0
+        ? evaluateSegmentDanger(workerPos, entry.coords, hazards)
+        : { dangerLevel: 1, hazardsCrossed: [] };
+    const entryDangerMultiplier =
+      entryEval.dangerLevel >= 7
+        ? entryEval.dangerLevel * 2
+        : entryEval.dangerLevel;
+    const entryWeight =
+      dangerWeight === 0
+        ? entryDistKm * OFF_ROAD_ENTRY_MULTIPLIER
+        : entryDistKm * OFF_ROAD_ENTRY_MULTIPLIER * (1 + dangerWeight * entryDangerMultiplier);
+    distCost.set(entry.id, entryWeight);
+  }
 
   while (visited.size < nodes.length) {
     let current: string | null = null;
@@ -140,20 +173,34 @@ export function computeRouteToCamp(
     }
   }
 
-  // Reconstruct path
+  if ((distCost.get(targetNode.id) ?? Infinity) === Infinity) return null;
+
+  // Reconstruct path from optimal entry node to target camp
   const pathIds: string[] = [];
   let cursor: string | null = targetNode.id;
   while (cursor) {
     pathIds.unshift(cursor);
     cursor = prev.get(cursor) ?? null;
   }
-  if (pathIds[0] !== startNode.id) return null;
+  const startNode = nodeMap.get(pathIds[0]);
+  if (!startNode) return null;
 
-  // Calculate metrics along path
-  let totalDistanceKm = Number((euclidean(workerPos, startNode.coords) / 110).toFixed(2));
-  let weightedDangerSum = 0;
-  let maxDangerLevel = targetCamp.dangerLevel;
-  const hazardsCrossedSet = new Set<string>();
+  // Calculate metrics along approach segment + graph edges
+  const entryDistKm = euclidean(workerPos, startNode.coords) / 110;
+  const entryEval =
+    entryDistKm > 0
+      ? evaluateSegmentDanger(workerPos, startNode.coords, hazards)
+      : { dangerLevel: 1, hazardsCrossed: [] };
+
+  let totalDistanceKm = Number(entryDistKm.toFixed(2));
+  let weightedDangerSum = entryDistKm > 0 ? entryEval.dangerLevel * entryDistKm : 0;
+  let maxDangerLevel = Math.max(
+    targetCamp.dangerLevel,
+    entryDistKm > 0 ? entryEval.dangerLevel : 0
+  );
+  const hazardsCrossedSet = new Set<string>(
+    entryDistKm > 0 ? entryEval.hazardsCrossed : []
+  );
 
   for (let i = 0; i < pathIds.length - 1; i++) {
     const aId = pathIds[i];

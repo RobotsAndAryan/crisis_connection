@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   CheckIcon,
   ClapperboardIcon,
   CrisisMark,
   DownloadIcon,
+  RotateCcwIcon,
   SettingsIcon,
   UploadCloudIcon,
   XIcon,
@@ -35,6 +36,7 @@ interface TopCommandBarProps {
   onOpenDiagnostics: () => void;
   onToggleDemoGuide: () => void;
   demoGuideOpen: boolean;
+  onResetDemo: () => void;
 }
 
 export const TopCommandBar: React.FC<TopCommandBarProps> = ({
@@ -55,8 +57,32 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
   onOpenDiagnostics,
   onToggleDemoGuide,
   demoGuideOpen,
+  onResetDemo,
 }) => {
   const [alertIndex, setAlertIndex] = useState(0);
+  const [confirmReset, setConfirmReset] = useState(false);
+
+  useEffect(() => {
+    if (!confirmReset) return;
+    const timer = window.setTimeout(() => setConfirmReset(false), 4000);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setConfirmReset(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [confirmReset]);
+
+  const handleResetClick = () => {
+    if (confirmReset) {
+      setConfirmReset(false);
+      onResetDemo();
+    } else {
+      setConfirmReset(true);
+    }
+  };
   const isOffline = operatingMode === 'FIELD_OFFLINE';
   const unackAlerts = activeAlerts.filter((a) => !a.acknowledged);
   const sortedAlerts = [
@@ -108,6 +134,22 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
 
           {/* Mobile / Side Panel compact utility triggers aligned with brand */}
           <div className="flex items-center gap-1.5 sm:hidden">
+            <button
+              onClick={handleResetClick}
+              aria-label={confirmReset ? 'Confirm reset demo' : 'Reset demo'}
+              title={confirmReset ? 'Tap again to reset demo scenario' : 'Reset demo scenario'}
+              className={`flex h-9 items-center justify-center gap-1 rounded-lg border text-xs font-medium transition-colors duration-150 ease-instrument ${
+                confirmReset
+                  ? 'border-caution/60 bg-caution-dim px-2 text-ink-primary'
+                  : 'btn-secondary w-9 text-ink-secondary'
+              }`}
+            >
+              <RotateCcwIcon
+                size={15}
+                className={confirmReset ? 'text-caution' : 'text-ink-muted'}
+              />
+              {confirmReset && <span>Reset?</span>}
+            </button>
             <button
               onClick={onToggleDemoGuide}
               aria-expanded={demoGuideOpen}
@@ -268,6 +310,26 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
           >
             <ClapperboardIcon size={14} className="text-ink-muted" />
             <span>Demo guide</span>
+          </button>
+
+          {/* Reset Demo Trigger (sm+) */}
+          <button
+            onClick={handleResetClick}
+            aria-label={confirmReset ? 'Confirm reset demo' : 'Reset demo'}
+            title={confirmReset ? 'Click again to reset demo scenario' : 'Reset demo scenario'}
+            className={`hidden h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors duration-150 ease-instrument sm:flex ${
+              confirmReset
+                ? 'border-caution/60 bg-caution-dim text-ink-primary'
+                : 'btn-secondary text-ink-secondary'
+            }`}
+          >
+            <RotateCcwIcon
+              size={14}
+              className={confirmReset ? 'text-caution' : 'text-ink-muted'}
+            />
+            <span className={confirmReset ? '' : 'hidden xl:inline'}>
+              {confirmReset ? 'Confirm reset?' : 'Reset'}
+            </span>
           </button>
 
           {/* Diagnostics & Firebase Setup (sm+) */}

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertOctagonIcon,
   CrosshairIcon,
@@ -96,7 +96,10 @@ export const TacticalMapView: React.FC<TacticalMapViewProps> = ({
   const [minBeds, setMinBeds] = useState<number>(1);
   const [showMeshRings, setShowMeshRings] = useState<boolean>(true);
   const [dropHazardMode, setDropHazardMode] = useState<boolean>(false);
+  const [draggingWorker, setDraggingWorker] = useState<boolean>(false);
   const [confirmDestroyId, setConfirmDestroyId] = useState<string | null>(null);
+  const draggingWorkerRef = useRef<boolean>(false);
+  const lastPointerDownTsRef = useRef<number>(0);
   const [mapQuery, setMapQuery] = useState<string>('');
   const [mapAnswer, setMapAnswer] = useState<{
     text: string;
@@ -152,14 +155,66 @@ export const TacticalMapView: React.FC<TacticalMapViewProps> = ({
     []
   );
 
-  const handleSvgClick = (e: React.MouseEvent<SVGSVGElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const x = Math.round(((e.clientX - rect.left) / rect.width) * 1000);
-    const y = Math.round(((e.clientY - rect.top) / rect.height) * 580);
-    const clamped = {
-      x: Math.max(44, Math.min(956, x)),
-      y: Math.max(40, Math.min(540, y)),
+  const clientToMapCoords = (
+    svg: SVGSVGElement,
+    clientX: number,
+    clientY: number
+  ): Coordinates => {
+    const ctm = svg.getScreenCTM();
+    let rawX: number;
+    let rawY: number;
+    if (ctm) {
+      const pt = svg.createSVGPoint();
+      pt.x = clientX;
+      pt.y = clientY;
+      const transformed = pt.matrixTransform(ctm.inverse());
+      rawX = transformed.x;
+      rawY = transformed.y;
+    } else {
+      const rect = svg.getBoundingClientRect();
+      rawX = ((clientX - rect.left) / Math.max(1, rect.width)) * 1000;
+      rawY = ((clientY - rect.top) / Math.max(1, rect.height)) * 580;
+    }
+    return {
+      x: Math.round(Math.max(24, Math.min(976, rawX))),
+      y: Math.round(Math.max(24, Math.min(556, rawY))),
     };
+  };
+
+  const handleSvgPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if ((e.target as Element | null)?.closest?.('[role="button"]')) return;
+    lastPointerDownTsRef.current = Date.now();
+    const clamped = clientToMapCoords(e.currentTarget, e.clientX, e.clientY);
+    if (dropHazardMode) {
+      onAddHazardZone(clamped);
+      setDropHazardMode(false);
+      return;
+    }
+    draggingWorkerRef.current = true;
+    setDraggingWorker(true);
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    onMoveWorker(clamped);
+  };
+
+  const handleSvgPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (!draggingWorkerRef.current) return;
+    onMoveWorker(clientToMapCoords(e.currentTarget, e.clientX, e.clientY));
+  };
+
+  const handleSvgPointerEnd = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (!draggingWorkerRef.current) return;
+    draggingWorkerRef.current = false;
+    setDraggingWorker(false);
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  };
+
+  const handleSvgClick = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (Date.now() - lastPointerDownTsRef.current < 400) return;
+    if ((e.target as Element | null)?.closest?.('[role="button"]')) return;
+    const clamped = clientToMapCoords(e.currentTarget, e.clientX, e.clientY);
     if (dropHazardMode) {
       onAddHazardZone(clamped);
       setDropHazardMode(false);
@@ -264,7 +319,7 @@ export const TacticalMapView: React.FC<TacticalMapViewProps> = ({
 
               <span className="hidden items-center gap-1.5 text-ink-muted sm:inline-flex">
                 <CrosshairIcon size={13} />
-                <span>{dropHazardMode ? 'Placing hazard' : 'Click map to move unit'}</span>
+                <span>{dropHazardMode ? 'Placing hazard' : 'Click or drag map to move unit'}</span>
               </span>
             </div>
           </div>
@@ -357,10 +412,16 @@ export const TacticalMapView: React.FC<TacticalMapViewProps> = ({
           <div className="relative w-full bg-[#0e100f]">
             <svg
               viewBox="0 0 1000 580"
+              onPointerDown={handleSvgPointerDown}
+              onPointerMove={handleSvgPointerMove}
+              onPointerUp={handleSvgPointerEnd}
+              onPointerCancel={handleSvgPointerEnd}
               onClick={handleSvgClick}
               role="img"
               aria-label="Sector Meridian interactive tactical map"
-              className="aspect-[1000/580] w-full cursor-crosshair select-none lg:aspect-auto lg:h-[540px]"
+              className={`aspect-[1000/580] w-full touch-none select-none lg:aspect-auto lg:h-[540px] ${
+                draggingWorker ? 'cursor-grabbing' : 'cursor-crosshair'
+              }`}
             >
               <defs>
                 <pattern
@@ -738,6 +799,7 @@ export const TacticalMapView: React.FC<TacticalMapViewProps> = ({
                     role="button"
                     tabIndex={0}
                     aria-label={`${camp.name} (${camp.code}), ${camp.status === 'DESTROYED' ? 'Destroyed' : `${camp.availableBeds} open beds, safety ${camp.safetyLevel} out of 10`}`}
+                    onPointerDown={(e) => e.stopPropagation()}
                     onClick={(e) => {
                       e.stopPropagation();
                       setSelectedCampId(camp.id);

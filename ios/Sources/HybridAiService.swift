@@ -287,15 +287,17 @@ public final class HybridAiService: ObservableObject {
     public func askFieldAssistant(
         query: String,
         camps: [AidCampRecord],
-        offlineStrict: Bool
+        offlineStrict: Bool,
+        workerX: Double = 450,
+        workerY: Double = 265
     ) async -> HybridFieldResponse {
         let localStatus = inspectAppleIntelligenceAvailability()
         appleFoundationModelsReady = localStatus.available
         localAiStatusDetail = localStatus.detail
 
         let ranked = SafePathRouter.rankOperationalCamps(
-            workerX: 450,
-            workerY: 265,
+            workerX: workerX,
+            workerY: workerY,
             camps: camps,
             dangerWeight: dangerWeight
         )
@@ -667,6 +669,19 @@ public final class HybridAiService: ObservableObject {
         return restored
     }
 
+    nonisolated public static func buildingResetCamps(
+        currentCamps: [AidCampRecord],
+        seedCamps: [AidCampRecord] = CrisisSeedData.initialCamps
+    ) -> [AidCampRecord] {
+        let currentById = Dictionary(uniqueKeysWithValues: currentCamps.map { ($0.id, $0) })
+        return seedCamps.map { seed in
+            var reset = seed
+            let existingVersion = currentById[seed.id]?.version ?? seed.version
+            reset.version = max(existingVersion, seed.version) + 1
+            return reset
+        }
+    }
+
     nonisolated public static func makeDestroyAlertId() -> String {
         "alert-ios-\(Int64(Date().timeIntervalSince1970 * 1000))-\(UUID().uuidString.prefix(6).lowercased())"
     }
@@ -874,6 +889,48 @@ public final class HybridAiService: ObservableObject {
             let errorMessage = error?.localizedDescription
             Task { @MainActor [weak self] in
                 self?.handleWriteResult(errorMessage: errorMessage, operation: "Bridge BLE update")
+            }
+        }
+    }
+
+    /// Writes reset demo aid camps to Firestore with `merge: true` and cancels any pending local destroy alerts.
+    public func resetDemoInCloud(_ resetCamps: [AidCampRecord]) async {
+        var sequencesById: [String: Int] = [:]
+        for camp in resetCamps {
+            sequencesById[camp.id] = nextCampWriteSequence(for: camp.id)
+        }
+        let pendingAlertIds = Array(lastDestroyedAlertIdByCamp.values)
+        for alertId in pendingAlertIds {
+            cancelledDestroyAlertIds.insert(alertId)
+        }
+        lastDestroyedAlertIdByCamp.removeAll()
+
+        guard await ensureAuthenticated() else { return }
+
+        let firestore = Firestore.firestore()
+        let nowIso = Self.isoTimestamp()
+
+        for camp in resetCamps {
+            guard campWriteSequenceByCamp[camp.id] == sequencesById[camp.id] else { continue }
+            let payload = Self.campDocumentDictionary(
+                camp,
+                nowIso: nowIso,
+                updatedBy: "iOS Field Unit (Reset)"
+            )
+            firestore.collection("aidCamps").document(camp.id).setData(payload, merge: true) { [weak self] error in
+                let errorMessage = error?.localizedDescription
+                Task { @MainActor [weak self] in
+                    self?.handleWriteResult(errorMessage: errorMessage, operation: "Reset demo")
+                }
+            }
+        }
+
+        for alertId in pendingAlertIds {
+            firestore.collection("emergencyAlerts").document(alertId).delete { [weak self] error in
+                let errorMessage = error?.localizedDescription
+                Task { @MainActor [weak self] in
+                    self?.handleWriteResult(errorMessage: errorMessage, operation: "Clear alert")
+                }
             }
         }
     }

@@ -66,6 +66,10 @@ public struct SectorHazardZone: Identifiable, Equatable, Hashable, Sendable {
 public enum SectorMeridianMapData {
     public static let mapWidth: Double = 1000.0
     public static let mapHeight: Double = 580.0
+    public static let minWorkerX: Double = 24.0
+    public static let maxWorkerX: Double = 976.0
+    public static let minWorkerY: Double = 24.0
+    public static let maxWorkerY: Double = 556.0
     public static let workerNodeId: String = "j-center"
     public static let workerPoint: SectorMapPoint = SectorMapPoint(x: 450.0, y: 265.0)
 
@@ -147,13 +151,42 @@ public enum SectorMeridianMapData {
         )
     }
 
-    /// Computes safest road-corridor node IDs from the worker node to `targetCampId`,
+    public static func clampedWorkerPoint(x: Double, y: Double) -> SectorMapPoint {
+        SectorMapPoint(
+            x: min(maxWorkerX, max(minWorkerX, x)),
+            y: min(maxWorkerY, max(minWorkerY, y))
+        )
+    }
+
+    public static func mapPoint(from location: CGPoint, width: CGFloat, height: CGFloat) -> SectorMapPoint {
+        guard width > 0, height > 0 else { return workerPoint }
+        let rawX: Double = (Double(location.x) / Double(width)) * mapWidth
+        let rawY: Double = (Double(location.y) / Double(height)) * mapHeight
+        return clampedWorkerPoint(x: rawX, y: rawY)
+    }
+
+    /// Computes safest road-corridor node IDs from the default worker position to `targetCampId`,
     /// mirroring `src/services/pathfinding.ts` (`distance * (1 + dangerWeight * dangerMultiplier)`).
     public static func safestCorridorNodeIds(
         toCampId targetCampId: String,
         dangerWeight: Double = 0.45
     ) -> [String] {
-        guard nodesById[workerNodeId] != nil, nodesById[targetCampId] != nil else {
+        safestCorridorNodeIds(
+            fromX: workerPoint.x,
+            fromY: workerPoint.y,
+            toCampId: targetCampId,
+            dangerWeight: dangerWeight
+        )
+    }
+
+    /// Computes safest road-corridor node IDs starting from the optimal road entry node for `(fromX, fromY)`.
+    public static func safestCorridorNodeIds(
+        fromX: Double,
+        fromY: Double,
+        toCampId targetCampId: String,
+        dangerWeight: Double = 0.45
+    ) -> [String] {
+        guard nodesById[targetCampId] != nil else {
             return []
         }
 
@@ -166,13 +199,15 @@ public enum SectorMeridianMapData {
             adjacency[edge.to, default: []].append((edge.from, edge))
         }
 
-        var costByNode: [String: Double] = [:]
-        var previousByNode: [String: String] = [:]
+        // Run Dijkstra once backwards from targetCampId on the undirected graph so every candidate
+        // road entry node has its exact weighted Dijkstra cost to targetCampId.
+        var costToTarget: [String: Double] = [:]
+        var nextTowardTarget: [String: String] = [:]
         var visited: Set<String> = []
         for node in roadNodes {
-            costByNode[node.id] = Double.infinity
+            costToTarget[node.id] = Double.infinity
         }
-        costByNode[workerNodeId] = 0.0
+        costToTarget[targetCampId] = 0.0
 
         let effectiveWeight: Double = max(0.25, dangerWeight)
 
@@ -180,14 +215,14 @@ public enum SectorMeridianMapData {
             var currentId: String?
             var lowestCost: Double = Double.infinity
             for node in roadNodes {
-                let candidateCost: Double = costByNode[node.id] ?? Double.infinity
+                let candidateCost: Double = costToTarget[node.id] ?? Double.infinity
                 if !visited.contains(node.id) && candidateCost < lowestCost {
                     lowestCost = candidateCost
                     currentId = node.id
                 }
             }
 
-            guard let activeId = currentId, activeId != targetCampId else {
+            guard let activeId = currentId, lowestCost.isFinite else {
                 break
             }
             visited.insert(activeId)
@@ -208,44 +243,86 @@ public enum SectorMeridianMapData {
                 let edgeWeight: Double = edge.distanceKm * (1.0 + effectiveWeight * dangerMultiplier)
                 let candidate: Double = lowestCost + edgeWeight
 
-                if candidate < (costByNode[nextId] ?? Double.infinity) {
-                    costByNode[nextId] = candidate
-                    previousByNode[nextId] = activeId
+                if candidate < (costToTarget[nextId] ?? Double.infinity) {
+                    costToTarget[nextId] = candidate
+                    nextTowardTarget[nextId] = activeId
                 }
             }
         }
 
-        var pathIds: [String] = []
-        var cursor: String? = targetCampId
-        while let nodeId = cursor {
-            pathIds.insert(nodeId, at: 0)
-            cursor = previousByNode[nodeId]
+        // Pick the road entry node minimizing off-road approach cost (hazard-aware) + Dijkstra cost to target.
+        let startPoint = SectorMapPoint(x: fromX, y: fromY)
+        var bestEntryId: String?
+        var bestTotalCost: Double = Double.infinity
+        for node in roadNodes {
+            guard let roadCost = costToTarget[node.id], roadCost.isFinite else { continue }
+            let approachKm: Double = hypot(node.point.x - fromX, node.point.y - fromY) / 110.0
+            let approachDanger: Int = edgeDangerLevel(from: startPoint, to: node.point, condition: .clear)
+            let approachDangerMultiplier: Double = approachDanger >= 7
+                ? Double(approachDanger * 2)
+                : Double(approachDanger)
+            let approachCost: Double = approachKm * 1.8 * (1.0 + effectiveWeight * approachDangerMultiplier)
+            let totalCost: Double = approachCost + roadCost
+            if totalCost < bestTotalCost {
+                bestTotalCost = totalCost
+                bestEntryId = node.id
+            }
         }
 
-        guard pathIds.first == workerNodeId else {
+        guard let entryId = bestEntryId else {
+            return []
+        }
+
+        var pathIds: [String] = []
+        var cursor: String? = entryId
+        var guardCount: Int = 0
+        while let nodeId = cursor, guardCount <= roadNodes.count {
+            pathIds.append(nodeId)
+            if nodeId == targetCampId {
+                break
+            }
+            cursor = nextTowardTarget[nodeId]
+            guardCount += 1
+        }
+
+        guard pathIds.last == targetCampId else {
             return []
         }
         return pathIds
     }
 
-    /// Returns ordered map coordinates from the worker position along the safest road corridor to `camp`.
+    /// Returns ordered map coordinates from `(fromX, fromY)` via the optimal road entry node to `camp`.
     public static func safestCorridorPoints(
+        fromX: Double = workerPoint.x,
+        fromY: Double = workerPoint.y,
         to camp: AidCampRecord,
         dangerWeight: Double = 0.45
     ) -> [SectorMapPoint] {
+        let startPoint = SectorMapPoint(x: fromX, y: fromY)
+        let endPoint = SectorMapPoint(x: camp.x, y: camp.y)
         let nodeIds: [String] = safestCorridorNodeIds(
+            fromX: fromX,
+            fromY: fromY,
             toCampId: camp.id,
             dangerWeight: dangerWeight
         )
-        let points: [SectorMapPoint] = nodeIds.compactMap { (id: String) -> SectorMapPoint? in
+        var points: [SectorMapPoint] = nodeIds.compactMap { (id: String) -> SectorMapPoint? in
             nodesById[id]?.point
         }
-        if points.count >= 2 {
-            var adjusted: [SectorMapPoint] = points
-            adjusted[adjusted.count - 1] = SectorMapPoint(x: camp.x, y: camp.y)
-            return adjusted
+        guard !points.isEmpty else {
+            return [startPoint, endPoint]
         }
-        return [workerPoint, SectorMapPoint(x: camp.x, y: camp.y)]
+
+        points[points.count - 1] = endPoint
+        if hypot(points[0].x - startPoint.x, points[0].y - startPoint.y) <= 1.0 {
+            points[0] = startPoint
+        } else {
+            points.insert(startPoint, at: 0)
+        }
+        if points.count == 1 {
+            points.append(endPoint)
+        }
+        return points
     }
 
     private static func edgeDangerLevel(
@@ -292,24 +369,30 @@ public enum SectorMeridianMapData {
     }
 }
 
-/// Compact, tappable Sector Meridian tactical mini-map for iOS 18+ and macOS 15+.
+/// Compact, interactive Sector Meridian tactical mini-map for iOS 18+ and macOS 15+.
 public struct SectorMiniMapView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     public let camps: [AidCampRecord]
     public let optimalRoute: RankedCampRoute?
     @Binding public var selectedCampId: String
+    @Binding public var workerX: Double
+    @Binding public var workerY: Double
     public let dangerWeight: Double
 
     public init(
         camps: [AidCampRecord],
         optimalRoute: RankedCampRoute?,
         selectedCampId: Binding<String>,
+        workerX: Binding<Double> = .constant(SectorMeridianMapData.workerPoint.x),
+        workerY: Binding<Double> = .constant(SectorMeridianMapData.workerPoint.y),
         dangerWeight: Double = 0.45
     ) {
         self.camps = camps
         self.optimalRoute = optimalRoute
         self._selectedCampId = selectedCampId
+        self._workerX = workerX
+        self._workerY = workerY
         self.dangerWeight = dangerWeight
     }
 
@@ -322,8 +405,14 @@ public struct SectorMiniMapView: View {
         let hairlineColor: Color = CrisisPalette.hairline(colorScheme)
         let isDark: Bool = colorScheme == .dark
 
+        let workerPoint: SectorMapPoint = SectorMeridianMapData.clampedWorkerPoint(
+            x: workerX,
+            y: workerY
+        )
         let routePoints: [SectorMapPoint] = optimalRoute.map { (route: RankedCampRoute) -> [SectorMapPoint] in
             SectorMeridianMapData.safestCorridorPoints(
+                fromX: workerPoint.x,
+                fromY: workerPoint.y,
                 to: route.camp,
                 dangerWeight: dangerWeight
             )
@@ -334,7 +423,7 @@ public struct SectorMiniMapView: View {
                 Text("Sector Meridian")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.primary)
-                Text("Tap camp")
+                Text("Drag map · tap camp")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -359,6 +448,7 @@ public struct SectorMiniMapView: View {
                             context: &context,
                             size: size,
                             isDark: isDark,
+                            workerPoint: workerPoint,
                             routePoints: routePoints,
                             safeColor: safeColor,
                             cautionColor: cautionColor,
@@ -367,6 +457,20 @@ public struct SectorMiniMapView: View {
                             recessedColor: recessedColor
                         )
                     }
+                    .contentShape(Rectangle())
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                            .onChanged { value in
+                                guard mapWidth > 0, mapHeight > 0 else { return }
+                                let mapped = SectorMeridianMapData.mapPoint(
+                                    from: value.location,
+                                    width: mapWidth,
+                                    height: mapHeight
+                                )
+                                workerX = mapped.x
+                                workerY = mapped.y
+                            }
+                    )
                     .accessibilityHidden(true)
 
                     if mapWidth > 0 && mapHeight > 0 {
@@ -409,6 +513,7 @@ public struct SectorMiniMapView: View {
         context: inout GraphicsContext,
         size: CGSize,
         isDark: Bool,
+        workerPoint: SectorMapPoint,
         routePoints: [SectorMapPoint],
         safeColor: Color,
         cautionColor: Color,
@@ -498,11 +603,11 @@ public struct SectorMiniMapView: View {
             }
         }
 
-        // Subtle road junction dots (excluding camp stations and worker node)
+        // Subtle road junction dots (excluding camp stations)
         let junctionColor: Color = isDark
             ? Color.white.opacity(0.26)
             : Color.black.opacity(0.26)
-        for node in SectorMeridianMapData.roadNodes where node.campId == nil && node.id != SectorMeridianMapData.workerNodeId {
+        for node in SectorMeridianMapData.roadNodes where node.campId == nil {
             let pt: CGPoint = SectorMeridianMapData.scaledPoint(
                 x: node.point.x,
                 y: node.point.y,
@@ -591,10 +696,10 @@ public struct SectorMiniMapView: View {
             }
         }
 
-        // Worker position marker at (450, 265)
+        // Live worker position marker (draggable YOU pin)
         let workerCenter: CGPoint = SectorMeridianMapData.scaledPoint(
-            x: SectorMeridianMapData.workerPoint.x,
-            y: SectorMeridianMapData.workerPoint.y,
+            x: workerPoint.x,
+            y: workerPoint.y,
             width: width,
             height: height
         )
@@ -604,6 +709,12 @@ public struct SectorMiniMapView: View {
         context.stroke(Path(ellipseIn: haloRect), with: .color(accentColor.opacity(0.60)), lineWidth: 1.0)
         context.fill(Path(ellipseIn: dotRect), with: .color(accentColor))
         context.stroke(Path(ellipseIn: dotRect), with: .color(recessedColor), lineWidth: 1.25)
+
+        let labelY: CGFloat = workerPoint.y > 515.0 ? (workerCenter.y - 15.0) : (workerCenter.y + 15.0)
+        let youText: Text = Text("YOU")
+            .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+            .foregroundStyle(accentColor)
+        context.draw(youText, at: CGPoint(x: workerCenter.x, y: labelY), anchor: .center)
     }
 
     @ViewBuilder

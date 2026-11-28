@@ -1,5 +1,5 @@
 /*
- * Design Direction (Crisis Connection — Matte Graphite Field Instrument)
+ * Design Direction (Crisis Connection: Matte Graphite Field Instrument)
  * - Mode: Operate (humanitarian dispatch, field triage, peer mesh sync, and cloud reconciliation).
  * - Character: Taut, legible, field-rugged.
  * - World: Topographic SAR field maps, handheld emergency radios, and medical dispatch boards (matte mineral graphite ramp, IBM Plex Sans + Mono, off-white primary actions, single radio-steel accent).
@@ -10,6 +10,7 @@ import {
   deleteAlertFromFirestore,
   mergeById,
   pushCampToFirestore,
+  resetDemoInFirestore,
   saveHazardToFirestore,
   subscribeToFirestoreHazards,
   updateAlertInFirestore,
@@ -101,6 +102,8 @@ interface ToastState {
   onAction?: () => void;
 }
 
+const INITIAL_WORKER_POS: Coordinates = { x: 450, y: 265 };
+
 const INITIAL_MESSAGES: ChatMessage[] = [
   {
     id: 'welcome-msg',
@@ -148,7 +151,7 @@ export function App() {
   );
   const [snapshot, setSnapshot] = useState<FieldPackSnapshot | null>(cached.snapshot ?? null);
 
-  const [workerPos, setWorkerPos] = useState<Coordinates>({ x: 450, y: 265 });
+  const [workerPos, setWorkerPos] = useState<Coordinates>(INITIAL_WORKER_POS);
   const [dangerWeight, setDangerWeight] = useState<number>(0.45);
   const [defaultReportCampId, setDefaultReportCampId] = useState<string>('camp-east');
 
@@ -550,6 +553,28 @@ export function App() {
           ? prev.map((p) => (p.id === packet.senderId ? livePeer : p))
           : [livePeer, ...prev];
       });
+
+      if (packet.resetDemo && packet.camps && packet.camps.length > 0) {
+        clearLocalDatabase();
+        for (const c of packet.camps) {
+          lastBleFingerprintByCampRef.current.set(c.id, campBleFingerprint(c));
+          if (!packet.viaBle) {
+            void bleBridgeRef.current?.broadcastCamp(c, { undoOverride: true });
+          }
+        }
+        setCamps(packet.camps);
+        setHazards(INITIAL_HAZARD_ZONES);
+        setReports(INITIAL_FIELD_REPORTS);
+        setAlerts(INITIAL_ALERTS);
+        setUncertaintyLogs(INITIAL_UNCERTAINTY_LOGS);
+        setWorkerPos(INITIAL_WORKER_POS);
+        setSnapshot(null);
+        setCctvReadings([]);
+        setLastResolution(null);
+        setLastForecast(null);
+        showToast(`Demo reset synced from ${packet.senderCallsign}`);
+        return;
+      }
 
       if (packet.camps && packet.camps.length > 0) {
         const prevById = new Map(campsRef.current.map((c) => [c.id, c]));
@@ -1263,33 +1288,50 @@ export function App() {
 
   const handleResetDemo = () => {
     clearLocalDatabase();
-    setCamps(INITIAL_AID_CAMPS);
+    const existingById = new Map(campsRef.current.map((c) => [c.id, c]));
+    const now = new Date().toISOString();
+    const resetCamps: AidCamp[] = INITIAL_AID_CAMPS.map((initial) => {
+      const existing = existingById.get(initial.id);
+      const nextVersion = Math.max(existing?.version ?? 0, initial.version) + 1;
+      return {
+        ...initial,
+        version: nextVersion,
+        lastUpdated: now,
+        lastUpdatedBy: `${deviceCallsign} (Reset)`,
+      };
+    });
+
+    setCamps(resetCamps);
     setHazards(INITIAL_HAZARD_ZONES);
     setReports(INITIAL_FIELD_REPORTS);
     setAlerts(INITIAL_ALERTS);
     setUncertaintyLogs(INITIAL_UNCERTAINTY_LOGS);
+    setWorkerPos(INITIAL_WORKER_POS);
     setSnapshot(null);
     setCctvReadings([]);
     setLastResolution(null);
     setLastForecast(null);
     setMessages(INITIAL_MESSAGES);
-    if (operatingMode === 'BASE_CAMP_ONLINE') {
-      syncStateToFirestore({
-        camps: INITIAL_AID_CAMPS,
-        alerts: INITIAL_ALERTS,
-        uncertaintyLogs: INITIAL_UNCERTAINTY_LOGS,
-      });
+
+    for (const c of resetCamps) {
+      broadcastCampOverBle(c, { undoOverride: true });
     }
-    const resetCamps = INITIAL_AID_CAMPS.map((c) => ({ ...c, version: c.version + 5 }));
     transceiverRef.current?.broadcast({
       type: 'MESH_GOSSIP_SYNC',
       cycleSec: adaptiveCycle.cycleSec,
       camps: resetCamps,
+      resetDemo: true,
     });
-    for (const c of resetCamps) {
-      broadcastCampOverBle(c, { undoOverride: true });
+    if (operatingMode === 'BASE_CAMP_ONLINE') {
+      void resetDemoInFirestore({
+        camps: resetCamps,
+        hazards: INITIAL_HAZARD_ZONES,
+        alerts: INITIAL_ALERTS,
+        reports: INITIAL_FIELD_REPORTS,
+        uncertaintyLogs: INITIAL_UNCERTAINTY_LOGS,
+      });
     }
-    showToast('Demo scenario reset across local cache and cloud');
+    showToast('Demo scenario reset across local cache, mesh, and cloud');
   };
 
   const unsyncedCount = reports.filter((r) => !r.resolved).length;
@@ -1316,6 +1358,8 @@ export function App() {
           camps={camps}
           hazards={hazards}
           workerPos={workerPos}
+          onMoveWorker={setWorkerPos}
+          onResetDemo={handleResetDemo}
           dangerWeight={dangerWeight}
           protocols={INITIAL_PROTOCOLS}
           messages={messages}
@@ -1396,6 +1440,7 @@ export function App() {
         onOpenDiagnostics={() => setDiagnosticsOpen(true)}
         onToggleDemoGuide={() => setDemoGuideOpen((v) => !v)}
         demoGuideOpen={demoGuideOpen}
+        onResetDemo={handleResetDemo}
       />
 
       <main className="mx-auto w-full max-w-[1600px] flex-1 px-4 py-4 lg:px-6">

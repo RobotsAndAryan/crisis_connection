@@ -30,7 +30,7 @@ import {
   resolveConflictsCloud,
 } from '../hybridAI';
 
-describe('Crisis Connection — Safest & Shortest Pathfinding (distance × danger)', () => {
+describe('Crisis Connection: Safest & Shortest Pathfinding (distance × danger)', () => {
   it('routes around Collapsed Hwy-4 Overpass when heading to Camp East', () => {
     const campEast = INITIAL_AID_CAMPS.find((c) => c.id === 'camp-east')!;
     const workerPos = { x: 450, y: 265 };
@@ -78,9 +78,53 @@ describe('Crisis Connection — Safest & Shortest Pathfinding (distance × dange
     expect(after.nodeIds).not.toEqual(before.nodeIds);
     expect(after.hazardsCrossed).not.toContain('Fresh Aftershock Landslide');
   });
+
+  it('dynamically reroutes from moved arbitrary workerPos coordinates without locking to j-center', () => {
+    // Move near Highland Ridge Shelter (camp-west at 255, 455)
+    const westPos = { x: 200, y: 470 };
+    const westRes = findBestCampRoutes(westPos, INITIAL_AID_CAMPS, INITIAL_HAZARD_ZONES, 0.45, 1);
+    expect(westRes.safestOptimalRoute).not.toBeNull();
+    expect(westRes.safestOptimalRoute?.campId).toBe('camp-west');
+    expect(westRes.safestOptimalRoute?.points[0]).toEqual(westPos);
+    expect(westRes.safestOptimalRoute?.nodeIds[0]).not.toBe('j-center');
+
+    // Move near Meridian Central Base Camp (camp-hq at 140, 120)
+    const hqPos = { x: 110, y: 145 };
+    const hqRes = findBestCampRoutes(hqPos, INITIAL_AID_CAMPS, INITIAL_HAZARD_ZONES, 0.45, 1);
+    expect(hqRes.safestOptimalRoute).not.toBeNull();
+    expect(hqRes.safestOptimalRoute?.campId).toBe('camp-hq');
+    expect(hqRes.safestOptimalRoute?.points[0]).toEqual(hqPos);
+    expect(hqRes.safestOptimalRoute?.nodeIds[0]).not.toBe('j-center');
+
+    // Move east of the Collapsed Overpass near Harbor Bridge (camp-east at 830, 265)
+    const eastPos = { x: 880, y: 245 };
+    const eastRes = findBestCampRoutes(eastPos, INITIAL_AID_CAMPS, INITIAL_HAZARD_ZONES, 0.45, 1);
+    expect(eastRes.safestOptimalRoute).not.toBeNull();
+    expect(eastRes.safestOptimalRoute?.campId).toBe('camp-east');
+    expect(eastRes.safestOptimalRoute?.points[0]).toEqual(eastPos);
+    expect(eastRes.safestOptimalRoute?.hazardsCrossed).toEqual([]);
+
+    // Move just outside Collapsed Overpass (650, 265, r=78) at (560, 265):
+    // closer in Euclidean distance to hazardous j-east-direct (90px) than j-center (110px),
+    // so safe routing must pick a hazard-free entry node instead of walking into the collapse zone
+    const nearHazardPos = { x: 560, y: 265 };
+    const safeAvoidRes = findBestCampRoutes(
+      nearHazardPos,
+      INITIAL_AID_CAMPS,
+      INITIAL_HAZARD_ZONES,
+      0.45,
+      1
+    );
+    expect(safeAvoidRes.safestOptimalRoute).not.toBeNull();
+    expect(safeAvoidRes.safestOptimalRoute?.points[0]).toEqual(nearHazardPos);
+    expect(safeAvoidRes.safestOptimalRoute?.nodeIds[0]).not.toBe('j-east-direct');
+    expect(safeAvoidRes.safestOptimalRoute?.hazardsCrossed).not.toContain(
+      'Collapsed Hwy-4 Overpass'
+    );
+  });
 });
 
-describe('Crisis Connection — Adaptive X-Cycle Local Mesh Sync', () => {
+describe('Crisis Connection: Adaptive X-Cycle Local Mesh Sync', () => {
   it('switches to 4s EMERGENCY_BURST when a critical emergency or destroyed camp exists', () => {
     const cycle = computeAdaptiveMeshCycle({
       baseCycleSec: 15,
@@ -137,7 +181,7 @@ describe('Crisis Connection — Adaptive X-Cycle Local Mesh Sync', () => {
   });
 });
 
-describe('Crisis Connection — Conflict Resolution & Pattern Forecasting', () => {
+describe('Crisis Connection: Conflict Resolution & Pattern Forecasting', () => {
   it('reconciles conflicting field reports + CCTV bed counts and logs residual uncertainty', async () => {
     const res = await resolveConflictsCloud({
       camps: INITIAL_AID_CAMPS,

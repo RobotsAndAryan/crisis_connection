@@ -441,4 +441,146 @@ final class SafePathRouterTests: XCTestCase {
         XCTAssertFalse(southIds.contains("j-canal"))
         XCTAssertFalse(southIds.contains("j-south-east"))
     }
+
+    func testFreeMoveWorkerRoutingFromArbitraryCoordinatesAvoidsHazards() throws {
+        let camps = CrisisSeedData.initialCamps
+        let westCamp = try XCTUnwrap(camps.first { $0.id == "camp-west" })
+        let northCamp = try XCTUnwrap(camps.first { $0.id == "camp-north" })
+        let eastCamp = try XCTUnwrap(camps.first { $0.id == "camp-east" })
+        let southCamp = try XCTUnwrap(camps.first { $0.id == "camp-south" })
+
+        // Coordinate clamping and inverse view-to-map projection stay inside [24...976, 24...556]
+        let clampedMin = SectorMeridianMapData.mapPoint(
+            from: CGPoint(x: -40.0, y: -20.0),
+            width: 500.0,
+            height: 290.0
+        )
+        XCTAssertEqual(clampedMin, SectorMapPoint(x: 24.0, y: 24.0))
+
+        let clampedMax = SectorMeridianMapData.mapPoint(
+            from: CGPoint(x: 600.0, y: 400.0),
+            width: 500.0,
+            height: 290.0
+        )
+        XCTAssertEqual(clampedMax, SectorMapPoint(x: 976.0, y: 556.0))
+
+        // Near West (220, 440): Highland Ridge (camp-west) is optimal and path starts at exact worker coords
+        let westRanked = SafePathRouter.rankOperationalCamps(workerX: 220, workerY: 440, camps: camps)
+        XCTAssertEqual(westRanked.first?.camp.id, "camp-west")
+
+        let westPoints = SectorMeridianMapData.safestCorridorPoints(
+            fromX: 220,
+            fromY: 440,
+            to: westCamp,
+            dangerWeight: 0.45
+        )
+        XCTAssertEqual(westPoints.first, SectorMapPoint(x: 220, y: 440))
+        XCTAssertEqual(westPoints.last, SectorMapPoint(x: westCamp.x, y: westCamp.y))
+
+        // Routing from West (220, 440) across the sector to camp-east avoids all 3 hazard nodes
+        let westToEastIds = SectorMeridianMapData.safestCorridorNodeIds(
+            fromX: 220,
+            fromY: 440,
+            toCampId: "camp-east",
+            dangerWeight: 0.45
+        )
+        XCTAssertEqual(westToEastIds.last, "camp-east")
+        XCTAssertFalse(westToEastIds.contains("j-east-direct"))
+        XCTAssertFalse(westToEastIds.contains("j-canal"))
+        XCTAssertFalse(westToEastIds.contains("j-south-east"))
+
+        // Near NE (780, 140): Harbor Bridge (camp-east) is optimal on the clear east side of haz-1
+        let neRanked = SafePathRouter.rankOperationalCamps(workerX: 780, workerY: 140, camps: camps)
+        XCTAssertEqual(neRanked.first?.camp.id, "camp-east")
+
+        // When camp-east is destroyed, worker at NE (780, 140) reroutes to St. Jude (camp-north) via North Bypass
+        let withoutEast = camps.map { camp -> AidCampRecord in
+            guard camp.id == "camp-east" else { return camp }
+            return HybridAiService.applyingDestroyedState(to: camp)
+        }
+        let neFallbackRanked = SafePathRouter.rankOperationalCamps(workerX: 780, workerY: 140, camps: withoutEast)
+        XCTAssertEqual(neFallbackRanked.first?.camp.id, "camp-north")
+
+        let neToNorthIds = SectorMeridianMapData.safestCorridorNodeIds(
+            fromX: 780,
+            fromY: 140,
+            toCampId: "camp-north",
+            dangerWeight: 0.45
+        )
+        XCTAssertEqual(neToNorthIds, ["j-north-east", "camp-north"])
+
+        let neToNorthPoints = SectorMeridianMapData.safestCorridorPoints(
+            fromX: 780,
+            fromY: 140,
+            to: northCamp,
+            dangerWeight: 0.45
+        )
+        XCTAssertEqual(neToNorthPoints.first, SectorMapPoint(x: 780, y: 140))
+        XCTAssertEqual(neToNorthPoints.last, SectorMapPoint(x: northCamp.x, y: northCamp.y))
+        XCTAssertEqual(neToNorthPoints.count, 3)
+
+        // Routing from NE (780, 140) to Valley Clinic (camp-south) must detour around overpass, flood, and gas leak
+        let neToSouthIds = SectorMeridianMapData.safestCorridorNodeIds(
+            fromX: 780,
+            fromY: 140,
+            toCampId: "camp-south",
+            dangerWeight: 0.45
+        )
+        XCTAssertEqual(neToSouthIds.first, "j-north-east")
+        XCTAssertEqual(neToSouthIds.last, "camp-south")
+        XCTAssertFalse(neToSouthIds.contains("j-east-direct"))
+        XCTAssertFalse(neToSouthIds.contains("j-canal"))
+        XCTAssertFalse(neToSouthIds.contains("j-south-east"))
+
+        let neToSouthPoints = SectorMeridianMapData.safestCorridorPoints(
+            fromX: 780,
+            fromY: 140,
+            to: southCamp,
+            dangerWeight: 0.45
+        )
+        XCTAssertEqual(neToSouthPoints.first, SectorMapPoint(x: 780, y: 140))
+        XCTAssertEqual(neToSouthPoints.last, SectorMapPoint(x: southCamp.x, y: southCamp.y))
+
+        let neToEastPoints = SectorMeridianMapData.safestCorridorPoints(
+            fromX: 780,
+            fromY: 140,
+            to: eastCamp,
+            dangerWeight: 0.45
+        )
+        XCTAssertEqual(neToEastPoints.first, SectorMapPoint(x: 780, y: 140))
+        XCTAssertEqual(neToEastPoints.last, SectorMapPoint(x: eastCamp.x, y: eastCamp.y))
+    }
+
+    func testBuildingResetCampsRestoresSeedValuesAndBumpsVersions() throws {
+        let mutated = CrisisSeedData.initialCamps.map { camp -> AidCampRecord in
+            if camp.id == "camp-east" {
+                return HybridAiService.applyingDestroyedState(to: camp)
+            }
+            if camp.id == "camp-hq" {
+                var bumped = camp
+                bumped.availableBeds = 4
+                bumped.status = "OVERCROWDED"
+                bumped.version = 30
+                return bumped
+            }
+            return camp
+        }
+
+        let reset = HybridAiService.buildingResetCamps(currentCamps: mutated)
+        XCTAssertEqual(reset.count, CrisisSeedData.initialCamps.count)
+
+        let seedEast = try XCTUnwrap(CrisisSeedData.initialCamps.first { $0.id == "camp-east" })
+        let mutatedEast = try XCTUnwrap(mutated.first { $0.id == "camp-east" })
+        let resetEast = try XCTUnwrap(reset.first { $0.id == "camp-east" })
+        XCTAssertEqual(resetEast.status, seedEast.status)
+        XCTAssertEqual(resetEast.availableBeds, seedEast.availableBeds)
+        XCTAssertEqual(resetEast.safetyLevel, seedEast.safetyLevel)
+        XCTAssertEqual(resetEast.version, max(mutatedEast.version, seedEast.version) + 1)
+
+        let seedHq = try XCTUnwrap(CrisisSeedData.initialCamps.first { $0.id == "camp-hq" })
+        let resetHq = try XCTUnwrap(reset.first { $0.id == "camp-hq" })
+        XCTAssertEqual(resetHq.status, seedHq.status)
+        XCTAssertEqual(resetHq.availableBeds, seedHq.availableBeds)
+        XCTAssertEqual(resetHq.version, 31)
+    }
 }

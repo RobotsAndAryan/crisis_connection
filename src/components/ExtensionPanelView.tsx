@@ -11,6 +11,7 @@ import {
   ImageIcon,
   MicIcon,
   MicOffIcon,
+  RotateCcwIcon,
   SendIcon,
   SettingsIcon,
   XIcon,
@@ -45,6 +46,8 @@ interface ExtensionPanelViewProps {
   camps: AidCamp[];
   hazards: HazardZone[];
   workerPos: Coordinates;
+  onMoveWorker: (pos: Coordinates) => void;
+  onResetDemo: () => void;
   dangerWeight: number;
   protocols: EmergencyProtocol[];
   messages: ChatMessage[];
@@ -135,6 +138,8 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
   camps,
   hazards,
   workerPos,
+  onMoveWorker,
+  onResetDemo,
   dangerWeight,
   protocols,
   messages,
@@ -165,11 +170,93 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
   const [updateStatus, setUpdateStatus] = useState<CampStatus>('ACTIVE');
   const [updateNote, setUpdateNote] = useState<string>('');
   const [editingCampId, setEditingCampId] = useState<string | null>(null);
+  const [confirmReset, setConfirmReset] = useState<boolean>(false);
+  const [draggingWorker, setDraggingWorker] = useState<boolean>(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const transcriptEndRef = useRef<HTMLDivElement>(null);
   const campRowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const draggingWorkerRef = useRef<boolean>(false);
+  const lastPointerDownTsRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!confirmReset) return;
+    const timer = window.setTimeout(() => setConfirmReset(false), 4000);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setConfirmReset(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [confirmReset]);
+
+  const handleResetClick = () => {
+    if (confirmReset) {
+      setConfirmReset(false);
+      onResetDemo();
+    } else {
+      setConfirmReset(true);
+    }
+  };
+
+  const clientToMiniMapCoords = (
+    svg: SVGSVGElement,
+    clientX: number,
+    clientY: number
+  ): Coordinates => {
+    const ctm = svg.getScreenCTM();
+    let rawX: number;
+    let rawY: number;
+    if (ctm) {
+      const pt = svg.createSVGPoint();
+      pt.x = clientX;
+      pt.y = clientY;
+      const transformed = pt.matrixTransform(ctm.inverse());
+      rawX = transformed.x;
+      rawY = transformed.y;
+    } else {
+      const rect = svg.getBoundingClientRect();
+      rawX = ((clientX - rect.left) / Math.max(1, rect.width)) * 1000;
+      rawY = ((clientY - rect.top) / Math.max(1, rect.height)) * 580;
+    }
+    return {
+      x: Math.round(Math.max(24, Math.min(976, rawX))),
+      y: Math.round(Math.max(24, Math.min(556, rawY))),
+    };
+  };
+
+  const handleMiniMapPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if ((e.target as Element | null)?.closest?.('[role="button"]')) return;
+    lastPointerDownTsRef.current = Date.now();
+    draggingWorkerRef.current = true;
+    setDraggingWorker(true);
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    onMoveWorker(clientToMiniMapCoords(e.currentTarget, e.clientX, e.clientY));
+  };
+
+  const handleMiniMapPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (!draggingWorkerRef.current) return;
+    onMoveWorker(clientToMiniMapCoords(e.currentTarget, e.clientX, e.clientY));
+  };
+
+  const handleMiniMapPointerEnd = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (!draggingWorkerRef.current) return;
+    draggingWorkerRef.current = false;
+    setDraggingWorker(false);
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  };
+
+  const handleMiniMapClick = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (Date.now() - lastPointerDownTsRef.current < 400) return;
+    if ((e.target as Element | null)?.closest?.('[role="button"]')) return;
+    onMoveWorker(clientToMiniMapCoords(e.currentTarget, e.clientX, e.clientY));
+  };
 
   const isOffline = operatingMode === 'FIELD_OFFLINE';
 
@@ -339,6 +426,22 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
                 <span>Full site</span>
                 <ExternalLinkIcon size={12} className="text-ink-muted" />
               </a>
+              <button
+                onClick={handleResetClick}
+                aria-label={confirmReset ? 'Confirm reset demo' : 'Reset demo'}
+                title={confirmReset ? 'Click again to reset demo scenario' : 'Reset demo scenario'}
+                className={`inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium transition-colors ${
+                  confirmReset
+                    ? 'border border-caution/50 bg-caution-dim text-ink-primary'
+                    : 'text-ink-secondary hover:bg-raised hover:text-ink-primary'
+                }`}
+              >
+                <RotateCcwIcon
+                  size={13}
+                  className={confirmReset ? 'text-caution' : 'text-ink-muted'}
+                />
+                {confirmReset && <span>Reset?</span>}
+              </button>
               <button
                 onClick={onOpenSetup}
                 aria-label="Configure Firebase and AI access"
@@ -680,15 +783,23 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
               <div className="mb-1.5 flex items-center justify-between px-1">
                 <h2 className="text-xs font-semibold text-ink-primary">Sector Meridian</h2>
                 <span className="tabular font-mono text-[10px] text-ink-muted">
-                  {activeHazards.length} {activeHazards.length === 1 ? 'hazard' : 'hazards'}
+                  Tap/drag to move · {activeHazards.length}{' '}
+                  {activeHazards.length === 1 ? 'hazard' : 'hazards'}
                 </span>
               </div>
               <div className="overflow-hidden rounded-lg border border-hairline bg-[#0e100f]">
                 <svg
                   viewBox="0 0 1000 580"
+                  onPointerDown={handleMiniMapPointerDown}
+                  onPointerMove={handleMiniMapPointerMove}
+                  onPointerUp={handleMiniMapPointerEnd}
+                  onPointerCancel={handleMiniMapPointerEnd}
+                  onClick={handleMiniMapClick}
                   role="group"
                   aria-label="Sector Meridian live tactical mini-map"
-                  className="block aspect-[1000/580] w-full select-none"
+                  className={`block aspect-[1000/580] w-full touch-none select-none ${
+                    draggingWorker ? 'cursor-grabbing' : 'cursor-crosshair'
+                  }`}
                 >
                   <defs>
                     <pattern id="extMiniGrid" width="80" height="80" patternUnits="userSpaceOnUse">
@@ -852,7 +963,11 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
                             ? 'Destroyed'
                             : `${camp.availableBeds} open beds, ${meta.label.toLowerCase()}`
                         }`}
-                        onClick={() => handleSelectCampFromMap(camp.id)}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleSelectCampFromMap(camp.id);
+                        }}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' || e.key === ' ') {
                             e.preventDefault();

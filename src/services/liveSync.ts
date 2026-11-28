@@ -1,5 +1,13 @@
-import { deleteDoc, doc, onSnapshot, setDoc, collection } from 'firebase/firestore';
-import { AidCamp, EmergencyAlert, HazardZone } from '../types/crisis';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDocs,
+  onSnapshot,
+  setDoc,
+  writeBatch,
+} from 'firebase/firestore';
+import { AidCamp, EmergencyAlert, FieldReport, HazardZone, UncertaintyLogEntry } from '../types/crisis';
 import { getFirebaseRuntime } from './firebase';
 
 /**
@@ -75,6 +83,61 @@ export function subscribeToFirestoreHazards(onHazards: (hazards: HazardZone[]) =
     );
   } catch {
     return () => {};
+  }
+}
+
+/**
+ * Resets demo collections in Firestore cleanly: writes bumped seed camps, seed alerts,
+ * seed uncertainty logs, and seed hazards, and removes stale non-seed alerts, hazards,
+ * and field reports created during prior demo runs.
+ */
+export async function resetDemoInFirestore(state: {
+  camps: AidCamp[];
+  hazards: HazardZone[];
+  alerts: EmergencyAlert[];
+  reports: FieldReport[];
+  uncertaintyLogs: UncertaintyLogEntry[];
+}): Promise<boolean> {
+  const { db, configured } = getFirebaseRuntime();
+  if (!configured || !db) return false;
+  try {
+    const [alertSnap, hazardSnap, reportSnap] = await Promise.all([
+      getDocs(collection(db, 'emergencyAlerts')),
+      getDocs(collection(db, 'hazardZones')),
+      getDocs(collection(db, 'fieldReports')),
+    ]);
+
+    const seedAlertIds = new Set(state.alerts.map((a) => a.id));
+    const seedHazardIds = new Set(state.hazards.map((h) => h.id));
+    const seedReportIds = new Set(state.reports.map((r) => r.id));
+
+    const batch = writeBatch(db);
+    for (const camp of state.camps) {
+      batch.set(doc(db, 'aidCamps', camp.id), camp);
+    }
+    for (const alert of state.alerts) {
+      batch.set(doc(db, 'emergencyAlerts', alert.id), alert);
+    }
+    for (const hazard of state.hazards) {
+      batch.set(doc(db, 'hazardZones', hazard.id), hazard);
+    }
+    for (const unc of state.uncertaintyLogs) {
+      batch.set(doc(db, 'uncertaintyLogs', unc.id), unc);
+    }
+    for (const d of alertSnap.docs) {
+      if (!seedAlertIds.has(d.id)) batch.delete(d.ref);
+    }
+    for (const d of hazardSnap.docs) {
+      if (!seedHazardIds.has(d.id)) batch.delete(d.ref);
+    }
+    for (const d of reportSnap.docs) {
+      if (!seedReportIds.has(d.id)) batch.delete(d.ref);
+    }
+
+    await batch.commit();
+    return true;
+  } catch {
+    return false;
   }
 }
 

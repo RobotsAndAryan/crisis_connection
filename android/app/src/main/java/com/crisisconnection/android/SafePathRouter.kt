@@ -181,17 +181,38 @@ object SafePathRouter {
         return maxHazard
     }
 
+    private fun evaluateApproachCost(
+        workerX: Double,
+        workerY: Double,
+        node: SectorMapNode,
+        effectiveWeight: Double
+    ): Double {
+        val pxDist = hypot(node.x - workerX, node.y - workerY)
+        if (pxDist <= 0.5) return 0.0
+        val distKm = pxDist / 90.0
+        var maxHazard = 1
+        for (h in defaultHazards) {
+            if (pointToSegmentDistance(h.x, h.y, workerX, workerY, node.x, node.y) <= h.radius) {
+                maxHazard = maxOf(maxHazard, h.dangerLevel)
+            }
+        }
+        val dangerMult = if (maxHazard >= 7) maxHazard * 2.0 else maxHazard.toDouble()
+        // Off-road approach carries a 1.65x factor so routes prefer mapped corridors
+        // while avoiding snapping backwards or entering a hazard junction.
+        return distKm * 1.65 * (1.0 + effectiveWeight * dangerMult)
+    }
+
     /**
-     * Computes safest road-network waypoint coordinates from worker position to [targetCampId]
-     * using Dijkstra over [roadNodes] and [roadEdges], mirroring the web pathfinding graph.
+     * Computes safest road-network waypoint coordinates from an arbitrary worker position
+     * `(workerX, workerY)` to [targetCampId] by joining the road node that minimizes
+     * `approachCost(worker, node) + dijkstra(node, targetCamp)` and following Dijkstra edges.
      */
     fun safestRouteWaypoints(
+        workerX: Double,
+        workerY: Double,
         targetCampId: String,
-        workerX: Double = WORKER_X,
-        workerY: Double = WORKER_Y,
         dangerWeight: Double = 0.45
     ): List<SectorMapPoint> {
-        val startNode = roadNodes.minByOrNull { hypot(it.x - workerX, it.y - workerY) } ?: return emptyList()
         val targetNode = nodeById[targetCampId] ?: return emptyList()
 
         val adj = mutableMapOf<String, MutableList<Pair<String, SectorMapEdge>>>()
@@ -201,27 +222,29 @@ object SafePathRouter {
             adj[edge.to]?.add(edge.from to edge)
         }
 
-        val distCost = mutableMapOf<String, Double>()
-        val prev = mutableMapOf<String, String?>()
+        // Reverse Dijkstra from targetNode on the symmetric undirected road graph
+        // yields exact minimum road cost from every reachable node to targetNode.
+        val distToTarget = mutableMapOf<String, Double>()
+        val nextHop = mutableMapOf<String, String?>()
         val visited = mutableSetOf<String>()
         roadNodes.forEach { node ->
-            distCost[node.id] = Double.POSITIVE_INFINITY
-            prev[node.id] = null
+            distToTarget[node.id] = Double.POSITIVE_INFINITY
+            nextHop[node.id] = null
         }
-        distCost[startNode.id] = 0.0
+        distToTarget[targetNode.id] = 0.0
 
         val effectiveWeight = maxOf(0.25, dangerWeight)
 
         while (visited.size < roadNodes.size) {
             var current: String? = null
             var lowest = Double.POSITIVE_INFINITY
-            for ((id, cost) in distCost) {
+            for ((id, cost) in distToTarget) {
                 if (id !in visited && cost < lowest) {
                     lowest = cost
                     current = id
                 }
             }
-            if (current == null || current == targetNode.id) break
+            if (current == null || lowest == Double.POSITIVE_INFINITY) break
             visited.add(current)
 
             val currNode = nodeById[current] ?: continue
@@ -232,23 +255,32 @@ object SafePathRouter {
                 val dangerMult = if (edgeDanger >= 7) edgeDanger * 2.0 else edgeDanger.toDouble()
                 val edgeWeight = edge.distanceKm * (1.0 + effectiveWeight * dangerMult)
                 val candidate = lowest + edgeWeight
-                if (candidate < (distCost[neighborId] ?: Double.POSITIVE_INFINITY)) {
-                    distCost[neighborId] = candidate
-                    prev[neighborId] = current
+                if (candidate < (distToTarget[neighborId] ?: Double.POSITIVE_INFINITY)) {
+                    distToTarget[neighborId] = candidate
+                    nextHop[neighborId] = current
                 }
             }
         }
 
+        val entryNode = roadNodes
+            .filter { (distToTarget[it.id] ?: Double.POSITIVE_INFINITY) < Double.POSITIVE_INFINITY }
+            .minByOrNull { node ->
+                evaluateApproachCost(workerX, workerY, node, effectiveWeight) +
+                    (distToTarget[node.id] ?: Double.POSITIVE_INFINITY)
+            } ?: return emptyList()
+
         val pathIds = mutableListOf<String>()
-        var cursor: String? = targetNode.id
-        while (cursor != null) {
-            pathIds.add(0, cursor)
-            cursor = prev[cursor]
+        val seen = mutableSetOf<String>()
+        var cursor: String? = entryNode.id
+        while (cursor != null && seen.add(cursor)) {
+            pathIds.add(cursor)
+            if (cursor == targetNode.id) break
+            cursor = nextHop[cursor]
         }
-        if (pathIds.firstOrNull() != startNode.id) return emptyList()
+        if (pathIds.lastOrNull() != targetNode.id) return emptyList()
 
         val points = mutableListOf<SectorMapPoint>()
-        if (hypot(workerX - startNode.x, workerY - startNode.y) > 0.5) {
+        if (hypot(workerX - entryNode.x, workerY - entryNode.y) > 0.5) {
             points.add(SectorMapPoint(workerX.toFloat(), workerY.toFloat()))
         }
         pathIds.forEach { id ->
@@ -258,6 +290,19 @@ object SafePathRouter {
         }
         return points
     }
+
+    /**
+     * Backward-compatible overload using the default central worker coordinate `(450, 265)`.
+     */
+    fun safestRouteWaypoints(
+        targetCampId: String,
+        dangerWeight: Double = 0.45
+    ): List<SectorMapPoint> = safestRouteWaypoints(
+        workerX = WORKER_X,
+        workerY = WORKER_Y,
+        targetCampId = targetCampId,
+        dangerWeight = dangerWeight
+    )
 
     fun rankOperationalCamps(
         workerX: Double,
