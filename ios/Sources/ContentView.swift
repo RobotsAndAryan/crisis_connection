@@ -49,6 +49,8 @@ public struct ContentView: View {
     @State private var campPendingDestroy: AidCampRecord?
     @State private var lastDestroyedUndo: DestroyedCampUndo?
     @State private var showResetConfirmation: Bool = false
+    @State private var blockedOnlineMessage: String?
+    @State private var unstableSignalWarningDetail: String?
 
     public init() {}
 
@@ -138,6 +140,63 @@ public struct ContentView: View {
             service.stopObservingCamps(reasonOffline: offlineMode)
             networkMonitor.stop()
             bleMesh.stop()
+        }
+        .alert(
+            "Online mode unavailable",
+            isPresented: Binding(
+                get: { blockedOnlineMessage != nil },
+                set: { if !$0 { blockedOnlineMessage = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                blockedOnlineMessage = nil
+            }
+        } message: {
+            Text(blockedOnlineMessage ?? "Turn on Wi-Fi or mobile data to switch to Online mode.")
+        }
+        .alert(
+            "Weak or unstable signal",
+            isPresented: Binding(
+                get: { unstableSignalWarningDetail != nil },
+                set: { if !$0 { unstableSignalWarningDetail = nil } }
+            )
+        ) {
+            Button("Stay Offline", role: .cancel) {
+                unstableSignalWarningDetail = nil
+            }
+            Button("Switch to Online anyway") {
+                unstableSignalWarningDetail = nil
+                offlineState = NetworkOfflinePolicy.onConfirmOnline(current: offlineState)
+                networkMonitor.checkSignalNow()
+            }
+        } message: {
+            Text(
+                "\(unstableSignalWarningDetail ?? "Signal appears weak or unstable"). Online mode may not be reliable right now — it may be better to stay in Offline mode with local AI and BLE mesh."
+            )
+        }
+    }
+
+    private func handleConnectionToggle() {
+        if offlineMode {
+            attemptSwitchToOnline()
+        } else {
+            offlineState = NetworkOfflinePolicy.onSwitchToOffline(current: offlineState)
+        }
+    }
+
+    private func attemptSwitchToOnline() {
+        switch NetworkOfflinePolicy.evaluateSwitchToOnline(
+            current: offlineState,
+            snapshot: networkMonitor.snapshot
+        ) {
+        case .allowed(let nextState):
+            offlineState = nextState
+            networkMonitor.checkSignalNow()
+        case .warnUnstable(let detail):
+            unstableSignalWarningDetail = detail
+        case .blocked(let reason):
+            networkMonitor.checkSignalNow()
+            blockedOnlineMessage = reason
         }
     }
 
@@ -636,10 +695,7 @@ public struct ContentView: View {
                     .help("Reset demo scenario")
 
                     Button {
-                        offlineState = NetworkOfflinePolicy.onManualToggle(current: offlineState)
-                        if !offlineState.offlineMode {
-                            networkMonitor.checkSignalNow()
-                        }
+                        handleConnectionToggle()
                     } label: {
                         Label(connectionToolbarTitle, systemImage: connectionToolbarIcon)
                     }
@@ -725,8 +781,7 @@ public struct ContentView: View {
                             .font(.caption.weight(.semibold))
                             if offlineMode && !service.appleFoundationModelsReady {
                                 Button("Go Online for Cloud Gemini") {
-                                    offlineState = NetworkOfflinePolicy.onForceOnline(current: offlineState)
-                                    networkMonitor.checkSignalNow()
+                                    attemptSwitchToOnline()
                                 }
                                 .font(.caption.weight(.semibold))
                             }
@@ -827,10 +882,7 @@ public struct ContentView: View {
             .toolbar {
                 ToolbarItem(placement: .automatic) {
                     Button {
-                        offlineState = NetworkOfflinePolicy.onManualToggle(current: offlineState)
-                        if !offlineState.offlineMode {
-                            networkMonitor.checkSignalNow()
-                        }
+                        handleConnectionToggle()
                     } label: {
                         Label(connectionToolbarTitle, systemImage: connectionToolbarIcon)
                     }

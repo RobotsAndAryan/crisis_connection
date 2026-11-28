@@ -2,10 +2,18 @@ import Combine
 import Foundation
 import Network
 
+public enum SignalQuality: Equatable, Sendable {
+    case none
+    case unstable
+    case good
+}
+
 public struct NetworkSnapshot: Equatable, Sendable {
     public let hasWifiTransport: Bool
     public let hasCellularTransport: Bool
     public let hasUsableSignal: Bool
+    public let signalQuality: SignalQuality
+    public let signalDetail: String?
 
     public var hasAnyTransport: Bool {
         hasWifiTransport || hasCellularTransport
@@ -14,11 +22,15 @@ public struct NetworkSnapshot: Equatable, Sendable {
     public init(
         hasWifiTransport: Bool,
         hasCellularTransport: Bool,
-        hasUsableSignal: Bool
+        hasUsableSignal: Bool,
+        signalQuality: SignalQuality? = nil,
+        signalDetail: String? = nil
     ) {
         self.hasWifiTransport = hasWifiTransport
         self.hasCellularTransport = hasCellularTransport
         self.hasUsableSignal = hasUsableSignal
+        self.signalQuality = signalQuality ?? (hasUsableSignal ? .good : .none)
+        self.signalDetail = signalDetail
     }
 }
 
@@ -38,11 +50,18 @@ public struct OfflineModeState: Equatable, Sendable {
     }
 }
 
-/// Pure policy governing automatic offline mode transitions:
+public enum SwitchToOnlineDecision: Equatable, Sendable {
+    case allowed(OfflineModeState)
+    case blocked(String)
+    case warnUnstable(String)
+}
+
+/// Pure policy governing automatic offline mode transitions and Offline -> Online safety checks:
 /// - Stays Online whenever Wi-Fi OR mobile data has a live verified internet signal.
 /// - Switches automatically to Offline when BOTH Wi-Fi and mobile data are off, OR when a connected
 ///   interface (e.g., Wi-Fi with dead router uplink) receives no real internet signal.
-/// - Restores Online automatically when signal returns, unless the user manually toggled Offline.
+/// - Blocks switching from Offline to Online when both Wi-Fi and mobile data are off (or no signal).
+/// - Warns the user before switching Online when the signal is weak or flapping on-and-off.
 public enum NetworkOfflinePolicy {
     public static func offlineReason(for snapshot: NetworkSnapshot) -> String {
         if snapshot.hasWifiTransport && !snapshot.hasCellularTransport {
@@ -55,6 +74,38 @@ public enum NetworkOfflinePolicy {
             return "No internet signal received"
         }
         return "No Wi-Fi or mobile signal"
+    }
+
+    public static func evaluateSignalQuality(
+        hasUsableSignal: Bool,
+        latencyMs: Int?,
+        hadRetry: Bool,
+        isConstrained: Bool,
+        recentDropCount: Int,
+        recentFailureCount: Int
+    ) -> (quality: SignalQuality, detail: String?) {
+        guard hasUsableSignal else {
+            return (.none, "No live internet signal")
+        }
+        var reasons: [String] = []
+        if recentDropCount >= 2 || recentFailureCount >= 1 {
+            reasons.append("connection has been dropping on and off")
+        }
+        if hadRetry {
+            reasons.append("intermittent packet loss detected")
+        }
+        if isConstrained {
+            reasons.append("constrained network connection")
+        }
+        if let latencyMs, latencyMs >= 900 {
+            reasons.append("slow response (\(latencyMs)ms)")
+        }
+        if !reasons.isEmpty {
+            let joined = reasons.joined(separator: "; ")
+            let formatted = joined.prefix(1).uppercased() + joined.dropFirst()
+            return (.unstable, formatted)
+        }
+        return (.good, nil)
     }
 
     public static func onNetworkChanged(
@@ -75,16 +126,32 @@ public enum NetworkOfflinePolicy {
         return next
     }
 
-    public static func onManualToggle(current: OfflineModeState) -> OfflineModeState {
+    public static func onSwitchToOffline(current: OfflineModeState) -> OfflineModeState {
         var next = current
-        let toggled = !current.offlineMode
-        next.offlineMode = toggled
-        next.manualOffline = toggled
+        next.offlineMode = true
+        next.manualOffline = true
         next.autoOfflineReason = nil
         return next
     }
 
-    public static func onForceOnline(current: OfflineModeState) -> OfflineModeState {
+    public static func evaluateSwitchToOnline(
+        current: OfflineModeState,
+        snapshot: NetworkSnapshot
+    ) -> SwitchToOnlineDecision {
+        if !snapshot.hasAnyTransport {
+            return .blocked("Cannot switch to Online — both Wi-Fi and mobile data are turned off.")
+        }
+        if !snapshot.hasUsableSignal {
+            return .blocked("Cannot switch to Online — \(offlineReason(for: snapshot).lowercased()).")
+        }
+        if snapshot.signalQuality == .unstable {
+            let detail = snapshot.signalDetail ?? "Signal appears weak or unstable"
+            return .warnUnstable(detail)
+        }
+        return .allowed(onConfirmOnline(current: current))
+    }
+
+    public static func onConfirmOnline(current: OfflineModeState) -> OfflineModeState {
         var next = current
         next.offlineMode = false
         next.manualOffline = false
@@ -94,14 +161,15 @@ public enum NetworkOfflinePolicy {
 }
 
 /// Observes live Wi-Fi & cellular interfaces via Apple's `NWPathMonitor` AND runs active lightweight
-/// reachability probes so dead Wi-Fi (connected with no upstream signal) switches to Offline mode
-/// automatically while working mobile data keeps the app Online.
+/// reachability + latency + flapping probes so dead Wi-Fi switches to Offline automatically, working
+/// mobile data stays Online, and weak/on-and-off links surface a reliability warning.
 @MainActor
 public final class NetworkMonitor: ObservableObject {
     @Published public private(set) var snapshot: NetworkSnapshot = NetworkSnapshot(
         hasWifiTransport: false,
         hasCellularTransport: false,
-        hasUsableSignal: true
+        hasUsableSignal: true,
+        signalQuality: .good
     )
     @Published public private(set) var hasReceivedInitialPath: Bool = false
 
@@ -110,13 +178,31 @@ public final class NetworkMonitor: ObservableObject {
         let wifi: Bool
         let cellular: Bool
         let other: Bool
+        let isConstrained: Bool
 
         var hasAnyTransport: Bool { satisfied && (wifi || cellular || other) }
     }
 
+    private struct ProbeResult: Sendable {
+        let reachable: Bool
+        let latencyMs: Int?
+    }
+
+    private struct SignalEvent {
+        let timestamp: Date
+        let reachable: Bool
+    }
+
     private var monitor: NWPathMonitor?
     private let queue = DispatchQueue(label: "com.crisisconnection.networkmonitor")
-    private var latestRawPath = RawPathState(satisfied: true, wifi: false, cellular: false, other: false)
+    private var latestRawPath = RawPathState(
+        satisfied: true,
+        wifi: false,
+        cellular: false,
+        other: false,
+        isConstrained: false
+    )
+    private var recentEvents: [SignalEvent] = []
     private var verifyTask: Task<Void, Never>?
     private var periodicTask: Task<Void, Never>?
 
@@ -124,6 +210,7 @@ public final class NetworkMonitor: ObservableObject {
         URL(string: "https://captive.apple.com/hotspot-detect.html")!,
         URL(string: "https://connectivitycheck.gstatic.com/generate_204")!
     ]
+    private static let stabilityWindowSeconds: TimeInterval = 60.0
 
     public init() {}
 
@@ -135,7 +222,8 @@ public final class NetworkMonitor: ObservableObject {
                 satisfied: path.status == .satisfied,
                 wifi: path.usesInterfaceType(.wifi),
                 cellular: path.usesInterfaceType(.cellular),
-                other: path.usesInterfaceType(.wiredEthernet) || path.usesInterfaceType(.other)
+                other: path.usesInterfaceType(.wiredEthernet) || path.usesInterfaceType(.other),
+                isConstrained: path.isConstrained
             )
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -171,6 +259,24 @@ public final class NetworkMonitor: ObservableObject {
         scheduleVerification(debounceLoss: false)
     }
 
+    private func recordSignalEvent(reachable: Bool) -> (drops: Int, failures: Int) {
+        let now = Date()
+        recentEvents.append(SignalEvent(timestamp: now, reachable: reachable))
+        recentEvents.removeAll { now.timeIntervalSince($0.timestamp) > Self.stabilityWindowSeconds }
+        if recentEvents.count > 12 {
+            recentEvents.removeFirst(recentEvents.count - 12)
+        }
+        var transitions = 0
+        var failures = 0
+        var prev: Bool?
+        for ev in recentEvents {
+            if !ev.reachable { failures += 1 }
+            if let prev, prev != ev.reachable { transitions += 1 }
+            prev = ev.reachable
+        }
+        return (transitions, failures)
+    }
+
     private func scheduleVerification(debounceLoss: Bool) {
         verifyTask?.cancel()
         verifyTask = Task { [weak self] in
@@ -182,7 +288,6 @@ public final class NetworkMonitor: ObservableObject {
         let initial = latestRawPath
         if !initial.hasAnyTransport {
             if debounceLoss {
-                // Allow a brief Wi-Fi -> mobile data handoff window to prevent flickering offline
                 try? await Task.sleep(nanoseconds: 900_000_000)
                 guard !Task.isCancelled else { return }
                 if latestRawPath.hasAnyTransport {
@@ -190,10 +295,13 @@ public final class NetworkMonitor: ObservableObject {
                     return
                 }
             }
+            _ = recordSignalEvent(reachable: false)
             snapshot = NetworkSnapshot(
                 hasWifiTransport: false,
                 hasCellularTransport: false,
-                hasUsableSignal: false
+                hasUsableSignal: false,
+                signalQuality: SignalQuality.none,
+                signalDetail: "No Wi-Fi or mobile signal"
             )
             hasReceivedInitialPath = true
             return
@@ -203,44 +311,70 @@ public final class NetworkMonitor: ObservableObject {
     }
 
     private func verifyActiveTransportSignal(_ raw: RawPathState) async {
-        var reachable = await Self.probeLiveInternetSignal()
+        var result = await Self.probeLiveInternetSignal()
         guard !Task.isCancelled else { return }
+        var hadRetry = false
 
-        if !reachable {
-            // Confirm once more after 1s so a single transient packet hiccup does not flap offline
+        if !result.reachable {
+            hadRetry = true
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             guard !Task.isCancelled else { return }
             let currentRaw = latestRawPath
             if !currentRaw.hasAnyTransport {
+                _ = recordSignalEvent(reachable: false)
                 snapshot = NetworkSnapshot(
                     hasWifiTransport: false,
                     hasCellularTransport: false,
-                    hasUsableSignal: false
+                    hasUsableSignal: false,
+                    signalQuality: SignalQuality.none,
+                    signalDetail: "No Wi-Fi or mobile signal"
                 )
                 hasReceivedInitialPath = true
                 return
             }
-            reachable = await Self.probeLiveInternetSignal()
+            result = await Self.probeLiveInternetSignal()
             guard !Task.isCancelled else { return }
+            let stats = recordSignalEvent(reachable: result.reachable)
+            let assessment = NetworkOfflinePolicy.evaluateSignalQuality(
+                hasUsableSignal: result.reachable,
+                latencyMs: result.latencyMs,
+                hadRetry: hadRetry && result.reachable,
+                isConstrained: currentRaw.isConstrained,
+                recentDropCount: stats.drops,
+                recentFailureCount: stats.failures
+            )
             snapshot = NetworkSnapshot(
                 hasWifiTransport: currentRaw.wifi || currentRaw.other,
                 hasCellularTransport: currentRaw.cellular,
-                hasUsableSignal: reachable
+                hasUsableSignal: result.reachable,
+                signalQuality: assessment.quality,
+                signalDetail: assessment.detail
             )
             hasReceivedInitialPath = true
             return
         }
 
         let currentRaw = latestRawPath
+        let stats = recordSignalEvent(reachable: true)
+        let assessment = NetworkOfflinePolicy.evaluateSignalQuality(
+            hasUsableSignal: true,
+            latencyMs: result.latencyMs,
+            hadRetry: false,
+            isConstrained: currentRaw.isConstrained,
+            recentDropCount: stats.drops,
+            recentFailureCount: stats.failures
+        )
         snapshot = NetworkSnapshot(
             hasWifiTransport: currentRaw.wifi || currentRaw.other,
             hasCellularTransport: currentRaw.cellular,
-            hasUsableSignal: true
+            hasUsableSignal: true,
+            signalQuality: assessment.quality,
+            signalDetail: assessment.detail
         )
         hasReceivedInitialPath = true
     }
 
-    nonisolated private static func probeLiveInternetSignal() async -> Bool {
+    nonisolated private static func probeLiveInternetSignal() async -> ProbeResult {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 2.5
         config.timeoutIntervalForResource = 3.0
@@ -253,21 +387,24 @@ public final class NetworkMonitor: ObservableObject {
             var request = URLRequest(url: url)
             request.httpMethod = "GET"
             request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            let start = Date()
             do {
                 let (data, response) = try await session.data(for: request)
                 if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
-                    // Reject captive portal redirects/interception pages on Apple hotspot check
+                    let elapsedMs = max(1, Int(Date().timeIntervalSince(start) * 1000))
                     if url.host == "captive.apple.com" {
                         let body = String(data: data, encoding: .utf8) ?? ""
-                        if body.contains("Success") { return true }
+                        if body.contains("Success") {
+                            return ProbeResult(reachable: true, latencyMs: elapsedMs)
+                        }
                     } else {
-                        return true
+                        return ProbeResult(reachable: true, latencyMs: elapsedMs)
                     }
                 }
             } catch {
                 continue
             }
         }
-        return false
+        return ProbeResult(reachable: false, latencyMs: nil)
     }
 }

@@ -672,4 +672,61 @@ final class SafePathRouterTests: XCTestCase {
         XCTAssertFalse(state.offlineMode)
         XCTAssertNil(state.autoOfflineReason)
     }
+
+    func testSwitchFromOfflineToOnlineBlocksWithoutSignalAndWarnsWhenWeakOrFlapping() {
+        let offline = OfflineModeState(offlineMode: true, manualOffline: true)
+
+        // 1. Both Wi-Fi and mobile data OFF -> BLOCKED
+        let bothOff = NetworkOfflinePolicy.evaluateSwitchToOnline(
+            current: offline,
+            snapshot: NetworkSnapshot(hasWifiTransport: false, hasCellularTransport: false, hasUsableSignal: false)
+        )
+        if case .blocked(let msg) = bothOff {
+            XCTAssertTrue(msg.contains("Wi-Fi and mobile data"))
+        } else {
+            XCTFail("Expected .blocked when both Wi-Fi and mobile data are off")
+        }
+
+        // 2. Weak or flapping on-and-off signal -> WARN before switching Online
+        let assessment = NetworkOfflinePolicy.evaluateSignalQuality(
+            hasUsableSignal: true,
+            latencyMs: 1180,
+            hadRetry: true,
+            isConstrained: false,
+            recentDropCount: 2,
+            recentFailureCount: 1
+        )
+        XCTAssertEqual(assessment.quality, .unstable)
+        let unstable = NetworkOfflinePolicy.evaluateSwitchToOnline(
+            current: offline,
+            snapshot: NetworkSnapshot(
+                hasWifiTransport: true,
+                hasCellularTransport: false,
+                hasUsableSignal: true,
+                signalQuality: assessment.quality,
+                signalDetail: assessment.detail
+            )
+        )
+        if case .warnUnstable(let detail) = unstable {
+            XCTAssertFalse(detail.isEmpty)
+        } else {
+            XCTFail("Expected .warnUnstable when signal is weak or flapping")
+        }
+
+        // 3. Good mobile data signal -> ALLOWED immediately
+        let goodMobile = NetworkOfflinePolicy.evaluateSwitchToOnline(
+            current: offline,
+            snapshot: NetworkSnapshot(
+                hasWifiTransport: false,
+                hasCellularTransport: true,
+                hasUsableSignal: true,
+                signalQuality: .good
+            )
+        )
+        if case .allowed(let nextState) = goodMobile {
+            XCTAssertFalse(nextState.offlineMode)
+        } else {
+            XCTFail("Expected .allowed on healthy mobile data signal")
+        }
+    }
 }

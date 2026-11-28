@@ -166,6 +166,25 @@ fun CrisisConnectionAndroidApp(
     var selectedCampId by remember { mutableStateOf("camp-east") }
     var campPendingDestroy by remember { mutableStateOf<AidCampRecord?>(null) }
     var showResetConfirm by remember { mutableStateOf(false) }
+    var unstableOnlineWarningDetail by remember { mutableStateOf<String?>(null) }
+
+    val attemptSwitchToOnline: () -> Unit = {
+        when (val decision = NetworkOfflinePolicy.evaluateSwitchToOnline(offlineState, networkSnapshot)) {
+            is SwitchToOnlineDecision.Allowed -> {
+                offlineState = decision.nextState
+                networkMonitor.checkSignalNow()
+            }
+            is SwitchToOnlineDecision.WarnUnstable -> {
+                unstableOnlineWarningDetail = decision.detail
+            }
+            is SwitchToOnlineDecision.Blocked -> {
+                networkMonitor.checkSignalNow()
+                scope.launch {
+                    snackbarHostState.showSnackbar(decision.reason)
+                }
+            }
+        }
+    }
 
     var query by remember { mutableStateOf("") }
     var answer by remember {
@@ -401,6 +420,34 @@ fun CrisisConnectionAndroidApp(
         )
     }
 
+    unstableOnlineWarningDetail?.let { detail ->
+        AlertDialog(
+            onDismissRequest = { unstableOnlineWarningDetail = null },
+            title = { Text("Weak or unstable signal") },
+            text = {
+                Text(
+                    "$detail. Online mode may not be reliable right now — it may be better to stay in Offline mode with local AI and BLE mesh."
+                )
+            },
+            confirmButton = {
+                Button(onClick = { unstableOnlineWarningDetail = null }) {
+                    Text("Stay Offline")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        unstableOnlineWarningDetail = null
+                        offlineState = NetworkOfflinePolicy.onConfirmOnline(offlineState)
+                        networkMonitor.checkSignalNow()
+                    }
+                ) {
+                    Text("Switch to Online anyway")
+                }
+            }
+        )
+    }
+
     if (showResetConfirm) {
         AlertDialog(
             onDismissRequest = { showResetConfirm = false },
@@ -494,10 +541,10 @@ fun CrisisConnectionAndroidApp(
                         }
                         TextButton(
                             onClick = {
-                                val next = NetworkOfflinePolicy.onManualToggle(offlineState)
-                                offlineState = next
-                                if (!next.offlineMode) {
-                                    networkMonitor.checkSignalNow()
+                                if (offlineMode) {
+                                    attemptSwitchToOnline()
+                                } else {
+                                    offlineState = NetworkOfflinePolicy.onSwitchToOffline(offlineState)
                                 }
                             },
                             modifier = Modifier.heightIn(min = 48.dp)
@@ -637,8 +684,7 @@ fun CrisisConnectionAndroidApp(
                             repo.cancelLocalGemmaDownload()
                         },
                         onGoOnline = {
-                            offlineState = NetworkOfflinePolicy.onForceOnline(offlineState)
-                            networkMonitor.checkSignalNow()
+                            attemptSwitchToOnline()
                         },
                         onRunQuery = { prompt ->
                             scope.launch {

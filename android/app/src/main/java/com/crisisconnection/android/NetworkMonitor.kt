@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.SystemClock
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlinx.coroutines.CoroutineScope
@@ -18,10 +20,18 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+enum class SignalQuality {
+    NONE,
+    UNSTABLE,
+    GOOD
+}
+
 data class NetworkSnapshot(
     val hasWifiTransport: Boolean,
     val hasCellularTransport: Boolean,
-    val hasUsableSignal: Boolean
+    val hasUsableSignal: Boolean,
+    val signalQuality: SignalQuality = if (hasUsableSignal) SignalQuality.GOOD else SignalQuality.NONE,
+    val signalDetail: String? = null
 ) {
     val hasAnyTransport: Boolean
         get() = hasWifiTransport || hasCellularTransport
@@ -33,12 +43,19 @@ data class OfflineModeState(
     val autoOfflineReason: String? = null
 )
 
+sealed interface SwitchToOnlineDecision {
+    data class Allowed(val nextState: OfflineModeState) : SwitchToOnlineDecision
+    data class Blocked(val reason: String) : SwitchToOnlineDecision
+    data class WarnUnstable(val detail: String) : SwitchToOnlineDecision
+}
+
 /**
- * Pure policy governing automatic offline mode transitions:
+ * Pure policy governing automatic offline mode transitions and Offline -> Online safety checks:
  * - Stays Online whenever Wi-Fi OR mobile data has a verified live internet signal.
  * - Switches automatically to Offline when BOTH Wi-Fi and mobile data are off, OR when a connected
  *   interface (e.g. Wi-Fi router with dead uplink) receives no real internet signal.
- * - Restores Online automatically when live signal returns, unless the user manually forced Offline.
+ * - Blocks switching from Offline to Online when both Wi-Fi and mobile data are off (or no live signal).
+ * - Warns the responder before switching to Online when signal is weak or flapping on-and-off.
  */
 object NetworkOfflinePolicy {
     fun offlineReasonFor(snapshot: NetworkSnapshot): String {
@@ -47,6 +64,37 @@ object NetworkOfflinePolicy {
             snapshot.hasCellularTransport && !snapshot.hasWifiTransport -> "Mobile data has no signal"
             snapshot.hasAnyTransport -> "No internet signal received"
             else -> "No Wi-Fi or mobile signal"
+        }
+    }
+
+    fun evaluateSignalQuality(
+        hasUsableSignal: Boolean,
+        latencyMs: Long?,
+        hadRetry: Boolean,
+        weakRssi: Boolean,
+        recentDropCount: Int,
+        recentFailureCount: Int
+    ): Pair<SignalQuality, String?> {
+        if (!hasUsableSignal) {
+            return SignalQuality.NONE to "No live internet signal"
+        }
+        val reasons = mutableListOf<String>()
+        if (recentDropCount >= 2 || recentFailureCount >= 1) {
+            reasons.add("connection has been dropping on and off")
+        }
+        if (hadRetry) {
+            reasons.add("intermittent packet loss detected")
+        }
+        if (weakRssi) {
+            reasons.add("weak Wi-Fi signal strength")
+        }
+        if (latencyMs != null && latencyMs >= 900L) {
+            reasons.add("slow response (${latencyMs}ms)")
+        }
+        return if (reasons.isNotEmpty()) {
+            SignalQuality.UNSTABLE to reasons.joinToString("; ").replaceFirstChar { it.uppercase() }
+        } else {
+            SignalQuality.GOOD to null
         }
     }
 
@@ -69,16 +117,36 @@ object NetworkOfflinePolicy {
         }
     }
 
-    fun onManualToggle(current: OfflineModeState): OfflineModeState {
-        val nextOffline = !current.offlineMode
+    fun onSwitchToOffline(current: OfflineModeState): OfflineModeState {
         return current.copy(
-            offlineMode = nextOffline,
-            manualOffline = nextOffline,
+            offlineMode = true,
+            manualOffline = true,
             autoOfflineReason = null
         )
     }
 
-    fun onForceOnline(current: OfflineModeState): OfflineModeState {
+    fun evaluateSwitchToOnline(
+        current: OfflineModeState,
+        snapshot: NetworkSnapshot
+    ): SwitchToOnlineDecision {
+        if (!snapshot.hasAnyTransport) {
+            return SwitchToOnlineDecision.Blocked(
+                "Cannot switch to Online — both Wi-Fi and mobile data are turned off."
+            )
+        }
+        if (!snapshot.hasUsableSignal) {
+            return SwitchToOnlineDecision.Blocked(
+                "Cannot switch to Online — ${offlineReasonFor(snapshot).lowercase()}."
+            )
+        }
+        if (snapshot.signalQuality == SignalQuality.UNSTABLE) {
+            val detail = snapshot.signalDetail ?: "Signal appears weak or unstable"
+            return SwitchToOnlineDecision.WarnUnstable(detail)
+        }
+        return SwitchToOnlineDecision.Allowed(onConfirmOnline(current))
+    }
+
+    fun onConfirmOnline(current: OfflineModeState): OfflineModeState {
         return current.copy(
             offlineMode = false,
             manualOffline = false,
@@ -89,8 +157,8 @@ object NetworkOfflinePolicy {
 
 /**
  * Observes Android Wi-Fi & mobile data interfaces via [ConnectivityManager] AND performs active
- * lightweight reachability probes so dead Wi-Fi (connected with no upstream signal) is detected
- * automatically while working mobile data keeps the app Online.
+ * lightweight reachability + latency + flapping checks so dead Wi-Fi switches Offline automatically,
+ * working mobile data stays Online, and weak/unstable links trigger a reliability warning.
  */
 class NetworkMonitor(context: Context) {
     companion object {
@@ -101,7 +169,19 @@ class NetworkMonitor(context: Context) {
         private const val PROBE_TIMEOUT_MS = 2_500
         private const val HANDOFF_DEBOUNCE_MS = 900L
         private const val PERIODIC_SIGNAL_CHECK_MS = 8_000L
+        private const val STABILITY_WINDOW_MS = 60_000L
+        private const val WEAK_WIFI_RSSI_DBM = -78
     }
+
+    private data class ProbeResult(
+        val reachable: Boolean,
+        val latencyMs: Long?
+    )
+
+    private data class SignalEvent(
+        val timestampMs: Long,
+        val reachable: Boolean
+    )
 
     private val connectivityManager =
         context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -110,6 +190,7 @@ class NetworkMonitor(context: Context) {
     private val _networkSnapshot = MutableStateFlow(readInitialSnapshot())
     val networkSnapshot: StateFlow<NetworkSnapshot> = _networkSnapshot.asStateFlow()
 
+    private val recentEvents = ArrayDeque<SignalEvent>()
     private var started = false
     private var verifyJob: Job? = null
     private var periodicJob: Job? = null
@@ -153,6 +234,28 @@ class NetworkMonitor(context: Context) {
         scheduleSignalVerification(debounceLoss = false)
     }
 
+    private fun recordSignalEvent(reachable: Boolean): Pair<Int, Int> {
+        val now = SystemClock.elapsedRealtime()
+        synchronized(recentEvents) {
+            recentEvents.addLast(SignalEvent(now, reachable))
+            while (recentEvents.isNotEmpty() && now - recentEvents.first().timestampMs > STABILITY_WINDOW_MS) {
+                recentEvents.removeFirst()
+            }
+            while (recentEvents.size > 12) {
+                recentEvents.removeFirst()
+            }
+            var transitions = 0
+            var failures = 0
+            var prev: Boolean? = null
+            for (ev in recentEvents) {
+                if (!ev.reachable) failures++
+                if (prev != null && prev != ev.reachable) transitions++
+                prev = ev.reachable
+            }
+            return transitions to failures
+        }
+    }
+
     private fun scheduleSignalVerification(debounceLoss: Boolean) {
         verifyJob?.cancel()
         verifyJob = scope.launch {
@@ -164,24 +267,20 @@ class NetworkMonitor(context: Context) {
         val raw = readRawTransportState()
         if (!raw.hasAnyTransport) {
             if (debounceLoss) {
-                // Allow a short Wi-Fi -> mobile data handoff window to avoid flickering offline
                 delay(HANDOFF_DEBOUNCE_MS)
                 val recheck = readRawTransportState()
                 if (recheck.hasAnyTransport) {
                     verifyActiveTransportSignal(recheck)
                     return
                 }
-                _networkSnapshot.value = NetworkSnapshot(
-                    hasWifiTransport = false,
-                    hasCellularTransport = false,
-                    hasUsableSignal = false
-                )
-                return
             }
+            recordSignalEvent(reachable = false)
             _networkSnapshot.value = NetworkSnapshot(
                 hasWifiTransport = false,
                 hasCellularTransport = false,
-                hasUsableSignal = false
+                hasUsableSignal = false,
+                signalQuality = SignalQuality.NONE,
+                signalDetail = "No Wi-Fi or mobile signal"
             )
             return
         }
@@ -190,37 +289,65 @@ class NetworkMonitor(context: Context) {
     }
 
     private suspend fun verifyActiveTransportSignal(raw: RawTransportState) {
-        var reachable = probeLiveInternetSignal()
-        if (!reachable) {
-            // Confirm once more after 1s so a single transient packet drop doesn't flap offline
+        var result = probeLiveInternetSignal()
+        var hadRetry = false
+        if (!result.reachable) {
+            hadRetry = true
             delay(1_000L)
             val latest = readRawTransportState()
             if (!latest.hasAnyTransport) {
+                recordSignalEvent(reachable = false)
                 _networkSnapshot.value = NetworkSnapshot(
                     hasWifiTransport = false,
                     hasCellularTransport = false,
-                    hasUsableSignal = false
+                    hasUsableSignal = false,
+                    signalQuality = SignalQuality.NONE,
+                    signalDetail = "No Wi-Fi or mobile signal"
                 )
                 return
             }
-            reachable = probeLiveInternetSignal()
+            result = probeLiveInternetSignal()
+            val (drops, failures) = recordSignalEvent(reachable = result.reachable)
+            val (quality, detail) = NetworkOfflinePolicy.evaluateSignalQuality(
+                hasUsableSignal = result.reachable,
+                latencyMs = result.latencyMs,
+                hadRetry = hadRetry && result.reachable,
+                weakRssi = latest.weakWifiRssi,
+                recentDropCount = drops,
+                recentFailureCount = failures
+            )
             _networkSnapshot.value = NetworkSnapshot(
                 hasWifiTransport = latest.hasWifi,
                 hasCellularTransport = latest.hasCellular,
-                hasUsableSignal = reachable
+                hasUsableSignal = result.reachable,
+                signalQuality = quality,
+                signalDetail = detail
             )
             return
         }
 
+        val latest = readRawTransportState()
+        val (drops, failures) = recordSignalEvent(reachable = true)
+        val (quality, detail) = NetworkOfflinePolicy.evaluateSignalQuality(
+            hasUsableSignal = true,
+            latencyMs = result.latencyMs,
+            hadRetry = false,
+            weakRssi = latest.weakWifiRssi,
+            recentDropCount = drops,
+            recentFailureCount = failures
+        )
         _networkSnapshot.value = NetworkSnapshot(
-            hasWifiTransport = raw.hasWifi,
-            hasCellularTransport = raw.hasCellular,
-            hasUsableSignal = true
+            hasWifiTransport = latest.hasWifi,
+            hasCellularTransport = latest.hasCellular,
+            hasUsableSignal = true,
+            signalQuality = quality,
+            signalDetail = detail
         )
     }
 
-    private suspend fun probeLiveInternetSignal(): Boolean = withContext(Dispatchers.IO) {
+    private suspend fun probeLiveInternetSignal(): ProbeResult = withContext(Dispatchers.IO) {
         for (urlStr in PROBE_URLS) {
+            val start = SystemClock.elapsedRealtime()
             val ok = runCatching {
                 val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                     requestMethod = "HEAD"
@@ -236,15 +363,19 @@ class NetworkMonitor(context: Context) {
                     conn.disconnect()
                 }
             }.getOrDefault(false)
-            if (ok) return@withContext true
+            if (ok) {
+                val elapsed = (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L)
+                return@withContext ProbeResult(reachable = true, latencyMs = elapsed)
+            }
         }
-        false
+        ProbeResult(reachable = false, latencyMs = null)
     }
 
     private data class RawTransportState(
         val hasWifi: Boolean,
         val hasCellular: Boolean,
-        val osValidated: Boolean
+        val osValidated: Boolean,
+        val weakWifiRssi: Boolean
     ) {
         val hasAnyTransport: Boolean
             get() = hasWifi || hasCellular
@@ -252,32 +383,59 @@ class NetworkMonitor(context: Context) {
 
     private fun readInitialSnapshot(): NetworkSnapshot {
         val raw = readRawTransportState()
+        val usable = raw.hasAnyTransport && raw.osValidated
+        val quality = when {
+            !usable -> SignalQuality.NONE
+            raw.weakWifiRssi -> SignalQuality.UNSTABLE
+            else -> SignalQuality.GOOD
+        }
         return NetworkSnapshot(
             hasWifiTransport = raw.hasWifi,
             hasCellularTransport = raw.hasCellular,
-            hasUsableSignal = raw.hasAnyTransport && raw.osValidated
+            hasUsableSignal = usable,
+            signalQuality = quality,
+            signalDetail = if (quality == SignalQuality.UNSTABLE) "Weak Wi-Fi signal strength" else null
         )
     }
 
     private fun readRawTransportState(): RawTransportState {
-        val cm = connectivityManager ?: return RawTransportState(hasWifi = false, hasCellular = false, osValidated = true)
+        val cm = connectivityManager ?: return RawTransportState(
+            hasWifi = false,
+            hasCellular = false,
+            osValidated = true,
+            weakWifiRssi = false
+        )
         return runCatching {
             val active = cm.activeNetwork
             val caps = active?.let { cm.getNetworkCapabilities(it) }
             val hasInternetCap = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
             if (!hasInternetCap) {
-                return@runCatching RawTransportState(hasWifi = false, hasCellular = false, osValidated = false)
+                return@runCatching RawTransportState(
+                    hasWifi = false,
+                    hasCellular = false,
+                    osValidated = false,
+                    weakWifiRssi = false
+                )
             }
             val hasWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
             val hasCellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
             val hasOtherNet = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
             val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            val weakWifi = if (hasWifi && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val rssi = caps.signalStrength
+                rssi != NetworkCapabilities.SIGNAL_STRENGTH_UNSPECIFIED && rssi <= WEAK_WIFI_RSSI_DBM
+            } else {
+                false
+            }
             RawTransportState(
                 hasWifi = hasWifi || hasOtherNet,
                 hasCellular = hasCellular,
-                osValidated = validated
+                osValidated = validated,
+                weakWifiRssi = weakWifi
             )
-        }.getOrDefault(RawTransportState(hasWifi = false, hasCellular = false, osValidated = false))
+        }.getOrDefault(
+            RawTransportState(hasWifi = false, hasCellular = false, osValidated = false, weakWifiRssi = false)
+        )
     }
 }

@@ -191,7 +191,7 @@ class SafePathRouterTest {
         assertEquals(null, state.autoOfflineReason)
 
         // 6. Manual Offline override stays Offline even when signal is healthy
-        state = NetworkOfflinePolicy.onManualToggle(state)
+        state = NetworkOfflinePolicy.onSwitchToOffline(state)
         assertTrue(state.offlineMode)
         assertTrue(state.manualOffline)
         state = NetworkOfflinePolicy.onNetworkChanged(
@@ -199,5 +199,59 @@ class SafePathRouterTest {
             snapshot = NetworkSnapshot(hasWifiTransport = true, hasCellularTransport = false, hasUsableSignal = true)
         )
         assertTrue(state.offlineMode)
+    }
+
+    @Test
+    fun switchFromOfflineToOnlineBlocksWithoutSignalAndWarnsWhenWeakOrFlapping() {
+        val offlineState = OfflineModeState(offlineMode = true, manualOffline = true)
+
+        // 1. Both Wi-Fi and mobile data OFF -> switching to Online is BLOCKED
+        val bothOffDecision = NetworkOfflinePolicy.evaluateSwitchToOnline(
+            current = offlineState,
+            snapshot = NetworkSnapshot(hasWifiTransport = false, hasCellularTransport = false, hasUsableSignal = false)
+        )
+        assertTrue(bothOffDecision is SwitchToOnlineDecision.Blocked)
+
+        // 2. Wi-Fi ON with dead upstream signal -> switching to Online is BLOCKED
+        val deadWifiDecision = NetworkOfflinePolicy.evaluateSwitchToOnline(
+            current = offlineState,
+            snapshot = NetworkSnapshot(hasWifiTransport = true, hasCellularTransport = false, hasUsableSignal = false)
+        )
+        assertTrue(deadWifiDecision is SwitchToOnlineDecision.Blocked)
+
+        // 3. Weak or flapping signal -> shows reliability WARNING before switching Online
+        val (quality, detail) = NetworkOfflinePolicy.evaluateSignalQuality(
+            hasUsableSignal = true,
+            latencyMs = 1250L,
+            hadRetry = false,
+            weakRssi = true,
+            recentDropCount = 2,
+            recentFailureCount = 1
+        )
+        assertEquals(SignalQuality.UNSTABLE, quality)
+        val unstableDecision = NetworkOfflinePolicy.evaluateSwitchToOnline(
+            current = offlineState,
+            snapshot = NetworkSnapshot(
+                hasWifiTransport = true,
+                hasCellularTransport = false,
+                hasUsableSignal = true,
+                signalQuality = quality,
+                signalDetail = detail
+            )
+        )
+        assertTrue(unstableDecision is SwitchToOnlineDecision.WarnUnstable)
+
+        // 4. Good signal on mobile data -> ALLOWED immediately
+        val goodCellularDecision = NetworkOfflinePolicy.evaluateSwitchToOnline(
+            current = offlineState,
+            snapshot = NetworkSnapshot(
+                hasWifiTransport = false,
+                hasCellularTransport = true,
+                hasUsableSignal = true,
+                signalQuality = SignalQuality.GOOD
+            )
+        )
+        assertTrue(goodCellularDecision is SwitchToOnlineDecision.Allowed)
+        assertTrue(!(goodCellularDecision as SwitchToOnlineDecision.Allowed).nextState.offlineMode)
     }
 }
