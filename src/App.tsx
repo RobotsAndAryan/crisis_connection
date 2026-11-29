@@ -220,8 +220,17 @@ export function App() {
   const demoLastExecutedBeatKeyRef = useRef<number>(-1);
   const demoDirectiveSeqRef = useRef<number>(0);
   const demoCommitTimerRef = useRef<number | null>(null);
+  const resetEpochRef = useRef<number>(0);
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   const transceiverRef = useRef<LocalMeshTransceiver | null>(null);
   const [deviceCallsign, setDeviceCallsign] = useState<string>('ALPHA-01');
@@ -653,9 +662,10 @@ export function App() {
 
   const handleSendBaseCampBroadcast = useCallback(
     async (params: { title: string; message: string; severity: 'INFO' | 'WARNING' | 'CRITICAL' }) => {
-      if (operatingMode !== 'BASE_CAMP_ONLINE') {
+      if (operatingModeRef.current !== 'BASE_CAMP_ONLINE') {
         throw new Error('Base Camp broadcasts require Online mode.');
       }
+      const epoch = resetEpochRef.current;
       const nowIso = new Date().toISOString();
       const alertId = `bc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
       const bleMsgId = bleBroadcastMsgId(alertId);
@@ -682,6 +692,7 @@ export function App() {
           cloudRes.error ?? 'Could not deliver broadcast over Cloud Firestore. Check connection.'
         );
       }
+      if (resetEpochRef.current !== epoch) return;
 
       setAlerts((prev) => (prev.some((a) => a.id === alert.id) ? prev : [alert, ...prev]));
 
@@ -721,7 +732,7 @@ export function App() {
         `Base Camp Broadcast sent live to all online devices (${alert.severity}): ${alert.title}`
       );
     },
-    [operatingMode, deviceCallsign, showToast]
+    [deviceCallsign, showToast]
   );
 
   const dismissAlert = useCallback(
@@ -877,6 +888,7 @@ export function App() {
       }
 
       if (packet.resetDemo && packet.camps && packet.camps.length > 0) {
+        resetEpochRef.current += 1;
         clearLocalDatabase();
         for (const c of packet.camps) {
           lastBleFingerprintByCampRef.current.set(c.id, campBleFingerprint(c));
@@ -894,6 +906,8 @@ export function App() {
         setCctvReadings([]);
         setLastResolution(null);
         setLastForecast(null);
+        setMessages(INITIAL_MESSAGES);
+        setMeshMessages([]);
         showToast(`Demo reset synced from ${packet.senderCallsign}`);
         return;
       }
@@ -1261,6 +1275,7 @@ export function App() {
     voiceUsed?: boolean;
     overrideMode?: InferenceMode;
   }) => {
+    const epoch = resetEpochRef.current;
     const userMsg: ChatMessage = {
       id: `msg-u-${Date.now()}`,
       role: 'user',
@@ -1282,7 +1297,7 @@ export function App() {
 
     const res = await queryFieldAssistantStream({
       query: params.query,
-      operatingMode,
+      operatingMode: operatingModeRef.current,
       overrideInferenceMode: params.overrideMode,
       workerPos,
       camps,
@@ -1291,11 +1306,14 @@ export function App() {
       dangerWeight,
       imageDataUrl: params.imageDataUrl,
       onChunk: (partial) => {
+        if (resetEpochRef.current !== epoch) return;
         setMessages((prev) =>
           prev.map((m) => (m.id === assistantId ? { ...m, text: partial } : m))
         );
       },
     });
+
+    if (resetEpochRef.current !== epoch) return;
 
     setMessages((prev) =>
       prev.map((m) =>
@@ -1442,12 +1460,14 @@ export function App() {
   }) => {
     const camp = camps.find((c) => c.id === params.campId);
     if (!camp) return;
+    const epoch = resetEpochRef.current;
 
     const result = await analyzeCctvImageCloud({
       camp,
       imageDataUrl: params.imageDataUrl,
       hintContext: params.presetHint,
     });
+    if (resetEpochRef.current !== epoch) return;
 
     setCctvReadings((prev) => [result, ...prev.filter((r) => r.campId !== result.campId)]);
     recordTelemetry({
@@ -1464,12 +1484,14 @@ export function App() {
   };
 
   const handleResolveConflicts = async () => {
+    const epoch = resetEpochRef.current;
     const unresolved = reports.filter((r) => !r.resolved);
     const result = await resolveConflictsCloud({
       camps,
       pendingReports: unresolved,
       cctvReadings,
     });
+    if (resetEpochRef.current !== epoch) return;
     setLastResolution(result);
     recordTelemetry({
       taskType: 'CONFLICT_RESOLUTION',
@@ -1591,11 +1613,13 @@ export function App() {
   };
 
   const handleRunPatternForecast = async () => {
+    const epoch = resetEpochRef.current;
     const result = await detectPatternsAndForecastCloud({
       camps,
       hazards,
       uncertaintyLogs,
     });
+    if (resetEpochRef.current !== epoch) return;
     setLastForecast(result);
     recordTelemetry({
       taskType: 'PATTERN_FORECAST',
@@ -1608,7 +1632,29 @@ export function App() {
     showToast('Cloud pattern detection and shortage forecast complete');
   };
 
-  const handleResetDemo = () => {
+  const stopDemoPlayback = useCallback(
+    (notify: boolean) => {
+      if (demoCommitTimerRef.current !== null) {
+        window.clearTimeout(demoCommitTimerRef.current);
+        demoCommitTimerRef.current = null;
+      }
+      demoLastExecutedBeatKeyRef.current = -1;
+      setDemoRunning(false);
+      setDemoElapsedMs(0);
+      setDemoStepIndex(0);
+      setDemoBeat('action');
+      setDemoFocusTarget(null);
+      setDemoMinimizeBroadcasts(undefined);
+      setExtensionDemoDirective(null);
+      if (notify) {
+        showToast('Automated demo stopped.');
+      }
+    },
+    [showToast]
+  );
+
+  const resetDemoScenario = () => {
+    resetEpochRef.current += 1;
     clearLocalDatabase();
     const existingById = new Map(campsRef.current.map((c) => [c.id, c]));
     const now = new Date().toISOString();
@@ -1634,6 +1680,7 @@ export function App() {
     setLastResolution(null);
     setLastForecast(null);
     setMessages(INITIAL_MESSAGES);
+    setMeshMessages([]);
 
     for (const c of resetCamps) {
       broadcastCampOverBle(c, { undoOverride: true });
@@ -1644,7 +1691,7 @@ export function App() {
       camps: resetCamps,
       resetDemo: true,
     });
-    if (operatingMode === 'BASE_CAMP_ONLINE') {
+    if (operatingModeRef.current === 'BASE_CAMP_ONLINE') {
       void resetDemoInFirestore({
         camps: resetCamps,
         hazards: INITIAL_HAZARD_ZONES,
@@ -1659,8 +1706,19 @@ export function App() {
   const handleCommitResolutionRef = useRef<() => Promise<void>>(async () => {});
   handleCommitResolutionRef.current = handleCommitResolution;
 
+  const handleResetDemo = () => {
+    if (demoRunning) {
+      stopDemoPlayback(false);
+    }
+    resetDemoScenario();
+  };
+
   const executeDemoBeatRef = useRef<(stepId: DemoStepId, beat: DemoBeat) => void>(() => {});
   executeDemoBeatRef.current = (stepId: DemoStepId, beat: DemoBeat) => {
+    const ensureOnlineForDemo = () => {
+      operatingModeRef.current = 'BASE_CAMP_ONLINE';
+      setOperatingMode('BASE_CAMP_ONLINE');
+    };
     const pushExtDirective = (patch: Omit<ExtensionDemoDirective, 'seq'>) => {
       demoDirectiveSeqRef.current += 1;
       setExtensionDemoDirective({ seq: demoDirectiveSeqRef.current, ...patch });
@@ -1690,8 +1748,8 @@ export function App() {
     if (beat === 'action') {
       switch (stepId) {
         case 'web_tactical_detour': {
-          setOperatingMode('BASE_CAMP_ONLINE');
-          handleResetDemo();
+          ensureOnlineForDemo();
+          resetDemoScenario();
           setDemoMinimizeBroadcasts(false);
           setActiveTab('map');
           pushExtDirective({
@@ -1703,7 +1761,7 @@ export function App() {
           break;
         }
         case 'web_firebase_cctv_vision': {
-          setOperatingMode('BASE_CAMP_ONLINE');
+          ensureOnlineForDemo();
           if (isExtensionMode) {
             pushExtDirective({ tab: 'field', expandProtocolId: '' });
             void handleSendFieldMessage({
@@ -1745,13 +1803,13 @@ export function App() {
           break;
         }
         case 'web_basecamp_broadcast': {
-          setOperatingMode('BASE_CAMP_ONLINE');
+          ensureOnlineForDemo();
           setDemoMinimizeBroadcasts(false);
           setActiveTab('cloud');
           pushExtDirective({ tab: 'mesh', minimizeBroadcasts: false });
           void handleSendBaseCampBroadcast({
             title: 'Base Camp Priority Directive',
-            message: 'Supply convoy arriving at CAMP-01 in 15 min — resume normal intake.',
+            message: 'Supply convoy arriving at CAMP-01 in 15 min; resume normal intake.',
             severity: 'INFO',
           }).catch(() => {});
           break;
@@ -1802,6 +1860,7 @@ export function App() {
     const timer = window.setTimeout(() => {
       rafId = window.requestAnimationFrame(() => {
         clearRings();
+        const el = document.querySelector<HTMLElement>(`[data-demo-target="${demoFocusTarget}"]`);
         if (demoFocusTarget === 'map_overview') {
           const scrollBox = document.querySelector('[data-demo-scroll-container="true"]');
           if (scrollBox) {
@@ -1809,8 +1868,11 @@ export function App() {
           } else {
             window.scrollTo({ top: 0, behavior: 'smooth' });
           }
+          if (el) {
+            el.classList.add(demoBeat === 'effect' ? 'demo-focus-ring-result' : 'demo-focus-ring');
+          }
+          return;
         }
-        const el = document.querySelector<HTMLElement>(`[data-demo-target="${demoFocusTarget}"]`);
         if (el) {
           el.classList.add(demoBeat === 'effect' ? 'demo-focus-ring-result' : 'demo-focus-ring');
           el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
@@ -1832,6 +1894,7 @@ export function App() {
     demoFocusTarget,
     demoBeat,
     activeTab,
+    extensionDemoDirective,
     messages.length,
     meshMessages.length,
     cctvReadings.length,
@@ -1845,9 +1908,12 @@ export function App() {
     const timer = window.setInterval(() => {
       const elapsed = performance.now() - demoStartedAtRef.current;
       if (elapsed >= DEMO_TOTAL_DURATION_MS) {
+        demoLastExecutedBeatKeyRef.current = -1;
         setDemoElapsedMs(DEMO_TOTAL_DURATION_MS);
         setDemoRunning(false);
         setDemoFocusTarget(null);
+        setDemoMinimizeBroadcasts(undefined);
+        setExtensionDemoDirective(null);
         showToast('1:00 Web Command & Firebase AI Logic demo complete.');
         return;
       }
@@ -1877,13 +1943,7 @@ export function App() {
 
   const handleTogglePlayDemo = useCallback(() => {
     if (demoRunning) {
-      if (demoCommitTimerRef.current !== null) {
-        window.clearTimeout(demoCommitTimerRef.current);
-        demoCommitTimerRef.current = null;
-      }
-      setDemoRunning(false);
-      setDemoFocusTarget(null);
-      showToast('Automated demo stopped.');
+      stopDemoPlayback(true);
       return;
     }
     demoStartedAtRef.current = performance.now();
@@ -1893,7 +1953,7 @@ export function App() {
     setDemoBeat('action');
     setDemoRunning(true);
     executeDemoBeatRef.current(DEMO_SEQUENCE_STEPS[0].id, 'action');
-  }, [demoRunning, showToast]);
+  }, [demoRunning, stopDemoPlayback]);
 
   const demoPlayback: DemoPlaybackState = {
     running: demoRunning,

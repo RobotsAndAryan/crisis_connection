@@ -141,7 +141,7 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
           <div className="flex items-center gap-1.5 sm:hidden">
             <button
               onClick={onTogglePlayDemo}
-              aria-label={demoPlaying ? 'Stop automated demo' : 'Play automated 2-minute demo'}
+              aria-label={demoPlaying ? 'Stop automated demo' : 'Play 1:00 Web Command & Firebase AI Logic demo'}
               title={demoPlaying ? 'Stop automated demo' : 'Play 1:00 Web Command & Firebase AI Logic demo'}
               className={`flex h-9 items-center justify-center gap-1 rounded-lg border px-2 text-xs font-semibold transition-colors duration-150 ease-instrument ${
                 demoPlaying

@@ -26,6 +26,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.ParcelUuid
@@ -135,7 +136,7 @@ class BleMeshManager(
     @Volatile
     private var onTextPacketReceived: ((BleMeshTextPacket, String?) -> Unit)? = null
 
-    // Dev-only Android Emulator TCP bridge (connects to scripts/dev-mesh-relay.mjs on host Mac)
+    // Dev-only Android Emulator TCP bridge (strictly DEBUG + Emulator; connects to scripts/dev-mesh-relay.mjs on host Mac)
     private val emuBridgeRunning = AtomicBoolean(false)
     @Volatile
     private var emuBridgeConnected: Boolean = false
@@ -145,8 +146,15 @@ class BleMeshManager(
     private var emuSocket: Socket? = null
     @Volatile
     private var emuOut: OutputStream? = null
-    private val emuWriteExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "crisis-emu-mesh-tx").apply { isDaemon = true }
+    private val emuWriteExecutor by lazy {
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "crisis-emu-mesh-tx").apply { isDaemon = true }
+        }
+    }
+
+    private fun isDevBridgeAllowed(): Boolean {
+        val isDebuggable = (appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        return BuildConfig.DEBUG && isDebuggable && isAndroidEmulator()
     }
 
     @Volatile
@@ -180,7 +188,9 @@ class BleMeshManager(
                 BluetoothAdapter.STATE_TURNING_OFF,
                 BluetoothAdapter.STATE_OFF -> {
                     teardownRadioComponents()
-                    _bleStatus.value = BleMeshStatus.BLUETOOTH_OFF
+                    if (!emuBridgeConnected) {
+                        _bleStatus.value = BleMeshStatus.BLUETOOTH_OFF
+                    }
                 }
             }
         }
@@ -209,7 +219,7 @@ class BleMeshManager(
         started = true
         registerStateReceiverIfNeeded()
         startRadioComponents()
-        if (isAndroidEmulator()) {
+        if (isDevBridgeAllowed()) {
             startEmulatorDevBridge()
         }
     }
@@ -486,43 +496,44 @@ class BleMeshManager(
 
     @SuppressLint("MissingPermission")
     private fun sendPayloadToPeers(payload: ByteArray, excludeAddress: String?) {
-        if (!hasRequiredPermissions()) return
-
-        // 1. Notify all subscribed Centrals (Web Bluetooth, iOS Central, Android Central)
-        val server = gattServer
-        val characteristic = meshCharacteristic
-        if (server != null && characteristic != null) {
-            subscribedServerDevices.forEach { (address, device) ->
-                if (address == excludeAddress) return@forEach
-                try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        server.notifyCharacteristicChanged(device, characteristic, false, payload)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        characteristic.value = payload
-                        @Suppress("DEPRECATION")
-                        server.notifyCharacteristicChanged(device, characteristic, false)
+        if (hasRequiredPermissions()) {
+            // 1. Notify all subscribed Centrals (Web Bluetooth, iOS Central, Android Central)
+            val server = gattServer
+            val characteristic = meshCharacteristic
+            if (server != null && characteristic != null) {
+                subscribedServerDevices.forEach { (address, device) ->
+                    if (address == excludeAddress) return@forEach
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            server.notifyCharacteristicChanged(device, characteristic, false, payload)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            characteristic.value = payload
+                            @Suppress("DEPRECATION")
+                            server.notifyCharacteristicChanged(device, characteristic, false)
+                        }
+                    } catch (_: SecurityException) {
+                        _bleStatus.value = BleMeshStatus.PERMISSION_REQUIRED
+                    } catch (_: Throwable) {
                     }
-                } catch (_: SecurityException) {
-                    _bleStatus.value = BleMeshStatus.PERMISSION_REQUIRED
-                } catch (_: Throwable) {
                 }
+            }
+
+            // 2. Write to all connected Peripheral peers (iOS Peripheral, Android Peripheral)
+            connectedClients.forEach { (address, peer) ->
+                if (address == excludeAddress) return@forEach
+                enqueueClientWrite(peer, payload)
             }
         }
 
-        // 2. Write to all connected Peripheral peers (iOS Peripheral, Android Peripheral)
-        connectedClients.forEach { (address, peer) ->
-            if (address == excludeAddress) return@forEach
-            enqueueClientWrite(peer, payload)
-        }
-
-        // 3. Dev-only Emulator bridge relay (when running on Android Studio AVD)
-        if (emuBridgeConnected && excludeAddress != EMU_BRIDGE_ADDRESS) {
+        // 3. Dev-only Emulator bridge relay (strictly DEBUG + Android Studio AVD)
+        if (isDevBridgeAllowed() && emuBridgeConnected && excludeAddress != EMU_BRIDGE_ADDRESS) {
             sendEmulatorDevBridgePayload(payload)
         }
     }
 
     private fun startEmulatorDevBridge() {
+        if (!isDevBridgeAllowed()) return
         if (!emuBridgeRunning.compareAndSet(false, true)) return
         Thread({
             val hosts = listOf("127.0.0.1", "10.0.2.2")
@@ -581,6 +592,7 @@ class BleMeshManager(
                         runCatching { socket?.close() }
                         if (wasConnected) {
                             updatePeerCount()
+                            if (started) startRadioComponents()
                         }
                     }
                     if (connectedAny) break

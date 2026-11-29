@@ -330,6 +330,22 @@ class BleMeshPacketTest {
         )
         assertTrue(leastBeds.contains("fewest open beds"))
         assertFalse(leastBeds.contains("Valley Clinic Annex"))
+
+        val cleanWaterAns = repo.buildLocalFallback(
+            "Which operational camp has the most clean water reserves right now?",
+            ranked,
+            camps
+        )
+        assertTrue(cleanWaterAns.contains("Meridian Central Base Camp"))
+        assertTrue(cleanWaterAns.contains("4200 L"))
+
+        val closestAns = repo.buildLocalFallback(
+            "Which operational camp is closest right now?",
+            ranked,
+            camps
+        )
+        assertTrue(closestAns.contains("Closest operational camp:"))
+        assertFalse(closestAns.contains("\u2014"))
     }
 
     @Test

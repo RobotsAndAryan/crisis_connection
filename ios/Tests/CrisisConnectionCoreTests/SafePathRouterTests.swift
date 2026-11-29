@@ -642,6 +642,22 @@ final class SafePathRouterTests: XCTestCase {
         )
         XCTAssertTrue(leastBeds.contains("fewest open beds"))
         XCTAssertFalse(leastBeds.contains("Valley Clinic Annex"))
+
+        let cleanWater = HybridAiService.buildLocalFallback(
+            query: "Which operational camp has the most clean water reserves right now?",
+            ranked: ranked,
+            camps: camps
+        )
+        XCTAssertTrue(cleanWater.contains("Meridian Central Base Camp"))
+        XCTAssertTrue(cleanWater.contains("4200 L"))
+
+        let closest = HybridAiService.buildLocalFallback(
+            query: "Which operational camp is closest right now?",
+            ranked: ranked,
+            camps: camps
+        )
+        XCTAssertTrue(closest.contains("Closest operational camp:"))
+        XCTAssertFalse(closest.contains("\u{2014}"))
     }
 
     func testNetworkPolicyStaysOnlineOnMobileDataAndSwitchesOfflineWhenSignalLostOrDeadWifi() {

@@ -664,7 +664,7 @@ class HybridAiRepository(context: Context? = null) {
                 probeOnDeviceStatus()
                 WarmUpResult(
                     warmed = false,
-                    summary = if (gemmaEngine != null && status != OnDeviceModelStatus.DOWNLOADING) {
+                    summary = if (gemmaEngine != null && gemmaEngine.isRuntimeSupported() && status != OnDeviceModelStatus.DOWNLOADING) {
                         "Offline pack cached. Open Field AI to download Local Gemma 4 for offline neural AI."
                     } else {
                         "Offline pack cached. $detail (rules fallback active offline)."
@@ -1142,7 +1142,7 @@ class HybridAiRepository(context: Context? = null) {
                     val chosen = if (asksClosest) ranked.minByOrNull { it.distanceKm } else ranked.maxByOrNull { it.distanceKm }
                     if (chosen != null) {
                         val label = if (asksClosest) "Closest" else "Farthest"
-                        return "$label operational camp: ${chosen.camp.name} (${chosen.camp.code}) — ${chosen.distanceKm} km (~${chosen.etaMinutes} min), ${chosen.camp.availableBeds}/${chosen.camp.totalBeds} open beds, safety ${chosen.camp.safetyLevel}/10."
+                        return "$label operational camp: ${chosen.camp.name} (${chosen.camp.code}) · ${chosen.distanceKm} km (~${chosen.etaMinutes} min), ${chosen.camp.availableBeds}/${chosen.camp.totalBeds} open beds, safety ${chosen.camp.safetyLevel}/10."
                     }
                 }
             }
