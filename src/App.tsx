@@ -163,6 +163,189 @@ function formatBroadcastText(title: string, message: string): string {
   return cleanMessage || cleanTitle;
 }
 
+export interface DemoConflictCommitSchedule {
+  inspectDelayMs: number;
+  pressDurationMs: number;
+  commitAtElapsedMs: number;
+}
+
+/**
+ * Computes the Step 3 (`web_firebase_conflict_diff`) inspect -> simulated button press -> commit
+ * schedule once `lastResolution` has actually rendered, adapting gracefully if Cloud Gemini took
+ * longer than expected so the commit always finishes cleanly before Step 4 starts at `stepEndMs`.
+ */
+export function computeDemoConflictCommitSchedule(params: {
+  elapsedMs: number;
+  stepEndMs: number;
+  preferredInspectMs?: number;
+  preferredPressMs?: number;
+  minPostCommitBufferMs?: number;
+}): DemoConflictCommitSchedule {
+  const preferredInspect = params.preferredInspectMs ?? 2700;
+  const preferredPress = params.preferredPressMs ?? 700;
+  const postBuffer = params.minPostCommitBufferMs ?? 1500;
+  const remainingMs = Math.max(0, params.stepEndMs - params.elapsedMs);
+
+  if (remainingMs >= preferredInspect + preferredPress + postBuffer) {
+    return {
+      inspectDelayMs: preferredInspect,
+      pressDurationMs: preferredPress,
+      commitAtElapsedMs: params.elapsedMs + preferredInspect + preferredPress,
+    };
+  }
+
+  if (remainingMs <= 300) {
+    const quickPress = Math.min(200, remainingMs);
+    return {
+      inspectDelayMs: 0,
+      pressDurationMs: quickPress,
+      commitAtElapsedMs: params.elapsedMs + quickPress,
+    };
+  }
+
+  const reservedAfterCommit = Math.min(postBuffer, Math.floor(remainingMs * 0.35));
+  const budgetForInspectAndPress = Math.max(0, remainingMs - reservedAfterCommit);
+  const pressDurationMs = Math.min(
+    preferredPress,
+    Math.max(250, Math.floor(budgetForInspectAndPress * 0.4))
+  );
+  const inspectDelayMs = Math.max(
+    0,
+    Math.min(preferredInspect, budgetForInspectAndPress - pressDurationMs)
+  );
+  return {
+    inspectDelayMs,
+    pressDurationMs,
+    commitAtElapsedMs: params.elapsedMs + inspectDelayMs + pressDurationMs,
+  };
+}
+
+/**
+ * Pure state transition for committing a reconciled conflict resolution:
+ * updates affected camps, resolves all queued field reports, records audit logs and critical alerts,
+ * and clears `lastResolution` to `null` so the diff card and commit button vanish cleanly from view.
+ */
+export function applyConflictResolutionCommit(params: {
+  resolution: ConflictResolutionResult;
+  camps: AidCamp[];
+  reports: FieldReport[];
+  alerts: EmergencyAlert[];
+  uncertaintyLogs: UncertaintyLogEntry[];
+  cctvReadings: CctvBedAnalysisResult[];
+  cloudReportIds?: ReadonlySet<string>;
+  nowIso?: string;
+}): {
+  nextCamps: AidCamp[];
+  nextReports: FieldReport[];
+  newAlerts: EmergencyAlert[];
+  nextAlerts: EmergencyAlert[];
+  nextUncertaintyLogs: UncertaintyLogEntry[];
+  nextLastResolution: null;
+  reconciledCampIds: Set<string>;
+  cloudReportsToMarkResolved: FieldReport[];
+} {
+  const now = params.nowIso ?? new Date().toISOString();
+  const reconciledList = Array.isArray(params.resolution.reconciledCamps)
+    ? params.resolution.reconciledCamps
+    : [];
+  const updateMap = new Map(reconciledList.map((u) => [u.campId, u]));
+  const reconciledCampIds = new Set(reconciledList.map((u) => u.campId));
+
+  const nextCamps: AidCamp[] = params.camps.map((c) => {
+    const u = updateMap.get(c.id);
+    if (!u) return c;
+    return {
+      ...c,
+      availableBeds: u.resolvedBeds,
+      safetyLevel: u.resolvedSafety,
+      dangerLevel: Math.max(1, 11 - u.resolvedSafety),
+      status: u.resolvedStatus,
+      uncertaintyScore: u.uncertaintyPct,
+      uncertaintyNotes: u.uncertaintyReason,
+      lastUpdated: now,
+      lastUpdatedBy: 'Cloud Gemini Reconciliation',
+      version: c.version + 2,
+      history: [
+        ...c.history,
+        {
+          timestamp: now,
+          availableBeds: u.resolvedBeds,
+          safetyLevel: u.resolvedSafety,
+          status: u.resolvedStatus,
+          note: `Cloud conflict resolution (${u.confidenceLabel} confidence)`,
+        },
+      ],
+    };
+  });
+
+  const stamp = Date.now();
+  const newAlerts: EmergencyAlert[] = reconciledList
+    .filter((u) => u.triggerEmergencyAlert)
+    .map((u) => ({
+      id: `alert-res-${u.campId}-${stamp}`,
+      severity: 'CRITICAL' as const,
+      title: `Cloud alert: ${u.campName} (${u.resolvedStatus.toLowerCase()})`,
+      message: `${u.conflictSummary} Safety ${u.resolvedSafety}/10 (${u.uncertaintyPct}% uncertainty).`,
+      campId: u.campId,
+      timestamp: now,
+      source: 'Cloud Gemini Reconciliation',
+      acknowledged: false,
+      propagatedViaMesh: true,
+    }));
+
+  const nextUncertaintyLogs: UncertaintyLogEntry[] = [
+    ...reconciledList.map((u) => ({
+      id: `unc-res-${u.campId}-${stamp}`,
+      timestamp: now,
+      campId: u.campId,
+      campName: u.campName,
+      uncertaintyPct: u.uncertaintyPct,
+      reason: u.uncertaintyReason,
+      sourcesInvolved: [
+        'Cloud Gemini',
+        'Field Reports',
+        ...(params.cctvReadings.some((r) => r.campId === u.campId) ? ['CCTV Sensor'] : []),
+      ],
+      status: u.uncertaintyPct <= 35 ? ('RESOLVED' as const) : ('OPEN' as const),
+      resolutionNote: u.conflictSummary,
+    })),
+    ...params.uncertaintyLogs.map((entry) =>
+      entry.campId && reconciledCampIds.has(entry.campId) && entry.status === 'OPEN'
+        ? {
+            ...entry,
+            status: 'RESOLVED' as const,
+            resolutionNote: 'Superseded by Cloud Gemini reconciliation commit.',
+          }
+        : entry
+    ),
+  ];
+
+  const cloudReportsToMarkResolved: FieldReport[] = params.reports
+    .filter(
+      (r) =>
+        !r.resolved &&
+        (r.syncedToCloud || Boolean(params.cloudReportIds?.has(r.id)))
+    )
+    .map((r) => ({ ...r, syncedToCloud: true, resolved: true }));
+
+  const nextReports: FieldReport[] = params.reports.map((r) => ({
+    ...r,
+    syncedToCloud: true,
+    resolved: true,
+  }));
+
+  return {
+    nextCamps,
+    nextReports,
+    newAlerts,
+    nextAlerts: newAlerts.length > 0 ? [...newAlerts, ...params.alerts] : params.alerts,
+    nextUncertaintyLogs,
+    nextLastResolution: null,
+    reconciledCampIds,
+    cloudReportsToMarkResolved,
+  };
+}
+
 export function App() {
   const isExtensionMode = useMemo(() => isChromeExtensionPanel(), []);
   const cached = useMemo(() => loadLocalDatabase(), []);
@@ -191,6 +374,9 @@ export function App() {
   const [cctvReadings, setCctvReadings] = useState<CctvBedAnalysisResult[]>([]);
   const [lastResolution, setLastResolution] = useState<ConflictResolutionResult | null>(null);
   const [lastForecast, setLastForecast] = useState<ShortageForecastResult | null>(null);
+  const [resolvingConflicts, setResolvingConflicts] = useState(false);
+  const [committingResolution, setCommittingResolution] = useState(false);
+  const [demoPressingCommit, setDemoPressingCommit] = useState(false);
 
   const [peers, setPeers] = useState<MeshPeer[]>(INITIAL_MESH_PEERS);
   const [syncEvents, setSyncEvents] = useState<MeshSyncEvent[]>([]);
@@ -219,7 +405,12 @@ export function App() {
   const demoStartedAtRef = useRef<number>(0);
   const demoLastExecutedBeatKeyRef = useRef<number>(-1);
   const demoDirectiveSeqRef = useRef<number>(0);
+  const demoInspectTimerRef = useRef<number | null>(null);
   const demoCommitTimerRef = useRef<number | null>(null);
+  const demoStep3CommitArmedRef = useRef<boolean>(false);
+  const demoStep3CommitScheduledRef = useRef<boolean>(false);
+  const committingResolutionRef = useRef<boolean>(false);
+  const resolutionEpochRef = useRef<number>(0);
   const resetEpochRef = useRef<number>(0);
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -250,17 +441,46 @@ export function App() {
   const campsRef = useRef(camps);
   const alertsRef = useRef(alerts);
   const reportsRef = useRef(reports);
+  const uncertaintyLogsRef = useRef(uncertaintyLogs);
+  const cctvReadingsRef = useRef(cctvReadings);
+  const lastResolutionRef = useRef(lastResolution);
   const operatingModeRef = useRef(operatingMode);
+  const demoRunningRef = useRef(demoRunning);
   const lastBleFingerprintByCampRef = useRef<Map<string, string>>(
     new Map(camps.map((c) => [c.id, campBleFingerprint(c)]))
   );
   const firestoreHydratedRef = useRef<boolean>(false);
   const knownCloudAlertIdsRef = useRef<Set<string>>(new Set());
+  const cloudReportIdsRef = useRef<Set<string>>(new Set());
+  const locallyResolvedReportIdsRef = useRef<Set<string>>(new Set());
 
   campsRef.current = camps;
   alertsRef.current = alerts;
   reportsRef.current = reports;
+  uncertaintyLogsRef.current = uncertaintyLogs;
+  cctvReadingsRef.current = cctvReadings;
+  lastResolutionRef.current = lastResolution;
   operatingModeRef.current = operatingMode;
+  demoRunningRef.current = demoRunning;
+
+  const clearDemoCommitTimers = useCallback(() => {
+    if (demoInspectTimerRef.current !== null) {
+      window.clearTimeout(demoInspectTimerRef.current);
+      demoInspectTimerRef.current = null;
+    }
+    if (demoCommitTimerRef.current !== null) {
+      window.clearTimeout(demoCommitTimerRef.current);
+      demoCommitTimerRef.current = null;
+    }
+    demoStep3CommitScheduledRef.current = false;
+    setDemoPressingCommit(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearDemoCommitTimers();
+    };
+  }, [clearDemoCommitTimers]);
 
   const broadcastCampOverBle = useCallback(
     (camp: AidCamp, opts?: { undoOverride?: boolean }) => {
@@ -419,8 +639,12 @@ export function App() {
       }
     });
     const unsubReports = subscribeToFirestoreReports((cloudReports) => {
+      cloudReportIdsRef.current = new Set(cloudReports.map((r) => r.id));
+      const normalizedCloud = cloudReports.map((r) =>
+        locallyResolvedReportIdsRef.current.has(r.id) ? { ...r, resolved: true } : r
+      );
       setReports((prev) =>
-        mergeById(prev, cloudReports, seenReportIds, 'start').sort((a, b) =>
+        mergeById(prev, normalizedCloud, seenReportIds, 'start').sort((a, b) =>
           b.timestamp.localeCompare(a.timestamp)
         )
       );
@@ -889,6 +1113,10 @@ export function App() {
 
       if (packet.resetDemo && packet.camps && packet.camps.length > 0) {
         resetEpochRef.current += 1;
+        resolutionEpochRef.current += 1;
+        locallyResolvedReportIdsRef.current.clear();
+        clearDemoCommitTimers();
+        demoStep3CommitArmedRef.current = false;
         clearLocalDatabase();
         for (const c of packet.camps) {
           lastBleFingerprintByCampRef.current.set(c.id, campBleFingerprint(c));
@@ -1004,7 +1232,7 @@ export function App() {
     });
 
     return () => transceiver.close();
-  }, [showToast]);
+  }, [clearDemoCommitTimers, showToast]);
 
   const triggerMeshGossip = useCallback(
     (manual = false) => {
@@ -1485,131 +1713,157 @@ export function App() {
 
   const handleResolveConflicts = async () => {
     const epoch = resetEpochRef.current;
-    const unresolved = reports.filter((r) => !r.resolved);
-    const result = await resolveConflictsCloud({
-      camps,
-      pendingReports: unresolved,
-      cctvReadings,
-    });
-    if (resetEpochRef.current !== epoch) return;
-    setLastResolution(result);
-    recordTelemetry({
-      taskType: 'CONFLICT_RESOLUTION',
-      requestedMode: InferenceMode.ONLY_IN_CLOUD,
-      actualSource: result.inferenceSource,
-      modelName: firebaseState.remoteParams.cloudModelName,
-      latencyMs: result.latencyMs,
-      multimodal: false,
-    });
-    showToast(`Reconciled ${result.reconciledCamps.length} aid camp(s). Review and commit`);
+    const resEpoch = resolutionEpochRef.current;
+    const currentCamps = campsRef.current;
+    const unresolved = reportsRef.current.filter((r) => !r.resolved);
+    const currentCctv = cctvReadingsRef.current;
+    if (unresolved.length === 0 && currentCctv.length === 0) return;
+
+    setResolvingConflicts(true);
+    try {
+      const result = await resolveConflictsCloud({
+        camps: currentCamps,
+        pendingReports: unresolved,
+        cctvReadings: currentCctv,
+      });
+      if (resetEpochRef.current !== epoch || resolutionEpochRef.current !== resEpoch) return;
+      if (!result.reconciledCamps || result.reconciledCamps.length === 0) return;
+      lastResolutionRef.current = result;
+      setLastResolution(result);
+      recordTelemetry({
+        taskType: 'CONFLICT_RESOLUTION',
+        requestedMode: InferenceMode.ONLY_IN_CLOUD,
+        actualSource: result.inferenceSource,
+        modelName: firebaseState.remoteParams.cloudModelName,
+        latencyMs: result.latencyMs,
+        multimodal: false,
+      });
+      showToast(`Reconciled ${result.reconciledCamps.length} aid camp(s). Review and commit`);
+    } finally {
+      if (resetEpochRef.current === epoch) {
+        setResolvingConflicts(false);
+      }
+    }
+  };
+
+  const commitResolutionInternal = async (options?: {
+    minVisualFeedbackMs?: number;
+    preserveDemoPress?: boolean;
+  }): Promise<boolean> => {
+    const resolution = lastResolutionRef.current;
+    if (!resolution || committingResolutionRef.current) return false;
+
+    const epoch = resetEpochRef.current;
+    committingResolutionRef.current = true;
+    setCommittingResolution(true);
+    // Cancel any pending automated demo timers (e.g. if user clicked Commit manually mid-demo)
+    if (options?.preserveDemoPress) {
+      if (demoInspectTimerRef.current !== null) {
+        window.clearTimeout(demoInspectTimerRef.current);
+        demoInspectTimerRef.current = null;
+      }
+      if (demoCommitTimerRef.current !== null) {
+        window.clearTimeout(demoCommitTimerRef.current);
+        demoCommitTimerRef.current = null;
+      }
+      demoStep3CommitScheduledRef.current = false;
+    } else {
+      clearDemoCommitTimers();
+    }
+    demoStep3CommitArmedRef.current = false;
+
+    try {
+      const currentCamps = campsRef.current;
+      const currentReports = reportsRef.current;
+      const currentAlerts = alertsRef.current;
+      const currentUncertainty = uncertaintyLogsRef.current;
+      const currentCctv = cctvReadingsRef.current;
+
+      const committed = applyConflictResolutionCommit({
+        resolution,
+        camps: currentCamps,
+        reports: currentReports,
+        alerts: currentAlerts,
+        uncertaintyLogs: currentUncertainty,
+        cctvReadings: currentCctv,
+        cloudReportIds: cloudReportIdsRef.current,
+      });
+
+      const feedbackMs = options?.minVisualFeedbackMs ?? 320;
+      const syncPromise: Promise<{ synced: boolean; count: number; error?: string }> =
+        operatingModeRef.current === 'BASE_CAMP_ONLINE'
+          ? syncStateToFirestore({
+              camps: committed.nextCamps,
+              alerts: committed.nextAlerts,
+              uncertaintyLogs: committed.nextUncertaintyLogs,
+            })
+          : Promise.resolve({ synced: false, count: 0 });
+
+      if (
+        operatingModeRef.current === 'BASE_CAMP_ONLINE' &&
+        committed.cloudReportsToMarkResolved.length > 0
+      ) {
+        void Promise.all(
+          committed.cloudReportsToMarkResolved.map((rep) => saveFieldReportToFirestore(rep))
+        );
+      }
+
+      const [, syncRes] = await Promise.all([
+        feedbackMs > 0
+          ? new Promise<void>((resolve) => window.setTimeout(resolve, feedbackMs))
+          : Promise.resolve(),
+        Promise.race([
+          syncPromise,
+          new Promise<{ synced: boolean; count: number }>((resolve) =>
+            window.setTimeout(() => resolve({ synced: false, count: 0 }), 1200)
+          ),
+        ]),
+      ]);
+
+      if (resetEpochRef.current !== epoch) return false;
+
+      // Record resolved IDs so in-flight Firestore snapshots cannot resurrect committed reports
+      for (const rep of committed.nextReports) {
+        locallyResolvedReportIdsRef.current.add(rep.id);
+      }
+      resolutionEpochRef.current += 1;
+      lastResolutionRef.current = null;
+
+      setCamps(committed.nextCamps);
+      setReports((prev) => prev.map((r) => ({ ...r, syncedToCloud: true, resolved: true })));
+      setUncertaintyLogs(committed.nextUncertaintyLogs);
+      if (committed.newAlerts.length > 0) {
+        setAlerts((prev) => [...committed.newAlerts, ...prev]);
+      }
+      setLastResolution(null);
+
+      transceiverRef.current?.broadcast({
+        type: 'MESH_GOSSIP_SYNC',
+        cycleSec: adaptiveCycle.cycleSec,
+        camps: committed.nextCamps,
+        alerts: committed.newAlerts,
+      });
+      for (const c of committed.nextCamps) {
+        if (committed.reconciledCampIds.has(c.id)) {
+          broadcastCampOverBle(c);
+        }
+      }
+
+      showToast(
+        syncRes.synced
+          ? `Committed to Cloud Firestore (${syncRes.count} docs) and broadcast to field devices`
+          : 'Committed to Base camp DB and broadcast to local mesh peers'
+      );
+      return true;
+    } finally {
+      committingResolutionRef.current = false;
+      setCommittingResolution(false);
+      setDemoPressingCommit(false);
+    }
   };
 
   const handleCommitResolution = async () => {
-    if (!lastResolution) return;
-    const now = new Date().toISOString();
-
-    const updateMap = new Map(lastResolution.reconciledCamps.map((u) => [u.campId, u]));
-
-    const nextCamps: AidCamp[] = camps.map((c) => {
-      const u = updateMap.get(c.id);
-      if (!u) return c;
-      return {
-        ...c,
-        availableBeds: u.resolvedBeds,
-        safetyLevel: u.resolvedSafety,
-        dangerLevel: Math.max(1, 11 - u.resolvedSafety),
-        status: u.resolvedStatus,
-        uncertaintyScore: u.uncertaintyPct,
-        uncertaintyNotes: u.uncertaintyReason,
-        lastUpdated: now,
-        lastUpdatedBy: 'Cloud Gemini Reconciliation',
-        version: c.version + 2,
-        history: [
-          ...c.history,
-          {
-            timestamp: now,
-            availableBeds: u.resolvedBeds,
-            safetyLevel: u.resolvedSafety,
-            status: u.resolvedStatus,
-            note: `Cloud conflict resolution (${u.confidenceLabel} confidence)`,
-          },
-        ],
-      };
-    });
-
-    const newAlerts: EmergencyAlert[] = lastResolution.reconciledCamps
-      .filter((u) => u.triggerEmergencyAlert)
-      .map((u) => ({
-        id: `alert-res-${u.campId}-${Date.now()}`,
-        severity: 'CRITICAL' as const,
-        title: `Cloud alert: ${u.campName} (${u.resolvedStatus.toLowerCase()})`,
-        message: `${u.conflictSummary} Safety ${u.resolvedSafety}/10 (${u.uncertaintyPct}% uncertainty).`,
-        campId: u.campId,
-        timestamp: now,
-        source: 'Cloud Gemini Reconciliation',
-        acknowledged: false,
-        propagatedViaMesh: true,
-      }));
-
-    const resolvedCampIds = new Set(lastResolution.reconciledCamps.map((u) => u.campId));
-    const nextUncertainty: UncertaintyLogEntry[] = [
-      ...lastResolution.reconciledCamps.map((u) => ({
-        id: `unc-res-${u.campId}-${Date.now()}`,
-        timestamp: now,
-        campId: u.campId,
-        campName: u.campName,
-        uncertaintyPct: u.uncertaintyPct,
-        reason: u.uncertaintyReason,
-        sourcesInvolved: [
-          'Cloud Gemini',
-          'Field Reports',
-          ...(cctvReadings.some((r) => r.campId === u.campId) ? ['CCTV Sensor'] : []),
-        ],
-        status: u.uncertaintyPct <= 35 ? ('RESOLVED' as const) : ('OPEN' as const),
-        resolutionNote: u.conflictSummary,
-      })),
-      ...uncertaintyLogs.map((entry) =>
-        entry.campId && resolvedCampIds.has(entry.campId) && entry.status === 'OPEN'
-          ? {
-              ...entry,
-              status: 'RESOLVED' as const,
-              resolutionNote: 'Superseded by Cloud Gemini reconciliation commit.',
-            }
-          : entry
-      ),
-    ];
-
-    setCamps(nextCamps);
-    setReports((prev) => prev.map((r) => ({ ...r, syncedToCloud: true, resolved: true })));
-    setUncertaintyLogs(nextUncertainty);
-    if (newAlerts.length > 0) {
-      setAlerts((prev) => [...newAlerts, ...prev]);
-    }
-    setLastResolution(null);
-
-    const syncRes = await syncStateToFirestore({
-      camps: nextCamps,
-      alerts: [...newAlerts, ...alerts],
-      uncertaintyLogs: nextUncertainty,
-    });
-
-    transceiverRef.current?.broadcast({
-      type: 'MESH_GOSSIP_SYNC',
-      cycleSec: adaptiveCycle.cycleSec,
-      camps: nextCamps,
-      alerts: newAlerts,
-    });
-    for (const c of nextCamps) {
-      if (updateMap.has(c.id)) {
-        broadcastCampOverBle(c);
-      }
-    }
-
-    showToast(
-      syncRes.synced
-        ? `Committed to Cloud Firestore (${syncRes.count} docs) and broadcast to field devices`
-        : 'Committed to Base camp DB and broadcast to local mesh peers'
-    );
+    await commitResolutionInternal({ minVisualFeedbackMs: 320 });
   };
 
   const handleRunPatternForecast = async () => {
@@ -1634,10 +1888,8 @@ export function App() {
 
   const stopDemoPlayback = useCallback(
     (notify: boolean) => {
-      if (demoCommitTimerRef.current !== null) {
-        window.clearTimeout(demoCommitTimerRef.current);
-        demoCommitTimerRef.current = null;
-      }
+      clearDemoCommitTimers();
+      demoStep3CommitArmedRef.current = false;
       demoLastExecutedBeatKeyRef.current = -1;
       setDemoRunning(false);
       setDemoElapsedMs(0);
@@ -1650,11 +1902,17 @@ export function App() {
         showToast('Automated demo stopped.');
       }
     },
-    [showToast]
+    [clearDemoCommitTimers, showToast]
   );
 
   const resetDemoScenario = () => {
     resetEpochRef.current += 1;
+    resolutionEpochRef.current += 1;
+    locallyResolvedReportIdsRef.current.clear();
+    clearDemoCommitTimers();
+    demoStep3CommitArmedRef.current = false;
+    committingResolutionRef.current = false;
+    lastResolutionRef.current = null;
     clearLocalDatabase();
     const existingById = new Map(campsRef.current.map((c) => [c.id, c]));
     const now = new Date().toISOString();
@@ -1679,6 +1937,8 @@ export function App() {
     setCctvReadings([]);
     setLastResolution(null);
     setLastForecast(null);
+    setResolvingConflicts(false);
+    setCommittingResolution(false);
     setMessages(INITIAL_MESSAGES);
     setMeshMessages([]);
 
@@ -1703,8 +1963,10 @@ export function App() {
     showToast('Demo scenario reset across local cache, mesh, and cloud');
   };
 
-  const handleCommitResolutionRef = useRef<() => Promise<void>>(async () => {});
-  handleCommitResolutionRef.current = handleCommitResolution;
+  const commitResolutionInternalRef = useRef<
+    (options?: { minVisualFeedbackMs?: number; preserveDemoPress?: boolean }) => Promise<boolean>
+  >(async () => false);
+  commitResolutionInternalRef.current = commitResolutionInternal;
 
   const handleResetDemo = () => {
     if (demoRunning) {
@@ -1785,6 +2047,8 @@ export function App() {
           if (isExtensionMode) {
             pushExtDirective({ tab: 'field', expandProtocolId: 'proto-cpr' });
           } else {
+            clearDemoCommitTimers();
+            demoStep3CommitArmedRef.current = true;
             setActiveTab('cloud');
             void handleResolveConflicts();
           }
@@ -1828,20 +2092,87 @@ export function App() {
       return;
     }
 
-    // Beat 2 ('effect'): scroll & highlight where Firebase AI Logic / dispatch took effect
-    if (stepId === 'web_firebase_conflict_diff' && !isExtensionMode) {
-      if (demoCommitTimerRef.current !== null) {
-        window.clearTimeout(demoCommitTimerRef.current);
-      }
-      // Let viewer inspect the reconciled before-and-after update for ~3.8s, then commit & broadcast live
-      demoCommitTimerRef.current = window.setTimeout(() => {
-        demoCommitTimerRef.current = null;
-        void handleCommitResolutionRef.current().then(() => {
-          setDemoFocusTarget('conflict_workbench');
-        });
-      }, 3800);
-    }
+    // Beat 2 ('effect'): scroll & highlight where Firebase AI Logic / dispatch took effect.
+    // Step 3 commit is driven reactively by the `useEffect` below once `lastResolution` actually renders.
   };
+
+  // Reactive Step 3 (`web_firebase_conflict_diff`) inspect -> simulated button press -> commit lifecycle.
+  // Never fires a blind timer onto `null`: waits until `lastResolution` renders, gives the viewer
+  // ~2.7s to compare before/after truth, visibly depresses the "Commit reconciled truth and broadcast"
+  // button for ~700ms, then commits so the diff card + button + queued reports vanish cleanly before Step 4.
+  useEffect(() => {
+    if (isExtensionMode) return;
+    if (!demoRunning) {
+      clearDemoCommitTimers();
+      demoStep3CommitArmedRef.current = false;
+      return;
+    }
+
+    const currentStep = DEMO_SEQUENCE_STEPS[demoStepIndex];
+    if (!currentStep) return;
+    if (!demoStep3CommitArmedRef.current || !lastResolution) return;
+    if (demoStep3CommitScheduledRef.current || committingResolutionRef.current) return;
+
+    // During Beat 1 of Step 3, keep the workbench focused while reconciliation runs/displays;
+    // begin the inspect -> press -> commit sequence once Beat 2 ('effect') focuses `conflict_diff`.
+    if (currentStep.id === 'web_firebase_conflict_diff' && demoBeat !== 'effect') {
+      return;
+    }
+
+    demoStep3CommitScheduledRef.current = true;
+
+    const triggerCommit = () => {
+      demoCommitTimerRef.current = null;
+      demoStep3CommitArmedRef.current = false;
+      demoStep3CommitScheduledRef.current = false;
+      void commitResolutionInternalRef
+        .current({ minVisualFeedbackMs: 0, preserveDemoPress: true })
+        .then((committed) => {
+          if (committed && demoRunningRef.current) {
+            const activeIdx = resolveDemoStepIndex(performance.now() - demoStartedAtRef.current);
+            if (DEMO_SEQUENCE_STEPS[activeIdx]?.id === 'web_firebase_conflict_diff') {
+              setDemoFocusTarget('conflict_workbench');
+            }
+          }
+        });
+    };
+
+    // If Cloud Gemini returned late after Step 3 ended, commit immediately so an uncommitted diff never lingers.
+    if (currentStep.id !== 'web_firebase_conflict_diff') {
+      triggerCommit();
+      return;
+    }
+
+    const step3Spec = DEMO_SEQUENCE_STEPS.find((s) => s.id === 'web_firebase_conflict_diff');
+    const stepEndMs = step3Spec ? step3Spec.offsetMs + step3Spec.durationMs : 33_000;
+    const nowElapsedMs = performance.now() - demoStartedAtRef.current;
+    const schedule = computeDemoConflictCommitSchedule({
+      elapsedMs: nowElapsedMs,
+      stepEndMs,
+    });
+
+    demoInspectTimerRef.current = window.setTimeout(() => {
+      demoInspectTimerRef.current = null;
+      if (
+        !demoRunningRef.current ||
+        !lastResolutionRef.current ||
+        committingResolutionRef.current
+      ) {
+        demoStep3CommitScheduledRef.current = false;
+        return;
+      }
+      // Visibly simulate pressing the "Commit reconciled truth and broadcast" button
+      setDemoPressingCommit(true);
+      demoCommitTimerRef.current = window.setTimeout(triggerCommit, schedule.pressDurationMs);
+    }, schedule.inspectDelayMs);
+  }, [
+    demoRunning,
+    demoStepIndex,
+    demoBeat,
+    lastResolution,
+    isExtensionMode,
+    clearDemoCommitTimers,
+  ]);
 
   // Auto-scroll to the active demo target and highlight it cleanly without obscuring top panels
   useEffect(() => {
@@ -1908,6 +2239,8 @@ export function App() {
     const timer = window.setInterval(() => {
       const elapsed = performance.now() - demoStartedAtRef.current;
       if (elapsed >= DEMO_TOTAL_DURATION_MS) {
+        clearDemoCommitTimers();
+        demoStep3CommitArmedRef.current = false;
         demoLastExecutedBeatKeyRef.current = -1;
         setDemoElapsedMs(DEMO_TOTAL_DURATION_MS);
         setDemoRunning(false);
@@ -1934,18 +2267,17 @@ export function App() {
     }, DEMO_TICK_INTERVAL_MS);
     return () => {
       window.clearInterval(timer);
-      if (demoCommitTimerRef.current !== null) {
-        window.clearTimeout(demoCommitTimerRef.current);
-        demoCommitTimerRef.current = null;
-      }
+      clearDemoCommitTimers();
     };
-  }, [demoRunning, showToast]);
+  }, [clearDemoCommitTimers, demoRunning, showToast]);
 
   const handleTogglePlayDemo = useCallback(() => {
     if (demoRunning) {
       stopDemoPlayback(true);
       return;
     }
+    clearDemoCommitTimers();
+    demoStep3CommitArmedRef.current = false;
     demoStartedAtRef.current = performance.now();
     demoLastExecutedBeatKeyRef.current = 0;
     setDemoElapsedMs(0);
@@ -1953,7 +2285,7 @@ export function App() {
     setDemoBeat('action');
     setDemoRunning(true);
     executeDemoBeatRef.current(DEMO_SEQUENCE_STEPS[0].id, 'action');
-  }, [demoRunning, stopDemoPlayback]);
+  }, [clearDemoCommitTimers, demoRunning, stopDemoPlayback]);
 
   const demoPlayback: DemoPlaybackState = {
     running: demoRunning,
@@ -2178,6 +2510,9 @@ export function App() {
             uncertaintyLogs={uncertaintyLogs}
             lastResolution={lastResolution}
             lastForecast={lastForecast}
+            resolvingConflicts={resolvingConflicts}
+            committingResolution={committingResolution}
+            demoPressingCommit={demoPressingCommit}
             onSendBaseCampBroadcast={handleSendBaseCampBroadcast}
             onAnalyzeCctv={handleAnalyzeCctv}
             onResolveConflicts={handleResolveConflicts}

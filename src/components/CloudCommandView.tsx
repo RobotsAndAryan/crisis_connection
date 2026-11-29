@@ -43,6 +43,9 @@ interface CloudCommandViewProps {
   uncertaintyLogs: UncertaintyLogEntry[];
   lastResolution: ConflictResolutionResult | null;
   lastForecast: ShortageForecastResult | null;
+  resolvingConflicts?: boolean;
+  committingResolution?: boolean;
+  demoPressingCommit?: boolean;
   onSendBaseCampBroadcast: (params: {
     title: string;
     message: string;
@@ -70,6 +73,9 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
   uncertaintyLogs,
   lastResolution,
   lastForecast,
+  resolvingConflicts = false,
+  committingResolution = false,
+  demoPressingCommit = false,
   onSendBaseCampBroadcast,
   onAnalyzeCctv,
   onResolveConflicts,
@@ -94,6 +100,7 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
   const [dispatchingBroadcast, setDispatchingBroadcast] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const commitBtnRef = useRef<HTMLButtonElement>(null);
 
   const selectedPreset =
     SAMPLE_CCTV_PRESETS.find((p) => p.id === selectedPresetId) ?? SAMPLE_CCTV_PRESETS[0];
@@ -102,7 +109,19 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
     setGeneratedPreview(generateCctvImageDataUrl(selectedPreset));
   }, [selectedPreset]);
 
+  useEffect(() => {
+    if (demoPressingCommit && commitBtnRef.current) {
+      commitBtnRef.current.scrollIntoView({
+        behavior: 'smooth',
+        block: 'nearest',
+        inline: 'nearest',
+      });
+    }
+  }, [demoPressingCommit]);
+
   const isOffline = operatingMode === 'FIELD_OFFLINE';
+  const isResolving = resolving || resolvingConflicts;
+  const isCommitting = committing || committingResolution || demoPressingCommit;
 
   const handleUploadCustomImage = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -140,7 +159,7 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
   };
 
   const handleRunResolve = async () => {
-    if (resolving) return;
+    if (isResolving) return;
     setCloudError(null);
     setResolving(true);
     try {
@@ -157,7 +176,7 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
   };
 
   const handleCommit = async () => {
-    if (committing) return;
+    if (isCommitting || isOffline) return;
     setCloudError(null);
     setCommitting(true);
     try {
@@ -604,16 +623,27 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
                 CCTV reading(s)
               </p>
             </div>
-            <span className="tabular shrink-0 font-mono text-[11px] text-caution">
-              {unresolvedReports.length} queued
+            <span
+              className={`tabular shrink-0 font-mono text-[11px] ${
+                unresolvedReports.length === 0 ? 'text-safe' : 'text-caution'
+              }`}
+            >
+              {unresolvedReports.length === 0
+                ? '0 queued · synced'
+                : `${unresolvedReports.length} queued`}
             </span>
           </div>
 
           <div className="max-h-[296px] flex-1 overflow-y-auto rounded-lg border border-hairline bg-recessed">
             {unresolvedReports.length === 0 ? (
-              <div className="flex flex-col items-center justify-center gap-1.5 p-6 text-center text-xs text-ink-secondary">
+              <div
+                data-demo-target="conflict_reconciled_state"
+                className="flex flex-col items-center justify-center gap-1.5 p-6 text-center text-xs text-ink-secondary"
+              >
                 <CheckCircleIcon size={18} className="text-safe" />
-                <span>All field reports reconciled with Cloud Firestore</span>
+                <span className="font-medium text-safe">
+                  All field reports reconciled with Cloud Firestore
+                </span>
               </div>
             ) : (
               <div className="divide-y divide-hairline">
@@ -659,9 +689,10 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
           </div>
 
           <button
+            type="button"
             onClick={handleRunResolve}
             disabled={
-              resolving ||
+              isResolving ||
               isOffline ||
               (unresolvedReports.length === 0 && cctvReadings.length === 0)
             }
@@ -669,7 +700,7 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
           >
             <GitMergeIcon size={14} />
             <span>
-              {resolving ? 'Reconciling conflicts...' : 'Reconcile conflicts with Cloud Gemini'}
+              {isResolving ? 'Reconciling conflicts...' : 'Reconcile conflicts with Cloud Gemini'}
             </span>
           </button>
 
@@ -714,15 +745,28 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
               </div>
 
               <button
+                ref={commitBtnRef}
+                type="button"
+                data-demo-target="conflict_commit_btn"
                 onClick={handleCommit}
-                disabled={committing || isOffline}
-                className="btn-primary flex h-10 w-full items-center justify-center gap-2 rounded-lg text-xs font-medium disabled:opacity-50 sm:h-9"
+                disabled={isCommitting || isOffline}
+                aria-busy={isCommitting}
+                className={`flex h-10 w-full items-center justify-center gap-2 rounded-lg text-xs font-medium transition-all sm:h-9 ${
+                  demoPressingCommit
+                    ? 'scale-[0.98] bg-safe text-canvas ring-2 ring-safe ring-offset-2 ring-offset-recessed'
+                    : 'btn-primary disabled:opacity-50'
+                }`}
               >
-                <CheckCircleIcon size={14} />
+                <CheckCircleIcon
+                  size={14}
+                  className={isCommitting ? 'animate-pulse' : undefined}
+                />
                 <span>
-                  {committing
-                    ? 'Committing to Firestore...'
-                    : 'Commit reconciled truth and broadcast'}
+                  {demoPressingCommit
+                    ? 'Committing & broadcasting to Firestore...'
+                    : isCommitting
+                      ? 'Committing to Firestore...'
+                      : 'Commit reconciled truth and broadcast'}
                 </span>
               </button>
             </div>

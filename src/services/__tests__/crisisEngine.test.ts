@@ -45,6 +45,10 @@ import {
   resolveDemoBeat,
   resolveDemoStepIndex,
 } from '../../data/demoSequence';
+import {
+  applyConflictResolutionCommit,
+  computeDemoConflictCommitSchedule,
+} from '../../App';
 
 describe('Crisis Connection: Safest & Shortest Pathfinding (distance × danger)', () => {
   it('routes around Collapsed Hwy-4 Overpass when heading to Camp East', () => {
@@ -545,5 +549,68 @@ describe('Crisis Connection: Synchronized Cross-Platform Play Demo Timeline', ()
     expect(formatDemoClock(0)).toBe('00:00');
     expect(formatDemoClock(44_000)).toBe('00:44');
     expect(formatDemoClock(60_000)).toBe('01:00');
+  });
+
+  it('commits conflict resolution cleanly: clears lastResolution, resolves all queued reports, and marks cloud reports for Firestore persistence', async () => {
+    const cloudSyncedReport = {
+      ...INITIAL_FIELD_REPORTS[0],
+      id: 'rep-cloud-live-1',
+      syncedToCloud: true,
+      resolved: false,
+    };
+    const reportsWithCloud = [cloudSyncedReport, ...INITIAL_FIELD_REPORTS];
+    const resolution = await resolveConflictsCloud({
+      camps: INITIAL_AID_CAMPS,
+      pendingReports: reportsWithCloud,
+      cctvReadings: [],
+    });
+
+    const committed = applyConflictResolutionCommit({
+      resolution,
+      camps: INITIAL_AID_CAMPS,
+      reports: reportsWithCloud,
+      alerts: [],
+      uncertaintyLogs: INITIAL_UNCERTAINTY_LOGS,
+      cctvReadings: [],
+      cloudReportIds: new Set(['rep-cloud-live-1']),
+      nowIso: '2026-11-29T21:00:00.000Z',
+    });
+
+    // Diff card + commit button vanish cleanly
+    expect(committed.nextLastResolution).toBeNull();
+    // Every queued report is resolved so the green reconciled confirmation renders
+    expect(committed.nextReports.filter((r) => !r.resolved)).toHaveLength(0);
+    expect(committed.nextReports.every((r) => r.resolved && r.syncedToCloud)).toBe(true);
+    // Only Firestore-backed reports are marked resolved in Firestore (local-only seed reports stay clean)
+    expect(committed.cloudReportsToMarkResolved.map((r) => r.id)).toEqual(['rep-cloud-live-1']);
+    expect(committed.cloudReportsToMarkResolved[0].resolved).toBe(true);
+    // Camps receive reconciled counts and bumped Lamport versions
+    const eastBefore = INITIAL_AID_CAMPS.find((c) => c.id === 'camp-east')!;
+    const eastAfter = committed.nextCamps.find((c) => c.id === 'camp-east')!;
+    expect(eastAfter.version).toBe(eastBefore.version + 2);
+    expect(eastAfter.lastUpdatedBy).toBe('Cloud Gemini Reconciliation');
+  });
+
+  it('schedules Step 3 inspect -> simulated button press -> commit cleanly across fast and slow Cloud Gemini latencies', () => {
+    const step3 = DEMO_SEQUENCE_STEPS.find((s) => s.id === 'web_firebase_conflict_diff')!;
+    const stepEndMs = step3.offsetMs + step3.durationMs; // 33_000 ms
+    const effectStartMs = step3.offsetMs + step3.effectDelayMs; // 25_500 ms
+
+    // Fast resolution ready when Beat 2 starts at 00:25.5
+    const fast = computeDemoConflictCommitSchedule({ elapsedMs: effectStartMs, stepEndMs });
+    expect(fast.inspectDelayMs).toBeGreaterThanOrEqual(2500);
+    expect(fast.pressDurationMs).toBeGreaterThanOrEqual(600);
+    expect(fast.commitAtElapsedMs).toBeLessThanOrEqual(stepEndMs - 1500);
+
+    // Slow Cloud Gemini (>8.3s latency, arriving at 00:29.5 — previously missed blind timer)
+    const slow = computeDemoConflictCommitSchedule({ elapsedMs: 29_500, stepEndMs });
+    expect(slow.inspectDelayMs).toBeGreaterThan(0);
+    expect(slow.pressDurationMs).toBeGreaterThanOrEqual(600);
+    expect(slow.commitAtElapsedMs).toBeLessThan(stepEndMs);
+
+    // Very late arrival right before Step 4 boundary still commits without overflowing
+    const late = computeDemoConflictCommitSchedule({ elapsedMs: 32_850, stepEndMs });
+    expect(late.inspectDelayMs).toBe(0);
+    expect(late.commitAtElapsedMs).toBeLessThanOrEqual(stepEndMs);
   });
 });
