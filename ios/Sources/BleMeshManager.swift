@@ -1146,10 +1146,12 @@ public final class BleMeshManager: ObservableObject {
         let cleaned = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(BleMeshSpec.maxTextChars))
         guard !cleaned.isEmpty else { return nil }
         let sender = senderOverride.flatMap { $0.isEmpty ? nil : String($0.prefix(12)) } ?? localCallsign
+        let trimmedId = messageId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let safeMsgId = String((trimmedId.isEmpty ? BleMeshPacket.generateMessageId() : trimmedId).prefix(16))
         let packet = BleMeshTextPacket(
             v: BleMeshSpec.protocolVersion,
             k: "msg",
-            m: messageId.isEmpty ? BleMeshPacket.generateMessageId() : messageId,
+            m: safeMsgId,
             s: sender,
             txt: cleaned,
             sev: severity,

@@ -731,7 +731,7 @@ final class SafePathRouterTests: XCTestCase {
     }
 
     @MainActor
-    func testBleMeshTextPacketCrossPlatformParityAndManagerRouting() throws {
+    func testBleMeshTextPacketCrossPlatformParityAndManagerRouting() async throws {
         // 1. Decode an Android/Web wire-format nearby text message packet
         let androidJson = #"{"v":1,"k":"msg","m":"and-msg-42","s":"AND-9A1F","txt":"Need trauma kits at East Gate","sev":"C","bc":0,"t":1764283001000,"h":3}"#
         let decoded = try XCTUnwrap(BleMeshTextPacket.decode(Data(androidJson.utf8)))
@@ -752,7 +752,7 @@ final class SafePathRouterTests: XCTestCase {
         let longBc = BleMeshTextPacket(
             m: "bc-hq-001",
             s: "BASE-HQ",
-            txt: "Evacuate Sector 4 immediately — bridge flooding confirmed — move north to Highland Shelter now and report headcount",
+            txt: "Evacuate Sector 4 immediately: bridge flooding confirmed, move north to Highland Shelter now and report headcount",
             sev: "CRITICAL",
             bc: 1,
             t: 1764283009000,

@@ -131,12 +131,12 @@ object NetworkOfflinePolicy {
     ): SwitchToOnlineDecision {
         if (!snapshot.hasAnyTransport) {
             return SwitchToOnlineDecision.Blocked(
-                "Cannot switch to Online — both Wi-Fi and mobile data are turned off."
+                "Cannot switch to Online: both Wi-Fi and mobile data are turned off."
             )
         }
         if (!snapshot.hasUsableSignal) {
             return SwitchToOnlineDecision.Blocked(
-                "Cannot switch to Online — ${offlineReasonFor(snapshot).lowercase()}."
+                "Cannot switch to Online: ${offlineReasonFor(snapshot).lowercase()}."
             )
         }
         if (snapshot.signalQuality == SignalQuality.UNSTABLE) {

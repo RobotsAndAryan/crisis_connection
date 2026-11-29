@@ -275,9 +275,9 @@ public final class HybridAiService: ObservableObject {
 
     nonisolated internal static func buildResponseScopeDirective(for query: String, camps: [AidCampRecord]) -> String {
         if isNarrowFactQuery(query, camps: camps) {
-            return "[RESPONSE MODE: DIRECT FACT — Answer ONLY the exact number or fact asked in 1 short sentence. Do NOT dump unrelated camp metrics (beds, water, power, routes) unless the camp is inoperable/destroyed.]"
+            return "[RESPONSE MODE: DIRECT FACT - Answer ONLY the exact number or fact asked in 1 short sentence. Do NOT dump unrelated camp metrics (beds, water, power, routes) unless the camp is inoperable/destroyed.]"
         }
-        return "[RESPONSE MODE: FULL BRIEFING — Give a complete, structured operational response covering relevant camp metrics, hazards, or step-by-step protocol actions.]"
+        return "[RESPONSE MODE: FULL BRIEFING - Give a complete, structured operational response covering relevant camp metrics, hazards, or step-by-step protocol actions.]"
     }
 
     nonisolated internal static func formatNeutralStatusForOnDevice(_ status: String) -> String {
@@ -509,11 +509,21 @@ public final class HybridAiService: ObservableObject {
                 guard let snapshot else { return }
                 let items: [BaseCampBroadcast] = snapshot.documents.compactMap { doc in
                     let data = doc.data()
-                    let message = ((data["message"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !message.isEmpty else { return nil }
+                    let rawMessage = ((data["message"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     let rawTitle = ((data["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !rawMessage.isEmpty || !rawTitle.isEmpty else { return nil }
                     let title = rawTitle.isEmpty ? "Base Camp Broadcast" : rawTitle
-                    let severity = ((data["severity"] as? String) ?? "INFO").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                    let message = rawMessage.isEmpty ? rawTitle : rawMessage
+                    let rawSeverity = ((data["severity"] as? String) ?? "INFO").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                    let severity: String
+                    switch rawSeverity {
+                    case "CRITICAL", "URGENT", "C":
+                        severity = "CRITICAL"
+                    case "WARNING", "WARN", "HIGH", "W":
+                        severity = "WARNING"
+                    default:
+                        severity = "INFO"
+                    }
                     let source = ((data["source"] as? String) ?? "Base Camp Command").trimmingCharacters(in: .whitespacesAndNewlines)
                     let acknowledged = (data["acknowledged"] as? Bool) ?? false
                     let tsMs = Self.parseEpochMs(from: data["timestamp"])
@@ -521,7 +531,7 @@ public final class HybridAiService: ObservableObject {
                         id: doc.documentID,
                         title: title,
                         message: message,
-                        severity: severity.isEmpty ? "INFO" : severity,
+                        severity: severity,
                         source: source.isEmpty ? "Base Camp Command" : source,
                         timestampMs: tsMs,
                         acknowledged: acknowledged,
@@ -823,7 +833,7 @@ public final class HybridAiService: ObservableObject {
                 var reply = "\(matched.name) (\(matched.code)): \(facts.joined(separator: " · "))."
                 if matched.status == "DESTROYED" {
                     if let alt = ranked.first {
-                        reply += "\nAlert: \(matched.code) is DESTROYED — divert to \(alt.camp.name) (\(alt.camp.code), \(alt.camp.availableBeds) open beds, \(alt.etaMinutes) min)."
+                        reply += "\nAlert: \(matched.code) is DESTROYED. Divert to \(alt.camp.name) (\(alt.camp.code), \(alt.camp.availableBeds) open beds, \(alt.etaMinutes) min)."
                     } else {
                         reply += "\nAlert: \(matched.code) is DESTROYED."
                     }

@@ -466,6 +466,18 @@ export function bleCodeToSeverity(code: BleTextSeverityCode | string): 'INFO' | 
   return 'INFO';
 }
 
+export function bleBroadcastMsgId(alertId: string): string {
+  const cleaned = alertId.trim();
+  if (!cleaned) return `bc-${generateBleMsgId()}`;
+  return `bc-${cleaned.slice(-12)}`;
+}
+
+function normalizeBleText(raw: string): string {
+  return Array.from(raw.trim().replace(/\s+/g, ' '))
+    .slice(0, BLE_MESH_MAX_TEXT_CHARS)
+    .join('');
+}
+
 export function createBleMeshTextPacket(
   text: string,
   opts: {
@@ -477,7 +489,7 @@ export function createBleMeshTextPacket(
     timestampMs?: number;
   }
 ): BleMeshTextPacket {
-  const cleaned = text.trim().slice(0, BLE_MESH_MAX_TEXT_CHARS);
+  const cleaned = normalizeBleText(text);
   return {
     v: BLE_MESH_PROTOCOL_VERSION,
     k: 'msg',
@@ -492,13 +504,15 @@ export function createBleMeshTextPacket(
 }
 
 export function encodeBleMeshTextPacket(packet: BleMeshTextPacket): Uint8Array {
-  let trimmed = packet.txt.trim().slice(0, BLE_MESH_MAX_TEXT_CHARS);
+  const chars = Array.from(normalizeBleText(packet.txt));
   const safeM = packet.m.trim().slice(0, 16);
   const safeS = packet.s.trim().slice(0, 12);
-  if (!trimmed || !safeM || !safeS) {
+  if (chars.length === 0 || !safeM || !safeS) {
     throw new Error('Invalid BLE mesh text packet');
   }
-  while (trimmed.length > 0) {
+  while (chars.length > 0) {
+    const trimmed = chars.join('').trimEnd();
+    if (!trimmed) break;
     const candidate: BleMeshTextPacket = {
       v: BLE_MESH_PROTOCOL_VERSION,
       k: 'msg',
@@ -514,7 +528,7 @@ export function encodeBleMeshTextPacket(packet: BleMeshTextPacket): Uint8Array {
     if (bytes.byteLength <= BLE_MESH_MAX_BYTES) {
       return bytes;
     }
-    trimmed = trimmed.slice(0, -1);
+    chars.pop();
   }
   throw new Error('BLE mesh text packet exceeds max byte budget');
 }
@@ -535,7 +549,7 @@ export function decodeBleMeshTextPacket(
   } catch {
     return null;
   }
-  const trimmed = text.trim();
+  const trimmed = text.replace(/\0+$/g, '').trim();
   if (!trimmed.startsWith('{') || trimmed.length > 512) return null;
   let parsed: Record<string, unknown>;
   try {
@@ -543,7 +557,7 @@ export function decodeBleMeshTextPacket(
   } catch {
     return null;
   }
-  if (!parsed || typeof parsed !== 'object') return null;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
   if (parsed.v !== BLE_MESH_PROTOCOL_VERSION || parsed.k !== 'msg') return null;
   if (typeof parsed.m !== 'string' || !parsed.m.trim()) return null;
   if (typeof parsed.s !== 'string' || !parsed.s.trim()) return null;
@@ -624,6 +638,10 @@ export class BleMeshBridge {
 
   getCallsign(): string {
     return this.callsign;
+  }
+
+  hasSeenMsgId(msgId: string): boolean {
+    return this.deduplicator.hasSeen(msgId.trim().slice(0, 16));
   }
 
   getSnapshot(): BleBridgeSnapshot {
@@ -749,7 +767,12 @@ export class BleMeshBridge {
       const peer = this.peers.get(peerId);
       if (!peer) return;
 
-      peer.info.callsign = textPacket.s;
+      if (
+        textPacket.bc === 0 &&
+        (textPacket.h === BLE_MESH_DEFAULT_HOPS || peer.info.callsign.startsWith('BLE-'))
+      ) {
+        peer.info.callsign = textPacket.s;
+      }
       peer.info.lastPacketAt = new Date().toISOString();
       peer.info.packetsReceived += 1;
       this.lastEvent = `${textPacket.bc === 1 ? 'RX Base Camp' : 'RX msg'} from ${textPacket.s}: ${textPacket.txt.slice(0, 32)}`;

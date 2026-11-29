@@ -223,7 +223,7 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
     {
       label: 'Flood evacuation',
       title: 'Evacuation Order',
-      message: 'Evacuate Sector 4 immediately — floodwaters rising. Move north to Highland Shelter.',
+      message: 'Evacuate Sector 4 immediately: floodwaters rising. Move north to Highland Shelter.',
       severity: 'CRITICAL',
     },
     {

@@ -236,7 +236,7 @@ class BleMeshManager(
         if (cleaned.isEmpty()) return null
         val packet = BleMeshTextPacket(
             v = BleMeshSpec.PROTOCOL_VERSION,
-            m = msgId.ifBlank { BleMeshCodec.generateMsgId() },
+            m = msgId.trim().ifBlank { BleMeshCodec.generateMsgId() }.take(16),
             s = senderOverride?.takeIf { it.isNotBlank() }?.take(12) ?: callsign,
             txt = cleaned,
             sev = BleMeshCodec.severityToCode(severity),

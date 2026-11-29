@@ -321,8 +321,8 @@ function buildWebResponseScopeDirective(query: string, camps: AidCamp[]): string
     (specificCamp !== null ||
       (attrs.length === 1 && /(how many|number of|what is the|what's the)/i.test(qLower)));
   return isNarrow
-    ? '[RESPONSE MODE: DIRECT FACT — Answer ONLY the exact number or fact asked in 1 short sentence. Do NOT dump unrelated camp metrics unless the camp is DESTROYED.]'
-    : '[RESPONSE MODE: FULL BRIEFING — Give a complete, structured operational answer covering relevant camp metrics, hazards, or step-by-step protocol actions.]';
+    ? '[RESPONSE MODE: DIRECT FACT: Answer ONLY the exact number or fact asked in 1 short sentence. Do NOT dump unrelated camp metrics unless the camp is DESTROYED.]'
+    : '[RESPONSE MODE: FULL BRIEFING: Give a complete, structured operational answer covering relevant camp metrics, hazards, or step-by-step protocol actions.]';
 }
 
 function summarizeCloudError(err: unknown): string {
@@ -522,7 +522,7 @@ export function buildDeterministicLocalFallback(params: {
       lines.push(`**${specificCamp.name} (${specificCamp.code}):** ${facts.join(' · ')}.`);
       if (specificCamp.status === 'DESTROYED') {
         const alt = routing.safestOptimalRoute
-          ? ` — divert to **${routing.safestOptimalRoute.campName}** (${routing.safestOptimalRoute.etaMinutes} min).`
+          ? `: divert to **${routing.safestOptimalRoute.campName}** (${routing.safestOptimalRoute.etaMinutes} min).`
           : '.';
         lines.push(`**Alert:** ${specificCamp.code} is **DESTROYED**${alt}`);
       }

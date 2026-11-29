@@ -222,9 +222,9 @@ class HybridAiRepository(context: Context? = null) {
 
         internal fun buildResponseScopeDirective(query: String, camps: List<AidCampRecord>): String {
             return if (isNarrowFactQuery(query, camps)) {
-                "[RESPONSE MODE: DIRECT FACT — Answer ONLY the exact number or fact asked in 1 short sentence. Do NOT dump unrelated camp metrics (beds, water, power, routes, notes) unless the camp is DESTROYED.]"
+                "[RESPONSE MODE: DIRECT FACT - Answer ONLY the exact number or fact asked in 1 short sentence. Do NOT dump unrelated camp metrics (beds, water, power, routes, notes) unless the camp is DESTROYED.]"
             } else {
-                "[RESPONSE MODE: FULL BRIEFING — Give a complete, structured operational answer covering relevant camp metrics, hazards, or step-by-step protocol actions.]"
+                "[RESPONSE MODE: FULL BRIEFING - Give a complete, structured operational answer covering relevant camp metrics, hazards, or step-by-step protocol actions.]"
             }
         }
     }
@@ -625,7 +625,7 @@ class HybridAiRepository(context: Context? = null) {
                     detail = detail
                 )
             } else {
-                // AICore unavailable on this handset — warm up downloaded Local Gemma 4 if installed
+                // AICore unavailable on this handset; warm up downloaded Local Gemma 4 if installed
                 val gemmaEngine = localGemmaEngine
                 if (gemmaEngine != null && gemmaEngine.isModelDownloaded()) {
                     val gemmaWarm = gemmaEngine.warmUp()
@@ -1022,7 +1022,7 @@ class HybridAiRepository(context: Context? = null) {
                     if (mentionedCamp.status == "DESTROYED") {
                         append("\nAlert: ${mentionedCamp.code} is DESTROYED")
                         if (alternative != null) {
-                            append(" — divert to ${alternative.camp.name} (${alternative.camp.code}, ${alternative.camp.availableBeds} open beds, ${alternative.etaMinutes} min).")
+                            append(". Divert to ${alternative.camp.name} (${alternative.camp.code}, ${alternative.camp.availableBeds} open beds, ${alternative.etaMinutes} min).")
                         } else {
                             append(".")
                         }
