@@ -742,7 +742,7 @@ public struct ContentView: View {
                     }
                     .tint(demoRunning ? CrisisPalette.hazard(colorScheme) : CrisisPalette.accent(colorScheme))
                     .accessibilityLabel(demoRunning ? "Stop demo" : "Play demo")
-                    .help(demoRunning ? "Stop automated feature demo" : "Play synchronized 1:30 feature demo")
+                    .help(demoRunning ? "Stop automated feature demo" : "Play synchronized 1:00 mobile demo")
 
                     Button {
                         showResetConfirmation = true
@@ -1174,7 +1174,7 @@ public struct ContentView: View {
                     }
                     .tint(demoRunning ? CrisisPalette.hazard(colorScheme) : CrisisPalette.accent(colorScheme))
                     .accessibilityLabel(demoRunning ? "Stop demo" : "Play demo")
-                    .help(demoRunning ? "Stop automated feature demo" : "Play synchronized 1:30 feature demo")
+                    .help(demoRunning ? "Stop automated feature demo" : "Play synchronized 1:00 mobile demo")
 
                     Button {
                         handleConnectionToggle()
@@ -1588,7 +1588,7 @@ public struct ContentView: View {
         }
     }
 
-    // MARK: - Synchronized 1:30 Feature Demo (Bottom-Docked + Two-Beat Auto-Scroll)
+    // MARK: - Synchronized 1:00 Mobile Field Responder Demo (Bottom-Docked + Two-Beat Auto-Scroll)
 
     private func demoRowHighlight(for targetId: String) -> Color? {
         demoRowHighlight(forAny: [targetId])
@@ -1787,90 +1787,66 @@ public struct ContentView: View {
 
         if beat == .action {
             switch stepSpec.id {
-            case .resetBaseline:
+            case .mobileLiveBeds:
                 if networkMonitor.snapshot.hasUsableSignal {
                     offlineState = NetworkOfflinePolicy.onConfirmOnline(current: offlineState)
                 }
                 resetDemoScenario()
                 broadcastsMinimized = false
                 selectedTab = .camps
-            case .liveBedUpdate:
-                selectedTab = .camps
                 selectedCampId = "camp-east"
                 adjustBeds(campId: "camp-east", delta: -2)
-            case .fieldAiSpecific:
+            case .mobileFirebaseAiOnline:
                 selectedTab = .fieldAi
-                runDemoQuery("What is the number of trauma kits in CAMP-01?", forceOffline: offlineMode)
-            case .offlineBlackout:
+                runDemoQuery("What is the number of trauma kits in CAMP-01?", forceOffline: false)
+            case .mobileOfflineHybridAi:
                 offlineState = NetworkOfflinePolicy.onSwitchToOffline(current: offlineState)
-            case .offlineAiSuperlative:
                 selectedTab = .fieldAi
                 runDemoQuery(
                     "What is the camp with the least number of beds right now that is not destroyed?",
                     forceOffline: true
                 )
-            case .meshChatSend:
+            case .mobileBleMeshChat:
                 selectedTab = .mesh
                 broadcastsMinimized = false
                 meshDraft = "Need trauma backup at East Gate"
                 meshUrgent = true
                 sendNearbyMeshMessage("Need trauma backup at East Gate", urgent: true)
-            case .campDestroyedReroute:
+            case .mobileDestroyReroute:
                 selectedTab = .camps
                 selectedCampId = "camp-east"
                 if let target = camps.first(where: { $0.id == "camp-east" }) {
                     confirmDestroyCamp(target)
                 }
-            case .protocolsCpr:
+            case .mobileProtocolsRestore:
                 expandedProtocolId = "proto-cpr"
                 selectedTab = .protocols
-            case .onlineBroadcastCommand:
-                if let seedEast = CrisisSeedData.initialCamps.first(where: { $0.id == "camp-east" }),
-                   let idx = camps.firstIndex(where: { $0.id == "camp-east" }) {
-                    let restored = HybridAiService.applyingRestoredState(
-                        from: seedEast,
-                        currentVersion: camps[idx].version
-                    )
-                    camps[idx] = restored
-                    lastDestroyedUndo = nil
-                    lastCampUpdatedMs[restored.id] = BleMeshPacket.nowEpochMs()
-                    lastBroadcastSignatureByCamp[restored.id] = BleCampStateSignature(camp: restored)
-                    _ = bleMesh.broadcastCamp(restored, isUndo: true)
-                    if networkMonitor.snapshot.hasUsableSignal {
-                        offlineState = NetworkOfflinePolicy.onConfirmOnline(current: offlineState)
-                        Task { await service.restoreCamp(restored) }
-                    }
-                }
-                let nowMs = BleMeshPacket.nowEpochMs()
-                let demoBroadcast = BaseCampBroadcast(
-                    id: "demo-bc-\(nowMs)",
-                    title: "Demo Base Camp Dispatch",
-                    message: "Supply convoy arriving at CAMP-01 in 15 min — resume normal intake.",
-                    severity: "INFO",
-                    source: "Base Camp Command",
-                    timestampMs: nowMs,
-                    acknowledged: false,
-                    viaBleRelay: false
-                )
-                broadcasts = Array(([demoBroadcast] + broadcasts).prefix(30))
-                broadcastsMinimized = false
-                selectedTab = .mesh
-            case .meshCleanupComplete:
-                selectedTab = .mesh
-                broadcastsMinimized = true
-                meshMessages.removeAll()
-                meshDraft = ""
-                meshUrgent = false
             }
             return
         }
 
-        // Beat 2 (.effect): move/scroll to where the action took effect
+        // Beat 2 (.effect): scroll to where the action took effect & finish cleanly
         switch stepSpec.id {
-        case .offlineBlackout:
-            selectedTab = .fieldAi
-        case .meshCleanupComplete:
-            selectedTab = .camps
+        case .mobileBleMeshChat:
+            meshDraft = ""
+            meshUrgent = false
+        case .mobileProtocolsRestore:
+            if let seedEast = CrisisSeedData.initialCamps.first(where: { $0.id == "camp-east" }),
+               let idx = camps.firstIndex(where: { $0.id == "camp-east" }) {
+                let restored = HybridAiService.applyingRestoredState(
+                    from: seedEast,
+                    currentVersion: camps[idx].version
+                )
+                camps[idx] = restored
+                lastDestroyedUndo = nil
+                lastCampUpdatedMs[restored.id] = BleMeshPacket.nowEpochMs()
+                lastBroadcastSignatureByCamp[restored.id] = BleCampStateSignature(camp: restored)
+                _ = bleMesh.broadcastCamp(restored, isUndo: true)
+                if networkMonitor.snapshot.hasUsableSignal {
+                    offlineState = NetworkOfflinePolicy.onConfirmOnline(current: offlineState)
+                    Task { await service.restoreCamp(restored) }
+                }
+            }
         default:
             break
         }

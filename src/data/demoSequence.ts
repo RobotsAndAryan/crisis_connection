@@ -1,44 +1,51 @@
 import rawSpec from '../../shared/demo-sequence.json';
 
-export type DemoStepId =
-  | 'reset_baseline'
-  | 'live_bed_update'
-  | 'field_ai_specific'
-  | 'offline_blackout'
-  | 'offline_ai_superlative'
-  | 'mesh_chat_send'
-  | 'camp_destroyed_reroute'
-  | 'protocols_cpr'
-  | 'online_broadcast_command'
-  | 'mesh_cleanup_complete';
+export type WebDemoStepId =
+  | 'web_tactical_detour'
+  | 'web_firebase_cctv_vision'
+  | 'web_firebase_conflict_diff'
+  | 'web_firebase_forecast'
+  | 'web_basecamp_broadcast'
+  | 'web_mesh_topology';
 
+export type MobileDemoStepId =
+  | 'mobile_live_beds'
+  | 'mobile_firebase_ai_online'
+  | 'mobile_offline_hybrid_ai'
+  | 'mobile_ble_mesh_chat'
+  | 'mobile_destroy_reroute'
+  | 'mobile_protocols_restore';
+
+export type DemoStepId = WebDemoStepId;
 export type DemoBeat = 'action' | 'effect';
 
 export type DemoFocusTarget =
   | 'map_overview'
   | 'optimal_route'
-  | 'selected_camp_controls'
-  | 'camps_list'
-  | 'field_ai_input'
-  | 'field_ai_response'
-  | 'offline_status'
-  | 'offline_ai_engine'
-  | 'mesh_composer'
-  | 'mesh_chat_feed'
-  | 'camp_destroy_control'
-  | 'protocol_cpr'
-  | 'protocol_cpr_warnings'
+  | 'cctv_monitor'
+  | 'cctv_result'
+  | 'conflict_workbench'
+  | 'conflict_diff'
+  | 'forecast_panel'
+  | 'forecast_results'
   | 'broadcast_dispatch'
   | 'broadcast_history'
-  | 'mesh_cleanup_controls';
+  | 'mesh_topology'
+  | 'mesh_ledger'
+  | 'field_ai_input'
+  | 'field_ai_response'
+  | 'protocol_cpr'
+  | 'protocol_cpr_warnings'
+  | 'mesh_composer'
+  | 'mesh_chat_feed';
 
-export interface DemoStepSpec {
-  id: DemoStepId;
+export interface DemoStepSpec<TId extends string = DemoStepId> {
+  id: TId;
   offsetMs: number;
   durationMs: number;
   effectDelayMs: number;
-  actionTarget: DemoFocusTarget;
-  effectTarget: DemoFocusTarget;
+  actionTarget: string;
+  effectTarget: string;
   title: string;
   caption: string;
   actionCaption: string;
@@ -46,10 +53,14 @@ export interface DemoStepSpec {
 }
 
 export const DEMO_MAX_ALLOWED_DURATION_MS: number = rawSpec.maxAllowedDurationMs; // 150_000 (2m 30s)
-export const DEMO_TOTAL_DURATION_MS: number = rawSpec.totalDurationMs; // 90_000 (1m 30s)
+export const DEMO_TOTAL_DURATION_MS: number = rawSpec.totalDurationMs; // 60_000 (1m 00s)
 export const DEMO_TICK_INTERVAL_MS: number = rawSpec.tickIntervalMs; // 200 ms
 
-export const DEMO_SEQUENCE_STEPS: readonly DemoStepSpec[] = rawSpec.steps as DemoStepSpec[];
+export const DEMO_SEQUENCE_STEPS: readonly DemoStepSpec<WebDemoStepId>[] =
+  rawSpec.webSteps as DemoStepSpec<WebDemoStepId>[];
+
+export const MOBILE_DEMO_SEQUENCE_STEPS: readonly DemoStepSpec<MobileDemoStepId>[] =
+  rawSpec.mobileSteps as DemoStepSpec<MobileDemoStepId>[];
 
 export interface DemoPlaybackState {
   running: boolean;
@@ -64,12 +75,15 @@ export interface DemoPlaybackState {
 /**
  * Resolves the active step index for a monotonic elapsed millisecond value.
  * Identical arithmetic across Web, Chrome Extension, Android, and iOS so every platform
- * transitions at the exact same millisecond boundaries.
+ * transitions at exact millisecond boundaries.
  */
-export function resolveDemoStepIndex(elapsedMs: number): number {
+export function resolveDemoStepIndex(
+  elapsedMs: number,
+  steps: readonly DemoStepSpec<string>[] = DEMO_SEQUENCE_STEPS
+): number {
   const clamped = Math.max(0, Math.min(DEMO_TOTAL_DURATION_MS, elapsedMs));
-  for (let i = DEMO_SEQUENCE_STEPS.length - 1; i >= 0; i--) {
-    if (clamped >= DEMO_SEQUENCE_STEPS[i].offsetMs) {
+  for (let i = steps.length - 1; i >= 0; i--) {
+    if (clamped >= steps[i].offsetMs) {
       return i;
     }
   }
@@ -80,9 +94,13 @@ export function resolveDemoStepIndex(elapsedMs: number): number {
  * Resolves whether the current timestamp is in the Action beat (showing HOW it is done)
  * or Effect beat (auto-scrolled to WHERE it affected the app).
  */
-export function resolveDemoBeat(elapsedMs: number, stepIndex?: number): DemoBeat {
-  const idx = stepIndex ?? resolveDemoStepIndex(elapsedMs);
-  const step = DEMO_SEQUENCE_STEPS[idx] ?? DEMO_SEQUENCE_STEPS[0];
+export function resolveDemoBeat(
+  elapsedMs: number,
+  stepIndex?: number,
+  steps: readonly DemoStepSpec<string>[] = DEMO_SEQUENCE_STEPS
+): DemoBeat {
+  const idx = stepIndex ?? resolveDemoStepIndex(elapsedMs, steps);
+  const step = steps[idx] ?? steps[0];
   return elapsedMs >= step.offsetMs + step.effectDelayMs ? 'effect' : 'action';
 }
 

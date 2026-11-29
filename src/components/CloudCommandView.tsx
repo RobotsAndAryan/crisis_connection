@@ -429,7 +429,10 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
       {/* Top Row: Ward CCTV Monitor + Conflict Reconciliation Diff */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
         {/* Panel 1: Ward CCTV / Photo Bed Counter */}
-        <section className="flex flex-col gap-3 rounded-xl border border-hairline bg-surface p-4 xl:col-span-6">
+        <section
+          data-demo-target="cctv_monitor"
+          className="flex flex-col gap-3 rounded-xl border border-hairline bg-surface p-4 xl:col-span-6"
+        >
           <div className="flex items-start justify-between gap-2">
             <div>
               <h2 className="text-sm font-semibold text-ink-primary">Ward CCTV bed counter</h2>
@@ -523,7 +526,7 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
           </button>
 
           {cctvReadings.length > 0 && (
-            <div className="space-y-3">
+            <div data-demo-target="cctv_result" className="space-y-3 rounded-lg">
               {cctvReadings.slice(0, 2).map((reading, i) => {
                 const camp = camps.find((c) => c.id === reading.campId);
                 return (
@@ -582,7 +585,10 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
         </section>
 
         {/* Panel 2: Conflict Resolution Workbench */}
-        <section className="flex flex-col gap-3 rounded-xl border border-hairline bg-surface p-4 xl:col-span-6">
+        <section
+          data-demo-target="conflict_workbench"
+          className="flex flex-col gap-3 rounded-xl border border-hairline bg-surface p-4 xl:col-span-6"
+        >
           <div className="flex items-start justify-between gap-2">
             <div>
               <h2 className="text-sm font-semibold text-ink-primary">
@@ -668,7 +674,10 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
           </button>
 
           {lastResolution && (
-            <div className="space-y-3 rounded-lg border border-control bg-recessed p-3.5 text-xs">
+            <div
+              data-demo-target="conflict_diff"
+              className="space-y-3 rounded-lg border border-control bg-recessed p-3.5 text-xs"
+            >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-medium text-ink-primary">Reconciled ground truth</span>
                 <InferenceBadge
@@ -723,7 +732,10 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
 
       {/* Bottom Row: Shortage Forecast + Uncertainty Audit Ledger */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-        <section className="rounded-xl border border-hairline bg-surface p-4 xl:col-span-7">
+        <section
+          data-demo-target="forecast_panel"
+          className="rounded-xl border border-hairline bg-surface p-4 xl:col-span-7"
+        >
           <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-sm font-semibold text-ink-primary">
@@ -744,7 +756,7 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
           </div>
 
           {lastForecast ? (
-            <div className="space-y-3 text-xs">
+            <div data-demo-target="forecast_results" className="space-y-3 rounded-lg text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-hairline bg-recessed p-3">
                 <p className="flex-1 leading-relaxed text-ink-primary">
                   {lastForecast.executiveSummary}

@@ -182,36 +182,50 @@ if (!skipNativeCompile && process.platform === 'darwin') {
   note('Xcode / macOS toolchain not available on Linux host: verified Package.swift, library constraints, and cross-platform SwiftUI sources statically');
 }
 
-console.log('\n5. Cross-Platform Play Demo Timing Parity (Web, Extension, Android, iOS)');
+console.log('\n5. Cross-Platform Play Demo Timing Parity (1:00 Mobile + 1:00 Web)');
 if (checkExists('shared/demo-sequence.json')) {
   const canonical = JSON.parse(
     fs.readFileSync(path.join(root, 'shared/demo-sequence.json'), 'utf8')
   );
 
-  const canonicalSteps = Array.isArray(canonical.steps) ? canonical.steps : [];
+  const mobileSteps = Array.isArray(canonical.mobileSteps) ? canonical.mobileSteps : [];
+  const webSteps = Array.isArray(canonical.webSteps) ? canonical.webSteps : [];
   const totalMs = Number(canonical.totalDurationMs);
   const maxAllowedMs = Number(canonical.maxAllowedDurationMs);
   const tickMs = Number(canonical.tickIntervalMs);
 
-  if (maxAllowedMs === 150000 && totalMs === 90000 && totalMs <= maxAllowedMs) {
-    ok(`Canonical timeline duration ${totalMs} ms (${totalMs / 1000}s) <= max ${maxAllowedMs} ms (2m 30s)`);
+  if (maxAllowedMs === 150000 && totalMs === 60000 && totalMs <= maxAllowedMs) {
+    ok(`Canonical per-track duration ${totalMs} ms (1:00 exact) <= max ${maxAllowedMs} ms (2m 30s)`);
   } else {
     fail(`Invalid canonical timeline bounds: total=${totalMs}, max=${maxAllowedMs}`);
   }
 
-  let expectedOffset = 0;
-  let contiguous = canonicalSteps.length === 10;
-  for (const step of canonicalSteps) {
-    if (step.offsetMs !== expectedOffset || step.durationMs <= 0) {
-      contiguous = false;
-      fail(`Non-contiguous canonical step ${step.id}: offset=${step.offsetMs}, expected=${expectedOffset}`);
+  for (const [label, list] of [
+    ['Mobile (Android + iOS)', mobileSteps],
+    ['Web (Command Center + Extension)', webSteps],
+  ]) {
+    let expectedOffset = 0;
+    let contiguous = list.length === 6;
+    for (const step of list) {
+      if (step.offsetMs !== expectedOffset || step.durationMs <= 0) {
+        contiguous = false;
+        fail(`Non-contiguous ${label} step ${step.id}: offset=${step.offsetMs}, expected=${expectedOffset}`);
+      }
+      expectedOffset += step.durationMs;
     }
-    expectedOffset += step.durationMs;
+    if (contiguous && expectedOffset === totalMs) {
+      ok(`${label}: 6 contiguous steps sum to exactly ${totalMs} ms (01:00)`);
+    } else if (expectedOffset !== totalMs) {
+      fail(`${label} step durations sum to ${expectedOffset} ms, expected ${totalMs} ms`);
+    }
   }
-  if (contiguous && expectedOffset === totalMs) {
-    ok(`Canonical 10 steps are contiguous and sum to exactly ${totalMs} ms`);
-  } else if (expectedOffset !== totalMs) {
-    fail(`Canonical step durations sum to ${expectedOffset} ms, expected ${totalMs} ms`);
+
+  const mobileIdSet = new Set(mobileSteps.map((s) => s.id));
+  const overlap = webSteps.filter((s) => mobileIdSet.has(s.id));
+  if (overlap.length === 0) {
+    ok('Zero step-ID overlap between 1:00 Mobile Field demo and 1:00 Web Command demo');
+  } else {
+    fail(`Overlap detected between Mobile and Web demos: ${overlap.map((s) => s.id).join(', ')}`);
   }
 
   // Verify Web App + Chrome Extension source wiring
@@ -228,12 +242,12 @@ if (checkExists('shared/demo-sequence.json')) {
     topBarSrc.includes('onTogglePlayDemo') &&
     extPanelSrc.includes('onTogglePlayDemo')
   ) {
-    ok('Web App + Chrome Extension consume shared/demo-sequence.json with bottom-docked bar, performance.now() clock & smooth auto-scroll');
+    ok('Web App + Chrome Extension consume shared/demo-sequence.json (webSteps) with bottom-docked bar, performance.now() clock & smooth auto-scroll');
   } else {
     fail('Web App / Chrome Extension Play Demo wiring incomplete');
   }
 
-  // Verify Android DemoSequence.kt parity (including two-beat effectDelayMs + action/effect targets)
+  // Verify Android DemoSequence.kt parity against canonical mobileSteps
   const ktSeq = fs.readFileSync(
     path.join(root, 'android/app/src/main/java/com/crisisconnection/android/DemoSequence.kt'),
     'utf8'
@@ -264,7 +278,7 @@ if (checkExists('shared/demo-sequence.json')) {
     });
   }
 
-  const canonicalTuples = canonicalSteps.map(
+  const canonicalMobileTuples = mobileSteps.map(
     (s) => `${s.id}@${s.offsetMs}+${s.durationMs}|fx+${s.effectDelayMs}:${s.actionTarget}->${s.effectTarget}`
   );
   const ktTuples = ktSteps.map(
@@ -274,18 +288,18 @@ if (checkExists('shared/demo-sequence.json')) {
     ktTotal === totalMs &&
     ktMax === maxAllowedMs &&
     ktTick === tickMs &&
-    JSON.stringify(ktTuples) === JSON.stringify(canonicalTuples) &&
+    JSON.stringify(ktTuples) === JSON.stringify(canonicalMobileTuples) &&
     ktMain.includes('SystemClock.elapsedRealtime()') &&
     ktMain.includes('animateScrollToItem')
   ) {
-    ok(`Android DemoSequence.kt matches all 10 two-beat step timings & scroll targets (${ktTotal} ms, ${ktTick} ms tick, elapsedRealtime clock)`);
+    ok(`Android DemoSequence.kt matches all 6 two-beat mobile step timings & scroll targets (${ktTotal} ms, ${ktTick} ms tick, elapsedRealtime clock)`);
   } else {
     fail(
       `Android DemoSequence.kt timing drift detected (total=${ktTotal}, max=${ktMax}, tick=${ktTick}, steps=${ktTuples.length})`
     );
   }
 
-  // Verify iOS/macOS DemoSequence.swift parity (including two-beat effectDelayMs + action/effect targets)
+  // Verify iOS/macOS DemoSequence.swift parity against canonical mobileSteps
   const swSeq = fs.readFileSync(path.join(root, 'ios/Sources/DemoSequence.swift'), 'utf8');
   const swView = fs.readFileSync(path.join(root, 'ios/Sources/ContentView.swift'), 'utf8');
   const swTotal = Number((swSeq.match(/totalDurationMs:\s*Int\s*=\s*([0-9_]+)/)?.[1] ?? '').replace(/_/g, ''));
@@ -317,12 +331,12 @@ if (checkExists('shared/demo-sequence.json')) {
     swTotal === totalMs &&
     swMax === maxAllowedMs &&
     swTick === tickMs &&
-    JSON.stringify(swTuples) === JSON.stringify(canonicalTuples) &&
+    JSON.stringify(swTuples) === JSON.stringify(canonicalMobileTuples) &&
     swView.includes('ProcessInfo.processInfo.systemUptime') &&
     swView.includes('ScrollViewReader') &&
     !swView.includes('.safeAreaInset(edge: .top')
   ) {
-    ok(`iOS/macOS DemoSequence.swift matches all 10 two-beat step timings & scroll targets (${swTotal} ms, ${swTick} ms tick, bottom-docked, systemUptime clock)`);
+    ok(`iOS/macOS DemoSequence.swift matches all 6 two-beat mobile step timings & scroll targets (${swTotal} ms, ${swTick} ms tick, bottom-docked, systemUptime clock)`);
   } else {
     fail(
       `iOS DemoSequence.swift timing drift detected (total=${swTotal}, max=${swMax}, tick=${swTick}, steps=${swTuples.length})`

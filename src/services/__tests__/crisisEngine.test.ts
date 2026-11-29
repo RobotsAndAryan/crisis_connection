@@ -40,6 +40,7 @@ import {
   DEMO_SEQUENCE_STEPS,
   DEMO_TICK_INTERVAL_MS,
   DEMO_TOTAL_DURATION_MS,
+  MOBILE_DEMO_SEQUENCE_STEPS,
   formatDemoClock,
   resolveDemoBeat,
   resolveDemoStepIndex,
@@ -506,36 +507,43 @@ describe('Crisis Connection: Honest Local AI Fallback Telemetry & Dynamic Rules'
 });
 
 describe('Crisis Connection: Synchronized Cross-Platform Play Demo Timeline', () => {
-  it('enforces exact 1:30 (90,000 ms) total duration <= 2:30 max with contiguous step boundaries', () => {
+  it('enforces exact 1:00 (60,000 ms) Web & Mobile non-overlapping tracks with contiguous step boundaries', () => {
     expect(DEMO_MAX_ALLOWED_DURATION_MS).toBe(150_000);
-    expect(DEMO_TOTAL_DURATION_MS).toBe(90_000);
+    expect(DEMO_TOTAL_DURATION_MS).toBe(60_000);
     expect(DEMO_TOTAL_DURATION_MS).toBeLessThanOrEqual(DEMO_MAX_ALLOWED_DURATION_MS);
     expect(DEMO_TICK_INTERVAL_MS).toBe(200);
-    expect(DEMO_SEQUENCE_STEPS).toHaveLength(10);
+    expect(DEMO_SEQUENCE_STEPS).toHaveLength(6);
+    expect(MOBILE_DEMO_SEQUENCE_STEPS).toHaveLength(6);
 
-    let cursor = 0;
-    for (let i = 0; i < DEMO_SEQUENCE_STEPS.length; i++) {
-      const step = DEMO_SEQUENCE_STEPS[i];
-      expect(step.offsetMs).toBe(cursor);
-      expect(step.durationMs).toBeGreaterThan(0);
-      expect(step.effectDelayMs).toBeGreaterThan(0);
-      expect(step.effectDelayMs).toBeLessThan(step.durationMs);
-      expect(resolveDemoStepIndex(step.offsetMs)).toBe(i);
-      expect(resolveDemoBeat(step.offsetMs, i)).toBe('action');
-      expect(resolveDemoBeat(step.offsetMs + step.effectDelayMs - 1, i)).toBe('action');
-      expect(resolveDemoBeat(step.offsetMs + step.effectDelayMs, i)).toBe('effect');
-      if (i > 0) {
-        expect(resolveDemoStepIndex(step.offsetMs - 1)).toBe(i - 1);
-      }
-      cursor += step.durationMs;
+    const mobileIds = new Set(MOBILE_DEMO_SEQUENCE_STEPS.map((s) => s.id));
+    for (const webStep of DEMO_SEQUENCE_STEPS) {
+      expect(mobileIds.has(webStep.id as never)).toBe(false);
     }
-    expect(cursor).toBe(DEMO_TOTAL_DURATION_MS);
-    expect(resolveDemoStepIndex(DEMO_TOTAL_DURATION_MS)).toBe(DEMO_SEQUENCE_STEPS.length - 1);
+
+    for (const track of [DEMO_SEQUENCE_STEPS, MOBILE_DEMO_SEQUENCE_STEPS]) {
+      let cursor = 0;
+      for (let i = 0; i < track.length; i++) {
+        const step = track[i];
+        expect(step.offsetMs).toBe(cursor);
+        expect(step.durationMs).toBeGreaterThan(0);
+        expect(step.effectDelayMs).toBeGreaterThan(0);
+        expect(step.effectDelayMs).toBeLessThan(step.durationMs);
+        expect(resolveDemoStepIndex(step.offsetMs, track)).toBe(i);
+        expect(resolveDemoBeat(step.offsetMs, i, track)).toBe('action');
+        expect(resolveDemoBeat(step.offsetMs + step.effectDelayMs - 1, i, track)).toBe('action');
+        expect(resolveDemoBeat(step.offsetMs + step.effectDelayMs, i, track)).toBe('effect');
+        if (i > 0) {
+          expect(resolveDemoStepIndex(step.offsetMs - 1, track)).toBe(i - 1);
+        }
+        cursor += step.durationMs;
+      }
+      expect(cursor).toBe(DEMO_TOTAL_DURATION_MS);
+    }
     expect(computeDemoProgress(0)).toBe(0);
-    expect(computeDemoProgress(45_000)).toBeCloseTo(0.5, 6);
-    expect(computeDemoProgress(90_000)).toBe(1);
+    expect(computeDemoProgress(30_000)).toBeCloseTo(0.5, 6);
+    expect(computeDemoProgress(60_000)).toBe(1);
     expect(formatDemoClock(0)).toBe('00:00');
-    expect(formatDemoClock(54_000)).toBe('00:54');
-    expect(formatDemoClock(90_000)).toBe('01:30');
+    expect(formatDemoClock(44_000)).toBe('00:44');
+    expect(formatDemoClock(60_000)).toBe('01:00');
   });
 });

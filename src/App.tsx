@@ -91,7 +91,11 @@ import {
   generateBleMsgId,
   isWebBluetoothSupported,
 } from './services/bleMeshClient';
-import { SampleCctvPreset } from './utils/cctvGenerator';
+import {
+  generateCctvImageDataUrl,
+  SAMPLE_CCTV_PRESETS,
+  SampleCctvPreset,
+} from './utils/cctvGenerator';
 import { ActiveTab, TopCommandBar } from './components/TopCommandBar';
 import { TacticalMapView } from './components/TacticalMapView';
 import { FieldAssistantView } from './components/FieldAssistantView';
@@ -1659,16 +1663,29 @@ export function App() {
     };
 
     const stepSpec = DEMO_SEQUENCE_STEPS.find((s) => s.id === stepId);
-    const nextFocus = stepSpec
+    let nextFocus = (stepSpec
       ? beat === 'effect'
         ? stepSpec.effectTarget
         : stepSpec.actionTarget
-      : null;
+      : null) as DemoFocusTarget | null;
+
+    // Chrome Extension has a focused 3-tab layout (Field AI, Camps, Mesh & Broadcast)
+    if (isExtensionMode) {
+      if (stepId === 'web_firebase_cctv_vision') {
+        nextFocus = beat === 'effect' ? 'field_ai_response' : 'field_ai_input';
+      } else if (stepId === 'web_firebase_conflict_diff') {
+        nextFocus = beat === 'effect' ? 'protocol_cpr_warnings' : 'protocol_cpr';
+      } else if (stepId === 'web_firebase_forecast') {
+        nextFocus = beat === 'effect' ? 'field_ai_response' : 'field_ai_input';
+      } else if (stepId === 'web_mesh_topology') {
+        nextFocus = beat === 'effect' ? 'mesh_chat_feed' : 'mesh_composer';
+      }
+    }
     setDemoFocusTarget(nextFocus);
 
     if (beat === 'action') {
       switch (stepId) {
-        case 'reset_baseline': {
+        case 'web_tactical_detour': {
           setOperatingMode('BASE_CAMP_ONLINE');
           handleResetDemo();
           setDemoMinimizeBroadcasts(false);
@@ -1681,119 +1698,76 @@ export function App() {
           });
           break;
         }
-        case 'live_bed_update': {
-          setActiveTab('map');
-          pushExtDirective({ tab: 'camps', selectCampId: 'camp-east' });
-          const target = campsRef.current.find((c) => c.id === 'camp-east');
-          if (target && target.status !== 'DESTROYED') {
-            const nextBeds = Math.max(0, target.availableBeds - 2);
-            handleSubmitFieldReport({
-              campId: target.id,
-              campName: target.name,
-              workerId: deviceCallsign,
-              workerName: `${deviceCallsign} (Demo)`,
-              reportedBeds: nextBeds,
-              reportedSafety: target.safetyLevel,
-              reportedStatus: nextBeds <= 4 ? 'OVERCROWDED' : 'ACTIVE',
-              notes: 'Automated demo: live bed intake update (-2 beds).',
-              source: 'FIELD_WORKER',
+        case 'web_firebase_cctv_vision': {
+          setOperatingMode('BASE_CAMP_ONLINE');
+          if (isExtensionMode) {
+            pushExtDirective({ tab: 'field', expandProtocolId: '' });
+            void handleSendFieldMessage({
+              query: 'Which camp has the most trauma kits and clean water?',
             });
+          } else {
+            setActiveTab('cloud');
+            const preset = SAMPLE_CCTV_PRESETS[0];
+            if (preset) {
+              const imageDataUrl = generateCctvImageDataUrl(preset);
+              void handleAnalyzeCctv({
+                campId: preset.campId,
+                imageDataUrl,
+                presetHint: preset,
+              });
+            }
           }
           break;
         }
-        case 'field_ai_specific': {
-          setActiveTab('field');
-          pushExtDirective({ tab: 'field', expandProtocolId: '' });
-          void handleSendFieldMessage({
-            query: 'What is the number of trauma kits in CAMP-01?',
-          });
-          break;
-        }
-        case 'offline_blackout': {
-          setOperatingMode('FIELD_OFFLINE');
-          showToast('Demo: Switched to Offline blackout mode');
-          break;
-        }
-        case 'offline_ai_superlative': {
-          setActiveTab('field');
-          pushExtDirective({ tab: 'field' });
-          void handleSendFieldMessage({
-            query: 'What is the camp with the least number of beds right now that is not destroyed?',
-          });
-          break;
-        }
-        case 'mesh_chat_send': {
-          setActiveTab('mesh');
-          setDemoMinimizeBroadcasts(false);
-          pushExtDirective({ tab: 'mesh', minimizeBroadcasts: false });
-          handleSendNearbyMeshMessage('Need trauma backup at East Gate', 'CRITICAL');
-          break;
-        }
-        case 'camp_destroyed_reroute': {
-          setActiveTab('map');
-          pushExtDirective({ tab: 'camps', selectCampId: 'camp-east' });
-          handleMarkCampDestroyed('camp-east');
-          break;
-        }
-        case 'protocols_cpr': {
-          setActiveTab('field');
-          pushExtDirective({ tab: 'field', expandProtocolId: 'proto-cpr' });
-          void handleSendFieldMessage({
-            query: 'Adult unresponsive and not breathing, give CPR steps',
-          });
-          break;
-        }
-        case 'online_broadcast_command': {
-          const seedEast = INITIAL_AID_CAMPS.find((c) => c.id === 'camp-east');
-          const currentEast = campsRef.current.find((c) => c.id === 'camp-east');
-          if (seedEast && currentEast) {
-            const restored: AidCamp = {
-              ...seedEast,
-              version: Math.max(currentEast.version, seedEast.version) + 1,
-              lastUpdated: new Date().toISOString(),
-              lastUpdatedBy: `${deviceCallsign} (Demo Restore)`,
-            };
-            setCamps((prev) => prev.map((c) => (c.id === 'camp-east' ? restored : c)));
-            broadcastCampOverBle(restored, { undoOverride: true });
-            void pushCampToFirestore(restored);
+        case 'web_firebase_conflict_diff': {
+          if (isExtensionMode) {
+            pushExtDirective({ tab: 'field', expandProtocolId: 'proto-cpr' });
+          } else {
+            setActiveTab('cloud');
+            void handleResolveConflicts();
           }
+          break;
+        }
+        case 'web_firebase_forecast': {
+          if (isExtensionMode) {
+            pushExtDirective({ tab: 'field', expandProtocolId: '' });
+            void handleSendFieldMessage({
+              query: 'Why should I avoid the direct route to Harbor Bridge?',
+            });
+          } else {
+            setActiveTab('cloud');
+            void handleRunPatternForecast();
+          }
+          break;
+        }
+        case 'web_basecamp_broadcast': {
           setOperatingMode('BASE_CAMP_ONLINE');
           setDemoMinimizeBroadcasts(false);
           setActiveTab('cloud');
           pushExtDirective({ tab: 'mesh', minimizeBroadcasts: false });
           void handleSendBaseCampBroadcast({
-            title: 'Demo Base Camp Dispatch',
+            title: 'Base Camp Priority Directive',
             message: 'Supply convoy arriving at CAMP-01 in 15 min — resume normal intake.',
             severity: 'INFO',
           }).catch(() => {});
           break;
         }
-        case 'mesh_cleanup_complete': {
+        case 'web_mesh_topology': {
           setActiveTab('mesh');
-          setDemoMinimizeBroadcasts(true);
-          pushExtDirective({ tab: 'mesh', minimizeBroadcasts: true });
-          handleClearMeshMessages();
+          pushExtDirective({ tab: 'mesh', minimizeBroadcasts: false });
+          if (isExtensionMode) {
+            handleSendNearbyMeshMessage('Base Camp convoy confirmed on East corridor', 'INFO');
+          } else {
+            triggerMeshGossip(true);
+          }
           break;
         }
       }
       return;
     }
 
-    // Beat 2 ('effect'): scroll & focus where the action actually took effect in the app
-    switch (stepId) {
-      case 'offline_blackout': {
-        setActiveTab('field');
-        pushExtDirective({ tab: 'field' });
-        break;
-      }
-      case 'mesh_cleanup_complete': {
-        setActiveTab('map');
-        pushExtDirective({ tab: 'camps', selectCampId: 'camp-east', minimizeBroadcasts: true });
-        break;
-      }
-      default:
-        break;
-    }
+    // Beat 2 ('effect'): scroll & highlight where Firebase AI Logic / dispatch took effect
+    // (auto-scroll effect handles smooth scrolling to `nextFocus`)
   };
 
   // Auto-scroll to the active demo target and highlight it cleanly without obscuring top panels
@@ -1813,7 +1787,7 @@ export function App() {
     const timer = window.setTimeout(() => {
       rafId = window.requestAnimationFrame(() => {
         clearRings();
-        if (demoFocusTarget === 'map_overview' || demoFocusTarget === 'offline_status') {
+        if (demoFocusTarget === 'map_overview') {
           const scrollBox = document.querySelector('[data-demo-scroll-container="true"]');
           if (scrollBox) {
             scrollBox.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1824,10 +1798,7 @@ export function App() {
         const el = document.querySelector<HTMLElement>(`[data-demo-target="${demoFocusTarget}"]`);
         if (el) {
           el.classList.add(demoBeat === 'effect' ? 'demo-focus-ring-result' : 'demo-focus-ring');
-          if (demoFocusTarget !== 'offline_status') {
-            el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
-          }
-          // If focusing a chat/messages scroll container, scroll its internal feed to the newest message
+          el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
           if (demoFocusTarget === 'field_ai_response') {
             el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
           } else if (demoFocusTarget === 'mesh_chat_feed') {
@@ -1841,7 +1812,18 @@ export function App() {
       window.clearTimeout(timer);
       if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, [demoRunning, demoFocusTarget, demoBeat, activeTab, messages.length, meshMessages.length]);
+  }, [
+    demoRunning,
+    demoFocusTarget,
+    demoBeat,
+    activeTab,
+    messages.length,
+    meshMessages.length,
+    cctvReadings.length,
+    lastResolution,
+    lastForecast,
+    alerts.length,
+  ]);
 
   useEffect(() => {
     if (!demoRunning) return;
@@ -1851,7 +1833,7 @@ export function App() {
         setDemoElapsedMs(DEMO_TOTAL_DURATION_MS);
         setDemoRunning(false);
         setDemoFocusTarget(null);
-        showToast('Synchronized 1:30 feature demo complete.');
+        showToast('1:00 Web Command & Firebase AI Logic demo complete.');
         return;
       }
       setDemoElapsedMs(elapsed);

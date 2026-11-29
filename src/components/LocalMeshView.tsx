@@ -238,7 +238,10 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
         </section>
 
         {/* Peer Topology Schematic */}
-        <section className="overflow-hidden rounded-xl border border-hairline bg-surface">
+        <section
+          data-demo-target="mesh_topology"
+          className="overflow-hidden rounded-xl border border-hairline bg-surface"
+        >
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline px-4 py-3 text-xs">
             <div className="flex items-center gap-2">
               <h3 className="font-semibold text-ink-primary">Handset mesh topology</h3>
@@ -805,7 +808,10 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
         </section>
 
         {/* Local Lamport Version Vector */}
-        <section className="rounded-xl border border-hairline bg-surface p-4">
+        <section
+          data-demo-target="mesh_ledger"
+          className="rounded-xl border border-hairline bg-surface p-4"
+        >
           <div className="mb-3 flex items-center justify-between">
             <h3 className="text-sm font-semibold text-ink-primary">Lamport version vector</h3>
             <span className="text-xs text-ink-muted">Staleness check</span>

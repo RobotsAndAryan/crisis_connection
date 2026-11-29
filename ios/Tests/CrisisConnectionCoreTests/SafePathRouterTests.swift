@@ -799,24 +799,20 @@ final class SafePathRouterTests: XCTestCase {
         XCTAssertEqual(received.count, 1)
     }
 
-    func testPlayDemoSequenceMatchesCanonicalNinetySecondTimelineAndExactStepRates() {
+    func testPlayDemoSequenceMatchesCanonicalOneMinuteMobileTimelineAndExactStepRates() {
         XCTAssertEqual(DemoSequence.maxAllowedDurationMs, 150_000)
-        XCTAssertEqual(DemoSequence.totalDurationMs, 90_000)
+        XCTAssertEqual(DemoSequence.totalDurationMs, 60_000)
         XCTAssertLessThanOrEqual(DemoSequence.totalDurationMs, DemoSequence.maxAllowedDurationMs)
         XCTAssertEqual(DemoSequence.tickIntervalMs, 200)
-        XCTAssertEqual(DemoSequence.steps.count, 10)
+        XCTAssertEqual(DemoSequence.steps.count, 6)
 
         let expectedIds = [
-            "reset_baseline",
-            "live_bed_update",
-            "field_ai_specific",
-            "offline_blackout",
-            "offline_ai_superlative",
-            "mesh_chat_send",
-            "camp_destroyed_reroute",
-            "protocols_cpr",
-            "online_broadcast_command",
-            "mesh_cleanup_complete"
+            "mobile_live_beds",
+            "mobile_firebase_ai_online",
+            "mobile_offline_hybrid_ai",
+            "mobile_ble_mesh_chat",
+            "mobile_destroy_reroute",
+            "mobile_protocols_restore"
         ]
         XCTAssertEqual(DemoSequence.steps.map(\.id.rawValue), expectedIds)
 
@@ -837,10 +833,10 @@ final class SafePathRouterTests: XCTestCase {
         }
         XCTAssertEqual(cursor, DemoSequence.totalDurationMs)
         XCTAssertEqual(DemoSequence.computeProgress(elapsedMs: 0), 0.0, accuracy: 0.0001)
-        XCTAssertEqual(DemoSequence.computeProgress(elapsedMs: 45_000), 0.5, accuracy: 0.0001)
-        XCTAssertEqual(DemoSequence.computeProgress(elapsedMs: 90_000), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(DemoSequence.computeProgress(elapsedMs: 30_000), 0.5, accuracy: 0.0001)
+        XCTAssertEqual(DemoSequence.computeProgress(elapsedMs: 60_000), 1.0, accuracy: 0.0001)
         XCTAssertEqual(DemoSequence.formatClock(0), "00:00")
-        XCTAssertEqual(DemoSequence.formatClock(54_000), "00:54")
-        XCTAssertEqual(DemoSequence.formatClock(90_000), "01:30")
+        XCTAssertEqual(DemoSequence.formatClock(40_000), "00:40")
+        XCTAssertEqual(DemoSequence.formatClock(60_000), "01:00")
     }
 }

@@ -263,7 +263,7 @@ fun CrisisConnectionAndroidApp(
         }
     }
 
-    // Synchronized 1:30 (90,000 ms) cross-platform automated feature demo with two-beat auto-scrolling
+    // Synchronized 1:00 (60,000 ms) cross-platform Mobile Field Responder demo with two-beat auto-scrolling
     LaunchedEffect(demoRunning) {
         if (!demoRunning) {
             demoFocusTarget = null
@@ -301,15 +301,23 @@ fun CrisisConnectionAndroidApp(
 
             if (beat == DemoBeat.ACTION) {
                 when (stepSpec.id) {
-                    DemoStepId.RESET_BASELINE -> {
+                    DemoStepId.MOBILE_LIVE_BEDS -> {
                         val nowMs = System.currentTimeMillis()
                         val existingById = latestCamps.associateBy { it.id }
                         val resetCamps = CrisisSeedData.initialCamps.map { seed ->
                             val existing = existingById[seed.id]
-                            seed.copy(
-                                version = maxOf(existing?.version ?: seed.version, seed.version) + 1,
-                                lastUpdatedMs = nowMs
-                            )
+                            val bumped = maxOf(existing?.version ?: seed.version, seed.version) + 1
+                            if (seed.id == "camp-east") {
+                                val nextBeds = (seed.availableBeds - 2).coerceAtLeast(0)
+                                seed.copy(
+                                    availableBeds = nextBeds,
+                                    status = if (nextBeds <= 4) "OVERCROWDED" else "ACTIVE",
+                                    version = bumped,
+                                    lastUpdatedMs = nowMs
+                                )
+                            } else {
+                                seed.copy(version = bumped, lastUpdatedMs = nowMs)
+                            }
                         }
                         if (networkSnapshot.hasUsableSignal) {
                             offlineState = NetworkOfflinePolicy.onConfirmOnline(offlineState)
@@ -320,45 +328,29 @@ fun CrisisConnectionAndroidApp(
                         camps = resetCamps
                         broadcastsMinimized = false
                         activeTab = AndroidTab.CAMPS
-                    }
-                    DemoStepId.LIVE_BED_UPDATE -> {
-                        activeTab = AndroidTab.CAMPS
-                        selectedCampId = "camp-east"
-                        val target = latestCamps.firstOrNull { it.id == "camp-east" }
-                        if (target != null && target.status != "DESTROYED") {
-                            val nextBeds = (target.availableBeds - 2).coerceAtLeast(0)
-                            val nowMs = System.currentTimeMillis()
-                            val updated = target.copy(
-                                availableBeds = nextBeds,
-                                status = if (nextBeds <= 4) "OVERCROWDED" else "ACTIVE",
-                                version = target.version + 1,
-                                lastUpdatedMs = nowMs
-                            )
-                            camps = latestCamps.map { if (it.id == target.id) updated else it }
+                        resetCamps.firstOrNull { it.id == "camp-east" }?.let { updated ->
                             bleMesh.broadcastCamp(updated, undoOverride = false, timestampMs = nowMs)
                             if (!latestOfflineMode) {
                                 scope.launch { repo.updateCampBeds(updated) }
                             }
                         }
                     }
-                    DemoStepId.FIELD_AI_SPECIFIC -> {
+                    DemoStepId.MOBILE_FIREBASE_AI_ONLINE -> {
                         activeTab = AndroidTab.FIELD_AI
                         runDemoQuery(
                             prompt = "What is the number of trauma kits in CAMP-01?",
-                            forceOffline = latestOfflineMode
+                            forceOffline = false
                         )
                     }
-                    DemoStepId.OFFLINE_BLACKOUT -> {
+                    DemoStepId.MOBILE_OFFLINE_HYBRID_AI -> {
                         offlineState = NetworkOfflinePolicy.onSwitchToOffline(offlineState)
-                    }
-                    DemoStepId.OFFLINE_AI_SUPERLATIVE -> {
                         activeTab = AndroidTab.FIELD_AI
                         runDemoQuery(
                             prompt = "What is the camp with the least number of beds right now that is not destroyed?",
                             forceOffline = true
                         )
                     }
-                    DemoStepId.MESH_CHAT_SEND -> {
+                    DemoStepId.MOBILE_BLE_MESH_CHAT -> {
                         activeTab = AndroidTab.MESH
                         broadcastsMinimized = false
                         meshDraft = "Need trauma backup at East Gate"
@@ -385,7 +377,7 @@ fun CrisisConnectionAndroidApp(
                             meshMessages = (listOf(item) + meshMessages).take(60)
                         }
                     }
-                    DemoStepId.CAMP_DESTROYED_REROUTE -> {
+                    DemoStepId.MOBILE_DESTROY_REROUTE -> {
                         activeTab = AndroidTab.CAMPS
                         selectedCampId = "camp-east"
                         val target = latestCamps.firstOrNull { it.id == "camp-east" }
@@ -403,60 +395,34 @@ fun CrisisConnectionAndroidApp(
                             bleMesh.broadcastCamp(destroyedCamp, undoOverride = false, timestampMs = nowMs)
                         }
                     }
-                    DemoStepId.PROTOCOLS_CPR -> {
+                    DemoStepId.MOBILE_PROTOCOLS_RESTORE -> {
                         expandedProtocolId = "proto-cpr"
                         activeTab = AndroidTab.PROTOCOLS
-                    }
-                    DemoStepId.ONLINE_BROADCAST_COMMAND -> {
-                        val nowMs = System.currentTimeMillis()
-                        val seedEast = CrisisSeedData.initialCamps.first { it.id == "camp-east" }
-                        val curVer = latestCamps.firstOrNull { it.id == "camp-east" }?.version ?: seedEast.version
-                        val restored = seedEast.copy(
-                            version = maxOf(curVer, seedEast.version) + 1,
-                            lastUpdatedMs = nowMs
-                        )
-                        camps = latestCamps.map { if (it.id == "camp-east") restored else it }
-                        bleMesh.broadcastCamp(restored, undoOverride = true, timestampMs = nowMs)
-                        if (networkSnapshot.hasUsableSignal) {
-                            offlineState = NetworkOfflinePolicy.onConfirmOnline(offlineState)
-                            scope.launch { repo.restoreCamp(restored) }
-                        }
-                        val demoBroadcast = BaseCampBroadcast(
-                            id = "demo-bc-$nowMs",
-                            title = "Demo Base Camp Dispatch",
-                            message = "Supply convoy arriving at CAMP-01 in 15 min — resume normal intake.",
-                            severity = "INFO",
-                            source = "Base Camp Command",
-                            timestampMs = nowMs,
-                            acknowledged = false,
-                            viaBleRelay = false
-                        )
-                        broadcasts = (listOf(demoBroadcast) + latestBroadcasts).take(30)
-                        broadcastsMinimized = false
-                        activeTab = AndroidTab.MESH
-                    }
-                    DemoStepId.MESH_CLEANUP_COMPLETE -> {
-                        activeTab = AndroidTab.MESH
-                        broadcastsMinimized = true
-                        meshMessages = emptyList()
-                        meshDraft = ""
-                        meshUrgent = false
                     }
                 }
                 return
             }
 
-            // Beat 2 (EFFECT): navigate / scroll to where the action took effect
+            // Beat 2 (EFFECT): scroll to where the action took effect & finish cleanly
             when (stepSpec.id) {
-                DemoStepId.OFFLINE_BLACKOUT -> {
-                    activeTab = AndroidTab.FIELD_AI
-                }
-                DemoStepId.MESH_CHAT_SEND -> {
+                DemoStepId.MOBILE_BLE_MESH_CHAT -> {
                     meshDraft = ""
                     meshUrgent = false
                 }
-                DemoStepId.MESH_CLEANUP_COMPLETE -> {
-                    activeTab = AndroidTab.CAMPS
+                DemoStepId.MOBILE_PROTOCOLS_RESTORE -> {
+                    val nowMs = System.currentTimeMillis()
+                    val seedEast = CrisisSeedData.initialCamps.first { it.id == "camp-east" }
+                    val curVer = latestCamps.firstOrNull { it.id == "camp-east" }?.version ?: seedEast.version
+                    val restored = seedEast.copy(
+                        version = maxOf(curVer, seedEast.version) + 1,
+                        lastUpdatedMs = nowMs
+                    )
+                    camps = latestCamps.map { if (it.id == "camp-east") restored else it }
+                    bleMesh.broadcastCamp(restored, undoOverride = true, timestampMs = nowMs)
+                    if (networkSnapshot.hasUsableSignal) {
+                        offlineState = NetworkOfflinePolicy.onConfirmOnline(offlineState)
+                        scope.launch { repo.restoreCamp(restored) }
+                    }
                 }
                 else -> Unit
             }
@@ -471,7 +437,7 @@ fun CrisisConnectionAndroidApp(
                 demoRunning = false
                 demoFocusTarget = null
                 scope.launch {
-                    snackbarHostState.showSnackbar("Synchronized 1:30 feature demo complete.")
+                    snackbarHostState.showSnackbar("Synchronized 1:00 mobile demo complete.")
                 }
                 break
             }

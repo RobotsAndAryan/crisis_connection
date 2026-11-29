@@ -382,24 +382,20 @@ class BleMeshPacketTest {
     }
 
     @Test
-    fun playDemoSequenceMatchesCanonicalNinetySecondTimelineAndExactStepRates() {
+    fun playDemoSequenceMatchesCanonicalOneMinuteMobileTimelineAndExactStepRates() {
         assertEquals(150_000L, DemoSequence.MAX_ALLOWED_DURATION_MS)
-        assertEquals(90_000L, DemoSequence.TOTAL_DURATION_MS)
+        assertEquals(60_000L, DemoSequence.TOTAL_DURATION_MS)
         assertTrue(DemoSequence.TOTAL_DURATION_MS <= DemoSequence.MAX_ALLOWED_DURATION_MS)
         assertEquals(200L, DemoSequence.TICK_INTERVAL_MS)
-        assertEquals(10, DemoSequence.steps.size)
+        assertEquals(6, DemoSequence.steps.size)
 
         val expectedIds = listOf(
-            "reset_baseline",
-            "live_bed_update",
-            "field_ai_specific",
-            "offline_blackout",
-            "offline_ai_superlative",
-            "mesh_chat_send",
-            "camp_destroyed_reroute",
-            "protocols_cpr",
-            "online_broadcast_command",
-            "mesh_cleanup_complete"
+            "mobile_live_beds",
+            "mobile_firebase_ai_online",
+            "mobile_offline_hybrid_ai",
+            "mobile_ble_mesh_chat",
+            "mobile_destroy_reroute",
+            "mobile_protocols_restore"
         )
         assertEquals(expectedIds, DemoSequence.steps.map { it.id.wireId })
 
@@ -419,10 +415,10 @@ class BleMeshPacketTest {
         }
         assertEquals(DemoSequence.TOTAL_DURATION_MS, cursor)
         assertEquals(0f, DemoSequence.computeProgress(0L), 0.0001f)
-        assertEquals(0.5f, DemoSequence.computeProgress(45_000L), 0.0001f)
-        assertEquals(1f, DemoSequence.computeProgress(90_000L), 0.0001f)
+        assertEquals(0.5f, DemoSequence.computeProgress(30_000L), 0.0001f)
+        assertEquals(1f, DemoSequence.computeProgress(60_000L), 0.0001f)
         assertEquals("00:00", DemoSequence.formatClock(0L))
-        assertEquals("00:54", DemoSequence.formatClock(54_000L))
-        assertEquals("01:30", DemoSequence.formatClock(90_000L))
+        assertEquals("00:40", DemoSequence.formatClock(40_000L))
+        assertEquals("01:00", DemoSequence.formatClock(60_000L))
     }
 }
