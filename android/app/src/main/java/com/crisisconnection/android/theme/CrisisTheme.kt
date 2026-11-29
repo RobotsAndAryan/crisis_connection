@@ -1,6 +1,5 @@
 package com.crisisconnection.android.theme
 
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
@@ -173,7 +172,7 @@ private val CrisisTypography = Typography(
 
 @Composable
 fun CrisisConnectionTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    darkTheme: Boolean = true,
     content: @Composable () -> Unit
 ) {
     val colorScheme = if (darkTheme) MatteGraphiteDarkScheme else MatteGraphiteLightScheme
