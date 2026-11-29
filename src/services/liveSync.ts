@@ -1,3 +1,4 @@
+import { signInAnonymously } from 'firebase/auth';
 import {
   collection,
   deleteDoc,
@@ -8,7 +9,61 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { AidCamp, EmergencyAlert, FieldReport, HazardZone, UncertaintyLogEntry } from '../types/crisis';
-import { getFirebaseRuntime } from './firebase';
+import { getFirebaseRuntime, initFirebaseServices } from './firebase';
+
+/**
+ * Ensures Web Firebase runtime + anonymous authentication are ready before writing to Firestore
+ * (prevents silent PERMISSION_DENIED failures when the browser started offline and came online later).
+ */
+async function ensureFirestoreReady(): Promise<{
+  db: NonNullable<ReturnType<typeof getFirebaseRuntime>['db']>;
+} | { error: string }> {
+  let runtime = getFirebaseRuntime();
+  if (!runtime.configured || !runtime.db) {
+    runtime = await initFirebaseServices();
+  }
+  if (!runtime.configured || !runtime.db) {
+    return {
+      error:
+        'Cloud Firestore is not configured on this Web app. Open Settings/Diagnostics (gear icon) or set VITE_FIREBASE_* env vars to broadcast to internet-connected devices.',
+    };
+  }
+  if (runtime.auth && !runtime.auth.currentUser) {
+    try {
+      await signInAnonymously(runtime.auth);
+    } catch (err) {
+      return {
+        error:
+          err instanceof Error
+            ? `Firebase Auth failed: ${err.message}`
+            : 'Unable to authenticate with Firebase.',
+      };
+    }
+  }
+  return { db: runtime.db };
+}
+
+/**
+ * Publishes a Base Camp Broadcast to Firestore `emergencyAlerts`, delivering it in real time
+ * (~150-250 ms) to every Android, iOS, and Web device connected to the internet.
+ */
+export async function publishBroadcastToFirestore(
+  alert: EmergencyAlert
+): Promise<{ ok: boolean; error?: string }> {
+  const ready = await ensureFirestoreReady();
+  if ('error' in ready) {
+    return { ok: false, error: ready.error };
+  }
+  try {
+    await setDoc(doc(ready.db, 'emergencyAlerts', alert.id), alert, { merge: true });
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Firestore broadcast write failed.',
+    };
+  }
+}
 
 /**
  * Instant cross-device writes. Firestore applies each write to the local cache first

@@ -33,6 +33,8 @@ import { UncertaintyMeter } from './UncertaintyMeter';
 
 interface CloudCommandViewProps {
   operatingMode: OperatingMode;
+  firebaseConfigured: boolean;
+  onOpenDiagnostics: () => void;
   onSwitchToOnline: () => void;
   camps: AidCamp[];
   alerts: EmergencyAlert[];
@@ -58,6 +60,8 @@ interface CloudCommandViewProps {
 
 export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
   operatingMode,
+  firebaseConfigured,
+  onOpenDiagnostics,
   onSwitchToOnline,
   camps,
   alerts,
@@ -188,7 +192,7 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
 
   const handleDispatchBroadcast = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    const cleaned = broadcastBody.trim().slice(0, 140);
+    const cleaned = broadcastBody.trim().slice(0, 180);
     if (!cleaned || isOffline || dispatchingBroadcast) return;
     setCloudError(null);
     setDispatchingBroadcast(true);
@@ -286,16 +290,27 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
               <h2 className="text-sm font-semibold text-ink-primary">Base Camp Broadcast Dispatch</h2>
             </div>
             <p className="mt-0.5 text-xs text-ink-muted">
-              One-to-many command broadcast to every Android, iOS, and Web unit on Wi-Fi or mobile
-              data. Online phones automatically relay new broadcasts over BLE mesh to nearby offline
-              handsets.
+              Send custom or preset directives over Cloud Firestore to every Android, iOS, and Web
+              device connected to the internet. Online phones automatically relay new broadcasts over
+              BLE mesh to nearby offline handsets.
             </p>
           </div>
-          <span
-            className={`shrink-0 font-mono text-[11px] ${isOffline ? 'text-caution' : 'text-safe'}`}
-          >
-            {isOffline ? 'Online required' : 'Base Camp Live'}
-          </span>
+          {isOffline ? (
+            <span className="shrink-0 font-mono text-[11px] text-caution">Online required</span>
+          ) : firebaseConfigured ? (
+            <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] text-safe">
+              <span className="h-1.5 w-1.5 rounded-full bg-safe" />
+              Cloud live · All internet devices
+            </span>
+          ) : (
+            <button
+              type="button"
+              onClick={onOpenDiagnostics}
+              className="shrink-0 rounded-md border border-caution/45 bg-caution-dim/60 px-2 py-0.5 font-mono text-[11px] text-caution hover:bg-caution-dim"
+            >
+              Connect Firebase to broadcast globally
+            </button>
+          )}
         </div>
 
         <form onSubmit={handleDispatchBroadcast} className="mt-3 space-y-2.5">
@@ -342,18 +357,18 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
             <input
               type="text"
               value={broadcastTitle}
-              onChange={(e) => setBroadcastTitle(e.target.value.slice(0, 42))}
+              onChange={(e) => setBroadcastTitle(e.target.value.slice(0, 48))}
               disabled={isOffline}
-              placeholder="Broadcast title"
+              placeholder="Custom broadcast title"
               className="h-9 rounded-lg border border-control bg-recessed px-3 text-xs text-ink-primary placeholder:text-ink-muted focus:border-accent focus:outline-none disabled:opacity-50 sm:col-span-4"
             />
             <div className="flex gap-2 sm:col-span-8">
               <input
                 type="text"
                 value={broadcastBody}
-                onChange={(e) => setBroadcastBody(e.target.value.slice(0, 140))}
+                onChange={(e) => setBroadcastBody(e.target.value.slice(0, 180))}
                 disabled={isOffline}
-                placeholder="Directive for all connected field units (max 140 chars)..."
+                placeholder="Type any custom broadcast for all internet-connected units (max 180 chars)..."
                 className="h-9 min-w-0 flex-1 rounded-lg border border-control bg-recessed px-3 text-xs text-ink-primary placeholder:text-ink-muted focus:border-accent focus:outline-none disabled:opacity-50"
               />
               <button
@@ -367,8 +382,11 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
             </div>
           </div>
           <div className="flex items-center justify-between text-[11px] text-ink-muted">
-            <span>Broadcasts are reserved for Base Camp Command (Online).</span>
-            <span className="tabular font-mono">{broadcastBody.length}/140</span>
+            <span>
+              Reaches all Online Android, iOS &amp; Web users via Firestore (and nearby Offline phones
+              via BLE relay).
+            </span>
+            <span className="tabular font-mono">{broadcastBody.length}/180</span>
           </div>
         </form>
 

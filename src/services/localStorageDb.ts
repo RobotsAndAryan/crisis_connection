@@ -282,21 +282,48 @@ export function subscribeToFirestoreAlerts(
       (snap) => {
         const list: EmergencyAlert[] = snap.docs
           .map((d) => {
-            const raw = d.data() as Partial<EmergencyAlert>;
-            if (!raw.title || !raw.message) return null;
+            const raw = d.data() as Record<string, unknown>;
+            const title = typeof raw.title === 'string' ? raw.title.trim() : '';
+            const message = typeof raw.message === 'string' ? raw.message.trim() : '';
+            if (!title && !message) return null;
+            const rawSev = typeof raw.severity === 'string' ? raw.severity.trim().toUpperCase() : 'INFO';
+            const severity: EmergencyAlert['severity'] =
+              rawSev === 'CRITICAL' || rawSev === 'URGENT'
+                ? 'CRITICAL'
+                : rawSev === 'WARNING' || rawSev === 'WARN' || rawSev === 'HIGH'
+                  ? 'WARNING'
+                  : 'INFO';
+            const rawTs = raw.timestamp;
+            let timestamp = new Date().toISOString();
+            if (typeof rawTs === 'string' && rawTs.trim()) {
+              timestamp = rawTs;
+            } else if (
+              rawTs &&
+              typeof rawTs === 'object' &&
+              'toDate' in rawTs &&
+              typeof (rawTs as { toDate?: () => Date }).toDate === 'function'
+            ) {
+              timestamp = (rawTs as { toDate: () => Date }).toDate().toISOString();
+            } else if (typeof rawTs === 'number' && Number.isFinite(rawTs)) {
+              timestamp = new Date(rawTs).toISOString();
+            }
             return {
               id: d.id,
-              severity: raw.severity ?? 'HIGH',
-              title: raw.title,
-              message: raw.message,
-              campId: raw.campId,
-              timestamp: raw.timestamp ?? new Date().toISOString(),
-              source: raw.source ?? 'Cloud Firestore',
+              severity,
+              title: title || 'Base Camp Broadcast',
+              message: message || title,
+              campId: typeof raw.campId === 'string' ? raw.campId : undefined,
+              timestamp,
+              source:
+                typeof raw.source === 'string' && raw.source.trim()
+                  ? raw.source
+                  : 'Base Camp Cloud',
               acknowledged: Boolean(raw.acknowledged),
               propagatedViaMesh: Boolean(raw.propagatedViaMesh),
             } as EmergencyAlert;
           })
-          .filter((a): a is EmergencyAlert => a !== null);
+          .filter((a): a is EmergencyAlert => a !== null)
+          .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
         onAlerts(list);
       },
       (err) => {

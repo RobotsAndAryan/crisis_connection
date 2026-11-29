@@ -9,6 +9,7 @@
 import {
   deleteAlertFromFirestore,
   mergeById,
+  publishBroadcastToFirestore,
   pushCampToFirestore,
   resetDemoInFirestore,
   saveHazardToFirestore,
@@ -323,8 +324,44 @@ export function App() {
         }
       }
     });
+    let alertsHydrated = false;
+    const knownCloudAlertIds = new Set<string>();
     const unsubAlerts = subscribeToFirestoreAlerts((cloudAlerts) => {
-      setAlerts((prev) => mergeById(prev, cloudAlerts, seenAlertIds, 'start'));
+      setAlerts((prev) =>
+        mergeById(prev, cloudAlerts, seenAlertIds, 'start').sort((a, b) =>
+          b.timestamp.localeCompare(a.timestamp)
+        )
+      );
+      if (!alertsHydrated) {
+        for (const a of cloudAlerts) knownCloudAlertIds.add(a.id);
+        alertsHydrated = true;
+        return;
+      }
+      const brandNew = cloudAlerts.filter((a) => !knownCloudAlertIds.has(a.id));
+      for (const a of brandNew) {
+        knownCloudAlertIds.add(a.id);
+        const entry: MeshChatMessage = {
+          id: a.id,
+          sender: a.source || 'BASE-HQ',
+          text: `${a.title}: ${a.message}`,
+          severity: a.severity,
+          isBroadcast: true,
+          hops: 2,
+          timestamp: a.timestamp,
+          channel: 'BASE_CAMP_CLOUD',
+          isSelf: false,
+        };
+        setMeshMessages((prev) =>
+          prev.some((m) => m.id === entry.id) ? prev : [entry, ...prev.slice(0, 59)]
+        );
+        void bleBridgeRef.current?.broadcastTextMessage(`${a.title}: ${a.message}`, {
+          severity: a.severity,
+          isBroadcast: true,
+          senderOverride: 'BASE-HQ',
+          msgId: `bc-${a.id.slice(-12)}`,
+          hopsRemaining: 2,
+        });
+      }
     });
     const unsubReports = subscribeToFirestoreReports((cloudReports) => {
       setReports((prev) =>
@@ -553,6 +590,11 @@ export function App() {
     [deviceCallsign, bleState.peers.length, showToast]
   );
 
+  const handleClearMeshMessages = useCallback(() => {
+    setMeshMessages([]);
+    showToast('Mesh chat cleared on this device');
+  }, [showToast]);
+
   const handleSendBaseCampBroadcast = useCallback(
     async (params: { title: string; message: string; severity: 'INFO' | 'WARNING' | 'CRITICAL' }) => {
       if (operatingMode !== 'BASE_CAMP_ONLINE') {
@@ -564,12 +606,20 @@ export function App() {
         id: alertId,
         severity: params.severity,
         title: params.title.trim() || 'Base Camp Broadcast',
-        message: params.message.trim().slice(0, 140),
+        message: params.message.trim().slice(0, 180),
         timestamp: nowIso,
         source: `Base Camp Command (${deviceCallsign})`,
         acknowledged: false,
         propagatedViaMesh: true,
       };
+
+      // Push live over Firestore emergencyAlerts to EVERY Android, iOS, and Web user with internet
+      const cloudRes = await publishBroadcastToFirestore(alert);
+      if (!cloudRes.ok) {
+        throw new Error(
+          cloudRes.error ?? 'Could not deliver broadcast over Cloud Firestore. Check connection.'
+        );
+      }
 
       setAlerts((prev) => [alert, ...prev]);
 
@@ -586,9 +636,6 @@ export function App() {
       };
       setMeshMessages((prev) => [feedEntry, ...prev.slice(0, 59)]);
 
-      // Push live over Firestore emergencyAlerts to all Online Android, iOS, and Web units
-      await updateAlertInFirestore(alert.id, alert);
-
       // Also broadcast over local BroadcastChannel and any directly paired BLE handsets
       transceiverRef.current?.broadcast({
         type: 'MESH_TEXT_MESSAGE',
@@ -604,7 +651,9 @@ export function App() {
         hopsRemaining: 2,
       });
 
-      showToast(`Base Camp Broadcast dispatched (${alert.severity}): ${alert.title}`);
+      showToast(
+        `Base Camp Broadcast sent live to all online devices (${alert.severity}): ${alert.title}`
+      );
     },
     [operatingMode, deviceCallsign, showToast]
   );
@@ -1672,6 +1721,7 @@ export function App() {
             deviceCallsign={deviceCallsign}
             peers={peers}
             syncEvents={syncEvents}
+            alerts={alerts}
             meshMessages={meshMessages}
             adaptiveCycle={adaptiveCycle}
             secondsToNextCycle={secondsToNextCycle}
@@ -1680,6 +1730,8 @@ export function App() {
             onTriggerManualGossip={() => triggerMeshGossip(true)}
             onSimulateIncomingPeerReport={handleSimulateIncomingPeerReport}
             onSendMeshMessage={handleSendNearbyMeshMessage}
+            onClearMeshMessages={handleClearMeshMessages}
+            onOpenBaseCampBroadcast={() => setActiveTab('cloud')}
             bleSupported={bleState.supported}
             bleConnecting={bleState.connecting}
             blePeers={bleState.peers}
@@ -1692,6 +1744,8 @@ export function App() {
         {activeTab === 'cloud' && (
           <CloudCommandView
             operatingMode={operatingMode}
+            firebaseConfigured={firebaseState.configured}
+            onOpenDiagnostics={() => setDiagnosticsOpen(true)}
             onSwitchToOnline={() => setOperatingMode('BASE_CAMP_ONLINE')}
             camps={camps}
             alerts={alerts}

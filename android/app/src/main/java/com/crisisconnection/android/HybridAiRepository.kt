@@ -385,6 +385,8 @@ class HybridAiRepository(context: Context? = null) {
         }
     }
 
+    suspend fun ensureCloudAuthReady(): Boolean = ensureAuthenticated()
+
     private suspend fun ensureAuthenticated(): Boolean {
         if (!firebaseAvailable) return false
         return runCatching {
@@ -733,16 +735,24 @@ class HybridAiRepository(context: Context? = null) {
                         .ifBlank { "INFO" }
                     val source = doc.getString("source")?.trim().orEmpty()
                         .ifBlank { "Base Camp Broadcast" }
-                    val iso = doc.getString("timestamp")
-                    val tsMs = iso?.let {
-                        runCatching { Instant.parse(it).toEpochMilli() }.getOrNull()
-                    } ?: 0L
+                    val rawTs = doc.get("timestamp")
+                    val tsMs = when (rawTs) {
+                        is com.google.firebase.Timestamp -> rawTs.toDate().time
+                        is String -> runCatching { Instant.parse(rawTs).toEpochMilli() }.getOrNull() ?: 0L
+                        is Number -> rawTs.toLong()
+                        else -> 0L
+                    }
+                    val normalizedSeverity = when (severity) {
+                        "CRITICAL", "URGENT" -> "CRITICAL"
+                        "WARNING", "WARN", "HIGH" -> "WARNING"
+                        else -> "INFO"
+                    }
                     val ack = doc.getBoolean("acknowledged") ?: false
                     BaseCampBroadcast(
                         id = doc.id,
                         title = title.ifBlank { "Base Camp Broadcast" },
                         message = message.ifBlank { title },
-                        severity = severity,
+                        severity = normalizedSeverity,
                         source = source,
                         timestampMs = tsMs,
                         acknowledged = ack,

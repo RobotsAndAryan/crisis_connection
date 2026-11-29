@@ -41,6 +41,7 @@ import androidx.compose.material.icons.outlined.Campaign
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.CloudOff
+import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
@@ -100,7 +101,9 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.crisisconnection.android.data.CrisisSeedData
 import com.crisisconnection.android.theme.CrisisConnectionTheme
@@ -111,6 +114,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.launch
 
 private enum class AndroidTab(val label: String, val icon: ImageVector) {
@@ -227,6 +231,7 @@ fun CrisisConnectionAndroidApp(
     var meshMessages by remember { mutableStateOf<List<MeshChatItem>>(emptyList()) }
     var broadcasts by remember { mutableStateOf<List<BaseCampBroadcast>>(emptyList()) }
     var dismissedBroadcastIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var broadcastsMinimized by remember { mutableStateOf(false) }
     var unreadCommsCount by remember { mutableStateOf(0) }
     var meshDraft by remember { mutableStateOf("") }
     var meshUrgent by remember { mutableStateOf(false) }
@@ -363,136 +368,139 @@ fun CrisisConnectionAndroidApp(
     }
 
     // Live Base Camp Broadcast listener (Online only via Firestore emergencyAlerts)
-    // Automatically relays newly received Base Camp broadcasts over BLE to nearby Offline phones
-    DisposableEffect(offlineMode) {
+    // Waits for anonymous Firebase Auth first so cold-start listeners never fail with PERMISSION_DENIED.
+    // Automatically relays newly received Base Camp broadcasts over BLE to nearby Offline phones.
+    LaunchedEffect(offlineMode) {
+        if (offlineMode) return@LaunchedEffect
+        if (!repo.ensureCloudAuthReady()) return@LaunchedEffect
+
         var initialBroadcastsHydrated = false
         val seenCloudBroadcastIds = mutableSetOf<String>()
-        val broadcastReg = if (!offlineMode) {
-            repo.observeBroadcasts { cloudBroadcasts ->
-                val bleOnly = latestBroadcasts.filter { local ->
-                    local.viaBleRelay && cloudBroadcasts.none { c ->
-                        c.id == local.id || local.id == "bc-${c.id.takeLast(12)}"
-                    }
+        val broadcastReg = repo.observeBroadcasts { cloudBroadcasts ->
+            val bleOnly = latestBroadcasts.filter { local ->
+                local.viaBleRelay && cloudBroadcasts.none { c ->
+                    c.id == local.id || local.id == "bc-${c.id.takeLast(12)}"
                 }
-                val merged = (cloudBroadcasts + bleOnly)
-                    .sortedByDescending { it.timestampMs }
-                    .take(30)
-                broadcasts = merged
+            }
+            val merged = (cloudBroadcasts + bleOnly)
+                .sortedByDescending { it.timestampMs }
+                .take(30)
+            broadcasts = merged
 
-                if (!initialBroadcastsHydrated) {
-                    cloudBroadcasts.forEach { seenCloudBroadcastIds.add(it.id) }
-                    initialBroadcastsHydrated = true
-                } else {
-                    val brandNew = cloudBroadcasts.filter { it.id !in seenCloudBroadcastIds }
-                    brandNew.forEach { b ->
-                        seenCloudBroadcastIds.add(b.id)
-                        val compact = if (b.title.isNotBlank() && b.title != "Base Camp Broadcast") {
-                            "${b.title}: ${b.message}"
-                        } else {
-                            b.message
-                        }
-                        bleMesh.broadcastTextMessage(
-                            text = compact,
-                            severity = b.severity,
-                            isBroadcast = true,
-                            senderOverride = "BASE-HQ",
-                            msgId = "bc-${b.id.takeLast(12)}",
-                            hops = 2,
-                            timestampMs = b.timestampMs
-                        )
+            if (!initialBroadcastsHydrated) {
+                cloudBroadcasts.forEach { seenCloudBroadcastIds.add(it.id) }
+                initialBroadcastsHydrated = true
+            } else {
+                val brandNew = cloudBroadcasts.filter { it.id !in seenCloudBroadcastIds }
+                brandNew.forEach { b ->
+                    seenCloudBroadcastIds.add(b.id)
+                    val compact = if (b.title.isNotBlank() && b.title != "Base Camp Broadcast") {
+                        "${b.title}: ${b.message}"
+                    } else {
+                        b.message
                     }
-                    if (brandNew.isNotEmpty()) {
-                        if (latestActiveTab != AndroidTab.MESH) {
-                            unreadCommsCount += brandNew.size
-                        }
-                        val newest = brandNew.first()
-                        scope.launch {
-                            snackbarHostState.showSnackbar("Base Camp Broadcast: ${newest.message.take(72)}")
-                        }
+                    bleMesh.broadcastTextMessage(
+                        text = compact,
+                        severity = b.severity,
+                        isBroadcast = true,
+                        senderOverride = "BASE-HQ",
+                        msgId = "bc-${b.id.takeLast(12)}",
+                        hops = 2,
+                        timestampMs = b.timestampMs
+                    )
+                }
+                if (brandNew.isNotEmpty()) {
+                    if (latestActiveTab != AndroidTab.MESH) {
+                        unreadCommsCount += brandNew.size
+                    }
+                    val newest = brandNew.first()
+                    scope.launch {
+                        snackbarHostState.showSnackbar("Base Camp Broadcast: ${newest.message.take(72)}")
                     }
                 }
             }
-        } else {
-            null
         }
-        onDispose {
+        try {
+            awaitCancellation()
+        } finally {
             broadcastReg?.remove()
         }
     }
 
     // Live Firestore camp sync when online; detached in Offline mode while BLE continues running
-    DisposableEffect(offlineMode) {
+    LaunchedEffect(offlineMode) {
+        if (offlineMode) return@LaunchedEffect
+        if (!repo.ensureCloudAuthReady()) return@LaunchedEffect
+
         var initialHydrated = false
-        val registration = if (!offlineMode) {
-            repo.observeCamps { remoteSnapshots, hasPendingWrites ->
-                val current = latestCamps
-                val remoteById = remoteSnapshots.associateBy { it.id }
-                val relayToBle = mutableListOf<Pair<AidCampRecord, Boolean>>()
-                var anyChanged = false
+        val registration = repo.observeCamps { remoteSnapshots, hasPendingWrites ->
+            val current = latestCamps
+            val remoteById = remoteSnapshots.associateBy { it.id }
+            val relayToBle = mutableListOf<Pair<AidCampRecord, Boolean>>()
+            var anyChanged = false
 
-                val merged = current.map { base ->
-                    val remote = remoteById[base.id] ?: return@map base
-                    val nextStatus = remote.status ?: base.status
-                    val nextBeds = (remote.availableBeds ?: base.availableBeds).coerceIn(0, remote.totalBeds ?: base.totalBeds)
-                    val nextTotalBeds = remote.totalBeds ?: base.totalBeds
-                    val nextSafety = (remote.safetyLevel ?: base.safetyLevel).coerceIn(1, 10)
-                    val nextUncertainty = remote.uncertaintyScore ?: base.uncertaintyScore
-                    val nextVersion = remote.version ?: base.version
-                    val nextUpdatedMs = remote.lastUpdatedMs
-                    val isRemoteUndo = remote.lastUpdatedBy.contains("Undo", ignoreCase = true) ||
-                        remote.lastUpdatedBy.contains("Reset", ignoreCase = true)
+            val merged = current.map { base ->
+                val remote = remoteById[base.id] ?: return@map base
+                val nextStatus = remote.status ?: base.status
+                val nextBeds = (remote.availableBeds ?: base.availableBeds).coerceIn(0, remote.totalBeds ?: base.totalBeds)
+                val nextTotalBeds = remote.totalBeds ?: base.totalBeds
+                val nextSafety = (remote.safetyLevel ?: base.safetyLevel).coerceIn(1, 10)
+                val nextUncertainty = remote.uncertaintyScore ?: base.uncertaintyScore
+                val nextVersion = remote.version ?: base.version
+                val nextUpdatedMs = remote.lastUpdatedMs
+                val isRemoteUndo = remote.lastUpdatedBy.contains("Undo", ignoreCase = true) ||
+                    remote.lastUpdatedBy.contains("Reset", ignoreCase = true)
 
-                    val fieldsDiffer = nextStatus != base.status ||
-                        nextBeds != base.availableBeds ||
-                        nextSafety != base.safetyLevel ||
-                        nextTotalBeds != base.totalBeds
+                val fieldsDiffer = nextStatus != base.status ||
+                    nextBeds != base.availableBeds ||
+                    nextSafety != base.safetyLevel ||
+                    nextTotalBeds != base.totalBeds
 
-                    val shouldAccept = (!initialHydrated && base.lastUpdatedMs == 0L && (nextVersion >= base.version || fieldsDiffer)) ||
-                        nextVersion > base.version ||
-                        (nextVersion == base.version && nextUpdatedMs > base.lastUpdatedMs && fieldsDiffer) ||
-                        (isRemoteUndo && nextUpdatedMs > base.lastUpdatedMs && fieldsDiffer)
+                val shouldAccept = (!initialHydrated && base.lastUpdatedMs == 0L && (nextVersion >= base.version || fieldsDiffer)) ||
+                    nextVersion > base.version ||
+                    (nextVersion == base.version && nextUpdatedMs > base.lastUpdatedMs && fieldsDiffer) ||
+                    (isRemoteUndo && nextUpdatedMs > base.lastUpdatedMs && fieldsDiffer)
 
-                    if (!shouldAccept) return@map base
+                if (!shouldAccept) return@map base
 
-                    anyChanged = true
-                    val updated = base.copy(
-                        status = nextStatus,
-                        availableBeds = nextBeds,
-                        totalBeds = nextTotalBeds,
-                        safetyLevel = nextSafety,
-                        uncertaintyScore = nextUncertainty,
-                        version = nextVersion,
-                        lastUpdatedMs = if (nextUpdatedMs > 0L) nextUpdatedMs else base.lastUpdatedMs
-                    )
+                anyChanged = true
+                val updated = base.copy(
+                    status = nextStatus,
+                    availableBeds = nextBeds,
+                    totalBeds = nextTotalBeds,
+                    safetyLevel = nextSafety,
+                    uncertaintyScore = nextUncertainty,
+                    version = nextVersion,
+                    lastUpdatedMs = if (nextUpdatedMs > 0L) nextUpdatedMs else base.lastUpdatedMs
+                )
 
-                    // Guard against echoing Firestore snapshots back to BLE: only relay genuine
-                    // remote new-version or remote undo updates after initial hydration.
-                    val originatedLocally = hasPendingWrites ||
-                        remote.lastUpdatedBy.contains("Android BLE Bridge", ignoreCase = true) ||
-                        remote.lastUpdatedBy.contains(bleMesh.callsign, ignoreCase = true)
-                    if (initialHydrated && !originatedLocally && (nextVersion > base.version || (isRemoteUndo && fieldsDiffer))) {
-                        relayToBle.add(updated to isRemoteUndo)
-                    }
-                    updated
+                // Guard against echoing Firestore snapshots back to BLE: only relay genuine
+                // remote new-version or remote undo updates after initial hydration.
+                val originatedLocally = hasPendingWrites ||
+                    remote.lastUpdatedBy.contains("Android BLE Bridge", ignoreCase = true) ||
+                    remote.lastUpdatedBy.contains(bleMesh.callsign, ignoreCase = true)
+                if (initialHydrated && !originatedLocally && (nextVersion > base.version || (isRemoteUndo && fieldsDiffer))) {
+                    relayToBle.add(updated to isRemoteUndo)
                 }
-
-                initialHydrated = true
-                if (anyChanged) {
-                    camps = merged
-                }
-                relayToBle.forEach { (camp, isUndo) ->
-                    bleMesh.broadcastCamp(
-                        camp = camp,
-                        undoOverride = isUndo,
-                        hops = 2,
-                        timestampMs = camp.lastUpdatedMs.takeIf { it > 0L } ?: System.currentTimeMillis()
-                    )
-                }
+                updated
             }
-        } else {
-            null
+
+            initialHydrated = true
+            if (anyChanged) {
+                camps = merged
+            }
+            relayToBle.forEach { (camp, isUndo) ->
+                bleMesh.broadcastCamp(
+                    camp = camp,
+                    undoOverride = isUndo,
+                    hops = 2,
+                    timestampMs = camp.lastUpdatedMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+                )
+            }
         }
-        onDispose {
+        try {
+            awaitCancellation()
+        } finally {
             registration?.remove()
         }
     }
@@ -851,10 +859,20 @@ fun CrisisConnectionAndroidApp(
                                 bleCallsign = bleMesh.callsign,
                                 lastMeshEvent = lastMeshEvent,
                                 broadcasts = broadcasts,
+                                broadcastsMinimized = broadcastsMinimized,
                                 messages = meshMessages,
                                 draft = meshDraft,
                                 urgent = meshUrgent,
                                 onBlePillClick = handleBlePillClick,
+                                onToggleBroadcastsMinimized = {
+                                    broadcastsMinimized = !broadcastsMinimized
+                                },
+                                onClearMessages = {
+                                    meshMessages = emptyList()
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("Mesh chat cleared on this device.")
+                                    }
+                                },
                                 onDraftChange = { meshDraft = it.take(BleMeshSpec.MAX_TEXT_CHARS) },
                                 onUrgentChange = { meshUrgent = it },
                                 onSendMessage = { textToSend, isUrgent ->
@@ -876,7 +894,7 @@ fun CrisisConnectionAndroidApp(
                                             }
                                             val item = MeshChatItem(
                                                 id = packet.m,
-                                                sender = "You (${bleMesh.callsign})",
+                                                sender = bleMesh.callsign,
                                                 text = packet.txt,
                                                 severity = severity,
                                                 isBroadcast = false,
@@ -1856,10 +1874,13 @@ private fun MeshCommsScreen(
     bleCallsign: String,
     lastMeshEvent: String?,
     broadcasts: List<BaseCampBroadcast>,
+    broadcastsMinimized: Boolean,
     messages: List<MeshChatItem>,
     draft: String,
     urgent: Boolean,
     onBlePillClick: () -> Unit,
+    onToggleBroadcastsMinimized: () -> Unit,
+    onClearMessages: () -> Unit,
     onDraftChange: (String) -> Unit,
     onUrgentChange: (Boolean) -> Unit,
     onSendMessage: (String, Boolean) -> Unit
@@ -1867,6 +1888,7 @@ private fun MeshCommsScreen(
     val semantic = LocalCrisisColors.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
+    var showAllBroadcasts by remember { mutableStateOf(false) }
 
     val dismissKeyboard: () -> Unit = {
         focusManager.clearFocus(force = true)
@@ -1932,7 +1954,7 @@ private fun MeshCommsScreen(
             )
         }
 
-        // Base Camp Broadcasts section (read-only on field handsets; dispatched from Base Camp Command)
+        // Base Camp Broadcasts section (clean history cards + minimize toggle)
         item {
             Surface(
                 color = MaterialTheme.colorScheme.surface,
@@ -1942,16 +1964,19 @@ private fun MeshCommsScreen(
             ) {
                 Column(
                     modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onToggleBroadcastsMinimized),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
                             Icon(
                                 imageVector = Icons.Outlined.Campaign,
@@ -1961,61 +1986,162 @@ private fun MeshCommsScreen(
                             )
                             Text(
                                 text = "Base Camp Broadcasts",
-                                style = MaterialTheme.typography.titleSmall
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
-                        }
-                        Text(
-                            text = if (offlineMode) "BLE relay only" else "Live Wi-Fi / 5G",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (offlineMode) semantic.caution else semantic.safe
-                        )
-                    }
-                    Text(
-                        text = if (offlineMode) {
-                            "Offline: Base Camp broadcasts are received automatically if a nearby online phone relays them over BLE."
-                        } else {
-                            "Online: Receiving live dispatches from Base Camp Command and relaying them over BLE to nearby offline phones."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = semantic.mutedInk
-                    )
-
-                    if (broadcasts.isEmpty()) {
-                        Text(
-                            text = "No active Base Camp broadcasts.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    } else {
-                        broadcasts.take(5).forEach { b ->
-                            val sevColor = when (b.severity.uppercase()) {
-                                "CRITICAL" -> semantic.hazard
-                                "WARNING" -> semantic.caution
-                                else -> MaterialTheme.colorScheme.secondary
-                            }
-                            HorizontalDivider(color = semantic.hairline)
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                            if (broadcasts.isNotEmpty()) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.background,
+                                    shape = MaterialTheme.shapes.small,
+                                    border = BorderStroke(1.dp, semantic.hairline)
                                 ) {
                                     Text(
-                                        text = "${b.severity} · ${b.title}",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = sevColor
-                                    )
-                                    Text(
-                                        text = "${if (b.viaBleRelay) "BLE relay" else "Cloud"} · ${formatCommsTime(b.timestampMs)}",
+                                        text = "${broadcasts.size}",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = semantic.mutedInk
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                     )
                                 }
-                                Text(
-                                    text = b.message,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
+                            }
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = if (broadcastsMinimized) "Expand" else "Minimize",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = semantic.mutedInk
+                            )
+                            Icon(
+                                imageVector = if (broadcastsMinimized) Icons.Outlined.ExpandMore else Icons.Outlined.ExpandLess,
+                                contentDescription = if (broadcastsMinimized) "Expand broadcasts" else "Minimize broadcasts",
+                                tint = semantic.mutedInk,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+
+                    if (broadcastsMinimized) {
+                        val latest = broadcasts.firstOrNull()
+                        Text(
+                            text = if (latest != null) {
+                                "${latest.title}: ${latest.message}"
+                            } else {
+                                "Minimized · No active broadcasts"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = semantic.mutedInk,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    } else {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (offlineMode) semantic.caution else semantic.safe)
+                            )
+                            Text(
+                                text = if (offlineMode) {
+                                    "Offline · Listening for BLE-relayed Base Camp broadcasts"
+                                } else {
+                                    "Online · Receiving live dispatches & relaying via BLE"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = semantic.mutedInk
+                            )
+                        }
+
+                        if (broadcasts.isEmpty()) {
+                            Text(
+                                text = "No active Base Camp broadcasts.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            val visibleBroadcasts = if (showAllBroadcasts) broadcasts else broadcasts.take(3)
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                visibleBroadcasts.forEach { b ->
+                                    val sevColor = when (b.severity.uppercase()) {
+                                        "CRITICAL" -> semantic.hazard
+                                        "WARNING" -> semantic.caution
+                                        else -> MaterialTheme.colorScheme.secondary
+                                    }
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.background,
+                                        shape = MaterialTheme.shapes.medium,
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (b.severity.equals("CRITICAL", ignoreCase = true)) {
+                                                semantic.hazard.copy(alpha = 0.4f)
+                                            } else {
+                                                semantic.hairline
+                                            }
+                                        ),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Surface(
+                                                    color = sevColor.copy(alpha = 0.14f),
+                                                    shape = MaterialTheme.shapes.small
+                                                ) {
+                                                    Text(
+                                                        text = b.severity.uppercase(),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = sevColor,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                                Text(
+                                                    text = "${if (b.viaBleRelay) "BLE relay" else "Cloud"} · ${formatCommsTime(b.timestampMs)}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = semantic.mutedInk,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                            Text(
+                                                text = b.title,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = b.message,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (broadcasts.size > 3) {
+                                TextButton(
+                                    onClick = { showAllBroadcasts = !showAllBroadcasts },
+                                    modifier = Modifier.heightIn(min = 36.dp)
+                                ) {
+                                    Text(
+                                        text = if (showAllBroadcasts) "Show fewer" else "Show all (${broadcasts.size})",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.secondary
+                                    )
+                                }
                             }
                         }
                     }
@@ -2123,6 +2249,42 @@ private fun MeshCommsScreen(
             }
         }
 
+        // Nearby Mesh Chat header + local Clear Chat button
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (messages.isEmpty()) "Nearby mesh chat" else "Nearby mesh chat (${messages.size})",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                if (messages.isNotEmpty()) {
+                    TextButton(
+                        onClick = onClearMessages,
+                        modifier = Modifier.heightIn(min = 36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.DeleteSweep,
+                            contentDescription = null,
+                            tint = semantic.mutedInk,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Clear chat",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = semantic.mutedInk
+                        )
+                    }
+                }
+            }
+        }
+
         if (messages.isEmpty()) {
             item {
                 Text(
@@ -2151,18 +2313,40 @@ private fun MeshCommsScreen(
                 ) {
                     Column(
                         modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = msg.sender,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = sevColor
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                if (msg.isSelf) {
+                                    Surface(
+                                        color = semantic.safe.copy(alpha = 0.16f),
+                                        shape = MaterialTheme.shapes.small
+                                    ) {
+                                        Text(
+                                            text = "YOU",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = semantic.safe,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = msg.sender,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = sevColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                             Text(
                                 text = formatCommsTime(msg.timestampMs),
                                 style = MaterialTheme.typography.labelSmall,

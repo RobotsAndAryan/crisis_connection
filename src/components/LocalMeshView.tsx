@@ -2,9 +2,12 @@ import React, { useState } from 'react';
 import {
   BatteryIcon,
   BluetoothIcon,
+  ChevronDownIcon,
+  ChevronUpIcon,
   ClockIcon,
   ExternalLinkIcon,
   MessageSquareIcon,
+  RadioIcon,
   RefreshIcon,
   SendIcon,
   SignalIcon,
@@ -12,6 +15,7 @@ import {
 } from './icons';
 import {
   AidCamp,
+  EmergencyAlert,
   MeshChatMessage,
   MeshPeer,
   MeshSyncEvent,
@@ -25,6 +29,7 @@ interface LocalMeshViewProps {
   deviceCallsign: string;
   peers: MeshPeer[];
   syncEvents: MeshSyncEvent[];
+  alerts: EmergencyAlert[];
   meshMessages: MeshChatMessage[];
   adaptiveCycle: AdaptiveCycleResult;
   secondsToNextCycle: number;
@@ -33,6 +38,8 @@ interface LocalMeshViewProps {
   onTriggerManualGossip: () => void;
   onSimulateIncomingPeerReport: () => void;
   onSendMeshMessage: (text: string, severity: 'INFO' | 'CRITICAL') => void;
+  onClearMeshMessages: () => void;
+  onOpenBaseCampBroadcast: () => void;
   bleSupported: boolean;
   bleConnecting: boolean;
   blePeers: BleConnectedPeer[];
@@ -55,6 +62,7 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
   deviceCallsign,
   peers,
   syncEvents,
+  alerts,
   meshMessages,
   adaptiveCycle,
   secondsToNextCycle,
@@ -63,6 +71,8 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
   onTriggerManualGossip,
   onSimulateIncomingPeerReport,
   onSendMeshMessage,
+  onClearMeshMessages,
+  onOpenBaseCampBroadcast,
   bleSupported,
   bleConnecting,
   blePeers,
@@ -72,6 +82,7 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
 }) => {
   const [draft, setDraft] = useState('');
   const [urgent, setUrgent] = useState(false);
+  const [broadcastsMinimized, setBroadcastsMinimized] = useState(false);
   const regime = regimeMeta[adaptiveCycle.regime];
 
   const handleSend = (text: string) => {
@@ -415,17 +426,107 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
         </div>
       </div>
 
-      {/* Right 5 Columns: Nearby Mesh Messaging + Gossip Ledger + Lamport Version Vector */}
+      {/* Right 5 Columns: Base Camp Broadcasts + Nearby Mesh Messaging + Gossip Ledger + Lamport Version Vector */}
       <div className="flex flex-col gap-4 xl:col-span-5">
+        <section className="rounded-xl border border-hairline bg-surface p-4">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setBroadcastsMinimized((v) => !v)}
+              className="flex min-w-0 items-center gap-2 text-left"
+            >
+              <RadioIcon size={15} className="shrink-0 text-accent" />
+              <h3 className="truncate text-sm font-semibold text-ink-primary">
+                Base Camp Broadcasts
+              </h3>
+              {alerts.length > 0 && (
+                <span className="rounded border border-hairline bg-recessed px-1.5 py-0.5 font-mono text-[10px] text-ink-secondary">
+                  {alerts.length}
+                </span>
+              )}
+            </button>
+            <div className="flex shrink-0 items-center gap-2">
+              {operatingMode === 'BASE_CAMP_ONLINE' && (
+                <button
+                  type="button"
+                  onClick={onOpenBaseCampBroadcast}
+                  className="font-mono text-[11px] text-accent hover:underline"
+                >
+                  Dispatch →
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setBroadcastsMinimized((v) => !v)}
+                className="inline-flex items-center gap-1 rounded-md border border-hairline bg-recessed px-2 py-0.5 text-[11px] text-ink-secondary hover:text-ink-primary"
+              >
+                <span>{broadcastsMinimized ? 'Expand' : 'Minimize'}</span>
+                {broadcastsMinimized ? <ChevronDownIcon size={12} /> : <ChevronUpIcon size={12} />}
+              </button>
+            </div>
+          </div>
+
+          {broadcastsMinimized ? (
+            <p className="mt-2 truncate text-xs text-ink-muted">
+              {alerts.length > 0
+                ? `${alerts[0].title}: ${alerts[0].message}`
+                : 'Minimized · No active Base Camp broadcasts'}
+            </p>
+          ) : alerts.length === 0 ? (
+            <p className="mt-2 text-xs text-ink-muted">No active Base Camp broadcasts.</p>
+          ) : (
+            <div className="mt-2.5 max-h-[200px] space-y-2 overflow-y-auto">
+              {alerts.slice(0, 5).map((al) => (
+                <div
+                  key={al.id}
+                  className={`rounded-lg border bg-recessed p-2.5 text-xs ${
+                    al.severity === 'CRITICAL' ? 'border-hazard/40' : 'border-hairline'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                        al.severity === 'CRITICAL'
+                          ? 'bg-hazard/15 text-hazard'
+                          : al.severity === 'WARNING'
+                            ? 'bg-caution/15 text-caution'
+                            : 'bg-accent/15 text-accent'
+                      }`}
+                    >
+                      {al.severity}
+                    </span>
+                    <span className="font-mono text-[10px] text-ink-muted">
+                      {new Date(al.timestamp).toLocaleTimeString()}
+                    </span>
+                  </div>
+                  <div className="mt-1 font-medium text-ink-primary">{al.title}</div>
+                  <p className="mt-0.5 leading-relaxed text-ink-secondary">{al.message}</p>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
         <section className="rounded-xl border border-hairline bg-surface p-4">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <MessageSquareIcon size={15} className="text-accent" />
               <h3 className="text-sm font-semibold text-ink-primary">Nearby mesh messaging</h3>
             </div>
-            <span className="font-mono text-[11px] text-ink-muted">
-              {blePeers.length > 0 ? `BLE (${blePeers.length}) + tabs` : 'BLE + local tabs'}
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="font-mono text-[11px] text-ink-muted">
+                {blePeers.length > 0 ? `BLE (${blePeers.length}) + tabs` : 'BLE + local tabs'}
+              </span>
+              {meshMessages.length > 0 && (
+                <button
+                  type="button"
+                  onClick={onClearMeshMessages}
+                  className="rounded-md border border-hairline bg-recessed px-2 py-0.5 text-[11px] text-ink-secondary hover:border-control hover:text-ink-primary"
+                >
+                  Clear chat
+                </button>
+              )}
+            </div>
           </div>
           <p className="mt-1 text-xs text-ink-muted">
             Send short peer-to-peer updates to nearby Android, iOS, or browser handsets (works
@@ -504,20 +605,27 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
                 {meshMessages.map((msg) => (
                   <div key={msg.id} className="p-3 text-xs">
                     <div className="flex items-center justify-between gap-2">
-                      <span
-                        className={`font-mono text-[11px] font-medium ${
-                          msg.severity === 'CRITICAL'
-                            ? 'text-hazard'
-                            : msg.isBroadcast
-                              ? 'text-caution'
-                              : msg.isSelf
-                                ? 'text-safe'
-                                : 'text-accent'
-                        }`}
-                      >
-                        {msg.isBroadcast ? `BROADCAST · ${msg.sender}` : msg.sender}
-                      </span>
-                      <span className="font-mono text-[10px] text-ink-muted">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        {msg.isSelf && !msg.isBroadcast && (
+                          <span className="shrink-0 rounded bg-safe/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-safe">
+                            YOU
+                          </span>
+                        )}
+                        <span
+                          className={`truncate font-mono text-[11px] font-medium ${
+                            msg.severity === 'CRITICAL'
+                              ? 'text-hazard'
+                              : msg.isBroadcast
+                                ? 'text-caution'
+                                : msg.isSelf
+                                  ? 'text-safe'
+                                  : 'text-accent'
+                          }`}
+                        >
+                          {msg.isBroadcast ? `BROADCAST · ${msg.sender}` : msg.sender}
+                        </span>
+                      </div>
+                      <span className="shrink-0 font-mono text-[10px] text-ink-muted">
                         {new Date(msg.timestamp).toLocaleTimeString()}
                       </span>
                     </div>

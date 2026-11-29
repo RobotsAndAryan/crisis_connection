@@ -68,6 +68,7 @@ public struct ContentView: View {
     @State private var meshMessages: [MeshChatItem] = []
     @State private var broadcasts: [BaseCampBroadcast] = []
     @State private var dismissedBroadcastIds: Set<String> = []
+    @State private var broadcastsMinimized: Bool = false
     @State private var seenCloudBroadcastIds: Set<String> = []
     @State private var didHydrateCloudBroadcasts: Bool = false
     @State private var unreadCommsCount: Int = 0
@@ -363,7 +364,7 @@ public struct ContentView: View {
                 : "Queued on BLE mesh (scanning)"
             let item = MeshChatItem(
                 id: packet.m,
-                sender: "You (\(bleMesh.localCallsign))",
+                sender: bleMesh.localCallsign,
                 text: packet.txt,
                 severity: severity,
                 hops: packet.h,
@@ -1123,50 +1124,82 @@ public struct ContentView: View {
                 }
 
                 Section {
-                    Text(
-                        offlineMode
-                            ? "Offline: Base Camp broadcasts arrive automatically if a nearby online phone relays them over BLE."
-                            : "Online: Receiving live Base Camp Command dispatches and automatically relaying them over BLE to nearby offline phones."
-                    )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                    if broadcasts.isEmpty {
-                        Text("No active Base Camp broadcasts.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
+                    if broadcastsMinimized {
+                        if let latest = broadcasts.first {
+                            Text("\(latest.title): \(latest.message)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else {
+                            Text("Minimized · No active broadcasts")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     } else {
-                        ForEach(broadcasts.prefix(6)) { b in
-                            let tone: Color = {
-                                switch b.severity {
-                                case "CRITICAL": return CrisisPalette.hazard(colorScheme)
-                                case "WARNING": return CrisisPalette.caution(colorScheme)
-                                default: return CrisisPalette.accent(colorScheme)
-                                }
-                            }()
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Label(b.title, systemImage: "megaphone")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(tone)
-                                    Spacer()
-                                    Text("\(b.viaBleRelay ? "BLE relay" : "Cloud") · \(formatCommsTime(b.timestampMs))")
-                                        .font(.caption2.monospacedDigit())
+                        Text(
+                            offlineMode
+                                ? "Offline: Base Camp broadcasts arrive automatically if a nearby online phone relays them over BLE."
+                                : "Online: Receiving live Base Camp Command dispatches and automatically relaying them over BLE to nearby offline phones."
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                        if broadcasts.isEmpty {
+                            Text("No active Base Camp broadcasts.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(broadcasts.prefix(6)) { b in
+                                let tone: Color = {
+                                    switch b.severity {
+                                    case "CRITICAL": return CrisisPalette.hazard(colorScheme)
+                                    case "WARNING": return CrisisPalette.caution(colorScheme)
+                                    default: return CrisisPalette.accent(colorScheme)
+                                    }
+                                }()
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack {
+                                        Text(b.severity)
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(tone)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(tone.opacity(0.14))
+                                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                                        Spacer()
+                                        Text("\(b.viaBleRelay ? "BLE relay" : "Cloud") · \(formatCommsTime(b.timestampMs))")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Text(b.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(2)
+                                    Text(b.message)
+                                        .font(.footnote)
                                         .foregroundStyle(.secondary)
                                 }
-                                Text(b.message)
-                                    .font(.subheadline)
+                                .padding(.vertical, 3)
                             }
-                            .padding(.vertical, 2)
                         }
                     }
                 } header: {
                     HStack {
-                        Text("Base Camp Broadcasts")
+                        Text(broadcasts.isEmpty ? "Base Camp Broadcasts" : "Base Camp Broadcasts (\(broadcasts.count))")
                         Spacer()
-                        Text(offlineMode ? "BLE relay" : "Wi-Fi / 5G")
-                            .font(.caption2)
-                            .foregroundStyle(offlineMode ? CrisisPalette.caution(colorScheme) : CrisisPalette.safe(colorScheme))
+                        Button {
+                            withAnimation(reduceMotion ? nil : .default) {
+                                broadcastsMinimized.toggle()
+                            }
+                        } label: {
+                            Label(
+                                broadcastsMinimized ? "Expand" : "Minimize",
+                                systemImage: broadcastsMinimized ? "chevron.down" : "chevron.up"
+                            )
+                            .font(.caption2.weight(.medium))
+                            .textCase(nil)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(CrisisPalette.accent(colorScheme))
                     }
                 }
 
@@ -1228,7 +1261,7 @@ public struct ContentView: View {
                     .padding(.vertical, 2)
                 }
 
-                Section("Nearby mesh feed") {
+                Section {
                     if meshMessages.isEmpty {
                         Text("No nearby mesh messages yet. Messages hop up to 3 nearby Android, iOS, or Web Bluetooth devices without internet.")
                             .font(.footnote)
@@ -1241,7 +1274,16 @@ public struct ContentView: View {
                                 return msg.isSelf ? CrisisPalette.safe(colorScheme) : CrisisPalette.accent(colorScheme)
                             }()
                             VStack(alignment: .leading, spacing: 4) {
-                                HStack {
+                                HStack(spacing: 6) {
+                                    if msg.isSelf {
+                                        Text("YOU")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(CrisisPalette.safe(colorScheme))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(CrisisPalette.safe(colorScheme).opacity(0.16))
+                                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                                    }
                                     Text(msg.sender)
                                         .font(.caption.weight(.semibold))
                                         .foregroundStyle(accent)
@@ -1257,6 +1299,20 @@ public struct ContentView: View {
                                     .foregroundStyle(.secondary)
                             }
                             .padding(.vertical, 2)
+                        }
+                    }
+                } header: {
+                    HStack {
+                        Text(meshMessages.isEmpty ? "Nearby mesh chat" : "Nearby mesh chat (\(meshMessages.count))")
+                        Spacer()
+                        if !meshMessages.isEmpty {
+                            Button("Clear chat") {
+                                meshMessages.removeAll()
+                            }
+                            .font(.caption2.weight(.medium))
+                            .textCase(nil)
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
                         }
                     }
                 }
