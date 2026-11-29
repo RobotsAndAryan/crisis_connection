@@ -69,9 +69,9 @@ public enum DemoSequence {
             actionTarget: "selected_camp_controls",
             effectTarget: "camps_list",
             title: "Live Field Bed Intake & Sync",
-            caption: "Resets Sector Meridian baseline and updates CAMP-01 beds (-2) across Firestore and BLE mesh.",
-            actionCaption: "Action · Updating CAMP-01 open beds (-2) from field controls.",
-            effectCaption: "Result · Live bed count synced across fleet list, Firestore & BLE mesh."
+            caption: "iPhone updates CAMP-02 beds (14 -> 11) while receiving Android's CAMP-01 update live.",
+            actionCaption: "Action · iPhone updating CAMP-02 open beds (14 -> 11) live.",
+            effectCaption: "Result · Both CAMP-02 (iPhone) & CAMP-01 (Android) synced in fleet list."
         ),
         DemoStepSpec(
             id: .mobileFirebaseAiOnline,
@@ -81,7 +81,7 @@ public enum DemoSequence {
             actionTarget: "field_ai_input",
             effectTarget: "field_ai_response",
             title: "Firebase AI Logic: Field Triage",
-            caption: "Queries Firebase AI Logic hybrid triage for exact CAMP-01 trauma kits.",
+            caption: "Queries Firebase AI Logic for exact CAMP-01 trauma kits.",
             actionCaption: "Action · Querying Firebase AI Logic for exact CAMP-01 trauma kits.",
             effectCaption: "Result · Crisp 1-sentence grounded answer with live AI source badge."
         ),
@@ -93,9 +93,9 @@ public enum DemoSequence {
             actionTarget: "field_ai_input",
             effectTarget: "field_ai_response",
             title: "Offline Blackout & On-Device AI",
-            caption: "Switches Offline and answers a comparative bed query using on-device / offline hybrid AI.",
-            actionCaption: "Action · Switching to Offline blackout mode & asking comparative query.",
-            effectCaption: "Result · Local on-device / offline AI answers with zero internet."
+            caption: "Switches Offline and asks which non-destroyed camp has the fewest beds.",
+            actionCaption: "Action · Going Offline & asking which active camp has the fewest beds.",
+            effectCaption: "Result · On-device / offline hybrid AI answers with zero internet."
         ),
         DemoStepSpec(
             id: .mobileBleMeshChat,
@@ -104,10 +104,10 @@ public enum DemoSequence {
             effectDelayMs: 4_000,
             actionTarget: "mesh_composer",
             effectTarget: "mesh_chat_feed",
-            title: "Offline Peer-to-Peer BLE Mesh",
-            caption: "Sends an urgent nearby responder update directly between phones over BLE mesh.",
-            actionCaption: "Action · Sending urgent BLE mesh message while completely offline.",
-            effectCaption: "Result · Delivered to nearby phones with YOU badge & 3-hop relay."
+            title: "Offline 2-Way BLE Mesh Chat",
+            caption: "iPhone sends urgent East Gate trauma request and receives Android's live BLE reply.",
+            actionCaption: "Action · iPhone sending urgent East Gate request over offline BLE.",
+            effectCaption: "Result · Live 2-way iPhone <-> Android BLE chat with YOU badge."
         ),
         DemoStepSpec(
             id: .mobileDestroyReroute,
@@ -116,10 +116,10 @@ public enum DemoSequence {
             effectDelayMs: 4_000,
             actionTarget: "camp_destroy_control",
             effectTarget: "optimal_route",
-            title: "Camp Destroyed & Auto-Reroute",
-            caption: "Marks CAMP-01 destroyed, relays BLE emergency alert, and reroutes to safest backup camp.",
-            actionCaption: "Action · Reporting CAMP-01 destroyed from mobile field controls.",
-            effectCaption: "Result · CAMP-01 closed & safest corridor auto-rerouted to backup camp."
+            title: "Live BLE Alert -> Auto-Reroute",
+            caption: "iPhone receives Android's offline BLE alert for CAMP-01 and reroutes automatically.",
+            actionCaption: "Action · Receiving Android's offline BLE destroyed alert for CAMP-01.",
+            effectCaption: "Result · iPhone closes CAMP-01 & auto-reroutes evacuation to CAMP-03."
         ),
         DemoStepSpec(
             id: .mobileProtocolsRestore,
@@ -129,9 +129,9 @@ public enum DemoSequence {
             actionTarget: "protocol_cpr",
             effectTarget: "protocol_cpr_warnings",
             title: "Offline CPR Protocol & Restore",
-            caption: "Opens offline Adult & Child CPR steps + warnings and cleanly restores CAMP-01.",
+            caption: "Opens offline Adult & Child CPR warnings and broadcasts CAMP-01 restore to Android.",
             actionCaption: "Action · Opening offline cached Adult & Child CPR emergency protocol.",
-            effectCaption: "Result · Critical CPR warnings shown & CAMP-01 restored cleanly."
+            effectCaption: "Result · Critical CPR warnings shown & CAMP-01 restore synced to Android."
         )
     ]
 

@@ -47,9 +47,9 @@ object DemoSequence {
             actionTarget = "selected_camp_controls",
             effectTarget = "camps_list",
             title = "Live Field Bed Intake & Sync",
-            caption = "Resets Sector Meridian baseline and updates CAMP-01 beds (-2) across Firestore and BLE mesh.",
-            actionCaption = "Action · Updating CAMP-01 open beds (-2) from field controls.",
-            effectCaption = "Result · Live bed count synced across fleet list, Firestore & BLE mesh."
+            caption = "Android updates CAMP-01 beds (9 -> 7) while receiving iPhone's CAMP-02 update live.",
+            actionCaption = "Action · Android updating CAMP-01 open beds (9 -> 7) live.",
+            effectCaption = "Result · Both CAMP-01 (Android) & CAMP-02 (iPhone) synced in fleet list."
         ),
         DemoStepSpec(
             id = DemoStepId.MOBILE_FIREBASE_AI_ONLINE,
@@ -59,8 +59,8 @@ object DemoSequence {
             actionTarget = "field_ai_input",
             effectTarget = "field_ai_response",
             title = "Firebase AI Logic: Field Triage",
-            caption = "Queries Firebase AI Logic hybrid triage for exact CAMP-01 trauma kits.",
-            actionCaption = "Action · Querying Firebase AI Logic for exact CAMP-01 trauma kits.",
+            caption = "Queries Firebase AI Logic for CAMP-02 clean water reserves.",
+            actionCaption = "Action · Querying Firebase AI Logic for CAMP-02 clean water reserves.",
             effectCaption = "Result · Crisp 1-sentence grounded answer with live AI source badge."
         ),
         DemoStepSpec(
@@ -71,8 +71,8 @@ object DemoSequence {
             actionTarget = "field_ai_input",
             effectTarget = "field_ai_response",
             title = "Offline Blackout & On-Device AI",
-            caption = "Switches Offline and answers a comparative bed query using on-device / offline hybrid AI.",
-            actionCaption = "Action · Switching to Offline blackout mode & asking comparative query.",
+            caption = "Switches Offline and asks which operational camp has the most clean water.",
+            actionCaption = "Action · Going Offline & asking which camp has the most clean water.",
             effectCaption = "Result · Local on-device / offline AI answers with zero internet."
         ),
         DemoStepSpec(
@@ -82,10 +82,10 @@ object DemoSequence {
             effectDelayMs = 4_000L,
             actionTarget = "mesh_composer",
             effectTarget = "mesh_chat_feed",
-            title = "Offline Peer-to-Peer BLE Mesh",
-            caption = "Sends an urgent nearby responder update directly between phones over BLE mesh.",
-            actionCaption = "Action · Sending urgent BLE mesh message while completely offline.",
-            effectCaption = "Result · Delivered to nearby phones with YOU badge & 3-hop relay."
+            title = "Offline 2-Way BLE Mesh Chat",
+            caption = "Receives iPhone's East Gate request and replies over offline BLE mesh.",
+            actionCaption = "Action · Receiving iPhone alert & replying over offline BLE mesh.",
+            effectCaption = "Result · Live 2-way iPhone <-> Android BLE chat with YOU badge."
         ),
         DemoStepSpec(
             id = DemoStepId.MOBILE_DESTROY_REROUTE,
@@ -94,10 +94,10 @@ object DemoSequence {
             effectDelayMs = 4_000L,
             actionTarget = "camp_destroy_control",
             effectTarget = "optimal_route",
-            title = "Camp Destroyed & Auto-Reroute",
-            caption = "Marks CAMP-01 destroyed, relays BLE emergency alert, and reroutes to safest backup camp.",
-            actionCaption = "Action · Reporting CAMP-01 destroyed from mobile field controls.",
-            effectCaption = "Result · CAMP-01 closed & safest corridor auto-rerouted to backup camp."
+            title = "Camp Destroyed -> BLE Reroute",
+            caption = "Android reports CAMP-01 destroyed and relays offline alert straight to iPhone.",
+            actionCaption = "Action · Android reporting CAMP-01 destroyed over offline BLE mesh.",
+            effectCaption = "Result · Both phones mark CAMP-01 closed & auto-reroute to CAMP-03."
         ),
         DemoStepSpec(
             id = DemoStepId.MOBILE_PROTOCOLS_RESTORE,
@@ -106,10 +106,10 @@ object DemoSequence {
             effectDelayMs = 4_000L,
             actionTarget = "protocol_cpr",
             effectTarget = "protocol_cpr_warnings",
-            title = "Offline CPR Protocol & Restore",
-            caption = "Opens offline Adult & Child CPR steps + warnings and cleanly restores CAMP-01.",
-            actionCaption = "Action · Opening offline cached Adult & Child CPR emergency protocol.",
-            effectCaption = "Result · Critical CPR warnings shown & CAMP-01 restored cleanly."
+            title = "Offline Trauma Protocol & Sync",
+            caption = "Opens cached Hemorrhage & Tourniquet steps while receiving iPhone's restore.",
+            actionCaption = "Action · Opening offline Severe Hemorrhage & Tourniquet protocol.",
+            effectCaption = "Result · Critical warnings visible & iPhone's CAMP-01 restore synced."
         )
     )
 

@@ -303,42 +303,35 @@ fun CrisisConnectionAndroidApp(
                 when (stepSpec.id) {
                     DemoStepId.MOBILE_LIVE_BEDS -> {
                         val nowMs = System.currentTimeMillis()
-                        val existingById = latestCamps.associateBy { it.id }
-                        val resetCamps = CrisisSeedData.initialCamps.map { seed ->
-                            val existing = existingById[seed.id]
-                            val bumped = maxOf(existing?.version ?: seed.version, seed.version) + 1
-                            if (seed.id == "camp-east") {
-                                val nextBeds = (seed.availableBeds - 2).coerceAtLeast(0)
-                                seed.copy(
-                                    availableBeds = nextBeds,
-                                    status = if (nextBeds <= 4) "OVERCROWDED" else "ACTIVE",
-                                    version = bumped,
-                                    lastUpdatedMs = nowMs
-                                )
-                            } else {
-                                seed.copy(version = bumped, lastUpdatedMs = nowMs)
-                            }
-                        }
                         if (networkSnapshot.hasUsableSignal) {
                             offlineState = NetworkOfflinePolicy.onConfirmOnline(offlineState)
                         }
                         workerX = SafePathRouter.WORKER_X
                         workerY = SafePathRouter.WORKER_Y
-                        selectedCampId = "camp-east"
-                        camps = resetCamps
+                        selectedCampId = "camp-north"
+                        meshMessages = emptyList()
                         broadcastsMinimized = false
                         activeTab = AndroidTab.CAMPS
-                        resetCamps.firstOrNull { it.id == "camp-east" }?.let { updated ->
-                            bleMesh.broadcastCamp(updated, undoOverride = false, timestampMs = nowMs)
-                            if (!latestOfflineMode) {
-                                scope.launch { repo.updateCampBeds(updated) }
-                            }
+
+                        // Android updates CAMP-01 (St. Jude: 9 -> 7 beds) while iOS updates CAMP-02 (14 -> 11 beds)
+                        val seedNorth = CrisisSeedData.initialCamps.first { it.id == "camp-north" }
+                        val currentNorth = latestCamps.firstOrNull { it.id == "camp-north" } ?: seedNorth
+                        val updatedNorth = seedNorth.copy(
+                            availableBeds = (seedNorth.availableBeds - 2).coerceAtLeast(0),
+                            status = "ACTIVE",
+                            version = maxOf(currentNorth.version, seedNorth.version) + 1,
+                            lastUpdatedMs = nowMs
+                        )
+                        camps = latestCamps.map { if (it.id == "camp-north") updatedNorth else it }
+                        bleMesh.broadcastCamp(updatedNorth, undoOverride = true, timestampMs = nowMs)
+                        if (!latestOfflineMode) {
+                            scope.launch { repo.updateCampBeds(updatedNorth) }
                         }
                     }
                     DemoStepId.MOBILE_FIREBASE_AI_ONLINE -> {
                         activeTab = AndroidTab.FIELD_AI
                         runDemoQuery(
-                            prompt = "What is the number of trauma kits in CAMP-01?",
+                            prompt = "How many liters of clean water does CAMP-02 have?",
                             forceOffline = false
                         )
                     }
@@ -346,41 +339,47 @@ fun CrisisConnectionAndroidApp(
                         offlineState = NetworkOfflinePolicy.onSwitchToOffline(offlineState)
                         activeTab = AndroidTab.FIELD_AI
                         runDemoQuery(
-                            prompt = "What is the camp with the least number of beds right now that is not destroyed?",
+                            prompt = "Which operational camp has the most clean water reserves right now?",
                             forceOffline = true
                         )
                     }
                     DemoStepId.MOBILE_BLE_MESH_CHAT -> {
                         activeTab = AndroidTab.MESH
                         broadcastsMinimized = false
-                        meshDraft = "Need trauma backup at East Gate"
+                        meshDraft = "En route from North with 2 trauma kits"
                         meshUrgent = true
-                        val nowMs = System.currentTimeMillis()
-                        val packet = bleMesh.broadcastTextMessage(
-                            text = "Need trauma backup at East Gate",
-                            severity = "CRITICAL",
-                            isBroadcast = false,
-                            timestampMs = nowMs
-                        )
-                        if (packet != null) {
-                            val item = MeshChatItem(
-                                id = packet.m,
-                                sender = bleMesh.callsign,
-                                text = packet.txt,
+                        // Stagger reply by 1.5s so iPhone's urgent request arrives first for a clean 2-way chat
+                        scope.launch {
+                            delay(1_500L)
+                            if (!demoRunning) return@launch
+                            val nowMs = System.currentTimeMillis()
+                            val packet = bleMesh.broadcastTextMessage(
+                                text = "En route from North with 2 trauma kits",
                                 severity = "CRITICAL",
                                 isBroadcast = false,
-                                hops = packet.h,
-                                timestampMs = packet.t,
-                                isSelf = true,
-                                channelLabel = if (blePeerCount > 0) "Sent over BLE ($blePeerCount nearby)" else "Sent over BLE mesh"
+                                timestampMs = nowMs
                             )
-                            meshMessages = (listOf(item) + meshMessages).take(60)
+                            if (packet != null) {
+                                val item = MeshChatItem(
+                                    id = packet.m,
+                                    sender = bleMesh.callsign,
+                                    text = packet.txt,
+                                    severity = "CRITICAL",
+                                    isBroadcast = false,
+                                    hops = packet.h,
+                                    timestampMs = packet.t,
+                                    isSelf = true,
+                                    channelLabel = if (blePeerCount > 0) "Sent over BLE ($blePeerCount nearby)" else "Sent over BLE mesh"
+                                )
+                                meshMessages = (listOf(item) + meshMessages).take(60)
+                            }
                         }
                     }
                     DemoStepId.MOBILE_DESTROY_REROUTE -> {
+                        // ONLY Android reports CAMP-01 (St. Jude) destroyed; iPhone receives it live over Offline BLE!
                         activeTab = AndroidTab.CAMPS
-                        selectedCampId = "camp-east"
-                        val target = latestCamps.firstOrNull { it.id == "camp-east" }
+                        selectedCampId = "camp-north"
+                        val target = latestCamps.firstOrNull { it.id == "camp-north" }
                         if (target != null) {
                             val nowMs = System.currentTimeMillis()
                             val destroyedCamp = target.copy(
@@ -396,32 +395,23 @@ fun CrisisConnectionAndroidApp(
                         }
                     }
                     DemoStepId.MOBILE_PROTOCOLS_RESTORE -> {
-                        expandedProtocolId = "proto-cpr"
+                        // Android opens Severe Hemorrhage & Tourniquet while iPhone opens Adult & Child CPR
+                        expandedProtocolId = "proto-hemorrhage"
                         activeTab = AndroidTab.PROTOCOLS
                     }
                 }
                 return
             }
 
-            // Beat 2 (EFFECT): scroll to where the action took effect & finish cleanly
+            // Beat 2 (EFFECT): scroll to where the action took effect; iPhone broadcasts the CAMP-01 restore
             when (stepSpec.id) {
                 DemoStepId.MOBILE_BLE_MESH_CHAT -> {
                     meshDraft = ""
                     meshUrgent = false
                 }
                 DemoStepId.MOBILE_PROTOCOLS_RESTORE -> {
-                    val nowMs = System.currentTimeMillis()
-                    val seedEast = CrisisSeedData.initialCamps.first { it.id == "camp-east" }
-                    val curVer = latestCamps.firstOrNull { it.id == "camp-east" }?.version ?: seedEast.version
-                    val restored = seedEast.copy(
-                        version = maxOf(curVer, seedEast.version) + 1,
-                        lastUpdatedMs = nowMs
-                    )
-                    camps = latestCamps.map { if (it.id == "camp-east") restored else it }
-                    bleMesh.broadcastCamp(restored, undoOverride = true, timestampMs = nowMs)
                     if (networkSnapshot.hasUsableSignal) {
                         offlineState = NetworkOfflinePolicy.onConfirmOnline(offlineState)
-                        scope.launch { repo.restoreCamp(restored) }
                     }
                 }
                 else -> Unit
@@ -2005,10 +1995,13 @@ private fun ProtocolsScreen(
     val listState = rememberLazyListState()
     val focusAccent = if (demoBeat == DemoBeat.EFFECT) semantic.safe else MaterialTheme.colorScheme.secondary
 
-    LaunchedEffect(demoFocusTarget) {
+    LaunchedEffect(demoFocusTarget, expandedProtocolId) {
+        val protoIdx = CrisisSeedData.protocols
+            .indexOfFirst { it.id == expandedProtocolId }
+            .coerceAtLeast(0)
         when (demoFocusTarget) {
-            "protocol_cpr" -> listState.animateScrollToItem(0, 0)
-            "protocol_cpr_warnings" -> listState.animateScrollToItem(0, 360)
+            "protocol_cpr" -> listState.animateScrollToItem(protoIdx, 0)
+            "protocol_cpr_warnings" -> listState.animateScrollToItem(protoIdx, 360)
             else -> Unit
         }
     }
@@ -2028,7 +2021,7 @@ private fun ProtocolsScreen(
             }
             val sevLabel = proto.severity.lowercase().replaceFirstChar { it.uppercase() }
 
-            val protoFocused = proto.id == "proto-cpr" &&
+            val protoFocused = proto.id == expandedProtocolId &&
                 (demoFocusTarget == "protocol_cpr" || demoFocusTarget == "protocol_cpr_warnings")
             Surface(
                 color = MaterialTheme.colorScheme.surface,

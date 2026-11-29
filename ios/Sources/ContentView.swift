@@ -1791,11 +1791,30 @@ public struct ContentView: View {
                 if networkMonitor.snapshot.hasUsableSignal {
                     offlineState = NetworkOfflinePolicy.onConfirmOnline(current: offlineState)
                 }
-                resetDemoScenario()
+                workerX = SectorMeridianMapData.workerPoint.x
+                workerY = SectorMeridianMapData.workerPoint.y
+                selectedCampId = "camp-east"
+                meshMessages.removeAll()
                 broadcastsMinimized = false
                 selectedTab = .camps
-                selectedCampId = "camp-east"
-                adjustBeds(campId: "camp-east", delta: -2)
+
+                // iPhone updates CAMP-02 (Harbor Bridge: 14 -> 11 beds) while Android updates CAMP-01 (9 -> 7 beds)
+                if let seedEast = CrisisSeedData.initialCamps.first(where: { $0.id == "camp-east" }),
+                   let idx = camps.firstIndex(where: { $0.id == "camp-east" }) {
+                    let targetBeds = max(0, seedEast.availableBeds - 3)
+                    let restoredBase = HybridAiService.applyingRestoredState(
+                        from: seedEast,
+                        currentVersion: camps[idx].version
+                    )
+                    let updatedEast = HybridAiService.applyingBedChange(to: restoredBase, newBeds: targetBeds)
+                    camps[idx] = updatedEast
+                    lastCampUpdatedMs[updatedEast.id] = BleMeshPacket.nowEpochMs()
+                    lastBroadcastSignatureByCamp[updatedEast.id] = BleCampStateSignature(camp: updatedEast)
+                    _ = bleMesh.broadcastCamp(updatedEast, isUndo: true)
+                    if !offlineMode {
+                        Task { await service.updateCampBeds(updatedEast, newBeds: updatedEast.availableBeds) }
+                    }
+                }
             case .mobileFirebaseAiOnline:
                 selectedTab = .fieldAi
                 runDemoQuery("What is the number of trauma kits in CAMP-01?", forceOffline: false)
@@ -1809,32 +1828,31 @@ public struct ContentView: View {
             case .mobileBleMeshChat:
                 selectedTab = .mesh
                 broadcastsMinimized = false
-                meshDraft = "Need trauma backup at East Gate"
+                meshDraft = "Need trauma kit at East Gate"
                 meshUrgent = true
-                sendNearbyMeshMessage("Need trauma backup at East Gate", urgent: true)
+                sendNearbyMeshMessage("Need trauma kit at East Gate", urgent: true)
             case .mobileDestroyReroute:
+                // iPhone watches CAMP-01 and receives Android's Offline BLE DESTROYED alert live (no local trigger!)
                 selectedTab = .camps
-                selectedCampId = "camp-east"
-                if let target = camps.first(where: { $0.id == "camp-east" }) {
-                    confirmDestroyCamp(target)
-                }
+                selectedCampId = "camp-north"
             case .mobileProtocolsRestore:
+                // iPhone opens Adult & Child CPR while Android opens Severe Hemorrhage & Tourniquet
                 expandedProtocolId = "proto-cpr"
                 selectedTab = .protocols
             }
             return
         }
 
-        // Beat 2 (.effect): scroll to where the action took effect & finish cleanly
+        // Beat 2 (.effect): scroll to where the action took effect; iPhone broadcasts CAMP-01 restore back to Android
         switch stepSpec.id {
         case .mobileBleMeshChat:
             meshDraft = ""
             meshUrgent = false
         case .mobileProtocolsRestore:
-            if let seedEast = CrisisSeedData.initialCamps.first(where: { $0.id == "camp-east" }),
-               let idx = camps.firstIndex(where: { $0.id == "camp-east" }) {
+            if let seedNorth = CrisisSeedData.initialCamps.first(where: { $0.id == "camp-north" }),
+               let idx = camps.firstIndex(where: { $0.id == "camp-north" }) {
                 let restored = HybridAiService.applyingRestoredState(
-                    from: seedEast,
+                    from: seedNorth,
                     currentVersion: camps[idx].version
                 )
                 camps[idx] = restored
