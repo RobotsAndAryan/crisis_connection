@@ -488,7 +488,7 @@ class HybridAiRepository(context: Context? = null) {
                 onDeviceStatusLabel = "Gemma 4 local ready",
                 onDeviceReady = true,
                 cloudModelLabel = cloudLabel,
-                detail = "On-device ${gemmaState.modelName} (LiteRT-LM) ready offline · $lastNanoDiagnostic",
+                detail = "On-device ${gemmaState.modelName} (LiteRT-LM) ready offline",
                 canDownloadLocalGemma = false
             )
             aiCoreStatus != null -> aiCoreStatus
@@ -946,10 +946,12 @@ class HybridAiRepository(context: Context? = null) {
 
         // Tier 3: Honest deterministic offline rules fallback
         val fallbackReason = when {
+            localFailureNote.startsWith("Local Gemma 4 error:") ->
+                "$localFailureNote; answered with offline rules engine"
             !firebaseAvailable && localGemmaEngine?.isModelDownloaded() != true ->
                 "Firebase not configured and Local Gemma 4 not downloaded"
             offlineStrict ->
-                "${localStatus.onDeviceStatusLabel}; offline strict blocked cloud fallback (download Local Gemma 4 or switch to Online)"
+                "${localStatus.onDeviceStatusLabel}; offline strict mode active (answered with offline rules engine)"
             else ->
                 "${localStatus.onDeviceStatusLabel}; $localFailureNote"
         }
@@ -1046,6 +1048,97 @@ class HybridAiRepository(context: Context? = null) {
                     append("Recommended alternative: ${alternative.camp.name} (${alternative.camp.code}), ${alternative.camp.availableBeds} open beds, safety ${alternative.camp.safetyLevel}/10, ${alternative.distanceKm} km (~${alternative.etaMinutes} min).")
                 }
             }.trimEnd()
+        }
+
+        // 1B. Comparative / superlative queries across operational (non-destroyed) camps
+        // Handles "least/fewest/most/highest beds, trauma kits, water, power, safety, closest/farthest"
+        val asksMin = listOf("least", "fewest", "lowest", "minimum", "smallest", "worst", "most crowded")
+            .any { qLower.contains(it) }
+        val asksMax = listOf("most", "highest", "maximum", "largest", "greatest")
+            .any { qLower.contains(it) } && !qLower.contains("most crowded")
+        val asksClosest = listOf("closest", "nearest").any { qLower.contains(it) }
+        val asksFarthest = listOf("farthest", "furthest").any { qLower.contains(it) }
+        if ((asksMin || asksMax || asksClosest || asksFarthest) && operational.isNotEmpty()) {
+            val pool = if (qLower.contains("active only") || qLower.contains("only active")) {
+                operational.filter { it.status == "ACTIVE" }.ifEmpty { operational }
+            } else {
+                operational
+            }
+            val asksBeds = Regex("\\bbeds?\\b").containsMatchIn(qLower) || qLower.contains("capacity") || qLower.contains("crowded")
+            val asksKits = qLower.contains("trauma kit") || qLower.contains("kit")
+            val asksWater = qLower.contains("water") || qLower.contains("liter")
+            val asksPower = listOf("power", "generator", "battery", "fuel").any { qLower.contains(it) }
+            val asksSafety = listOf("safety", "safe", "danger", "dangerous").any { qLower.contains(it) }
+
+            fun formatWinners(
+                winners: List<AidCampRecord>,
+                metricLabel: String,
+                valueFn: (AidCampRecord) -> String
+            ): String {
+                val scopeNote = if (qLower.contains("not destroyed") || destroyed.isNotEmpty()) {
+                    "among non-destroyed camps"
+                } else {
+                    "across operational camps"
+                }
+                return if (winners.size == 1) {
+                    val w = winners.first()
+                    "${w.name} (${w.code}) has the $metricLabel $scopeNote: ${valueFn(w)} (${w.status})."
+                } else {
+                    val list = winners.joinToString(", ") { "${it.name} (${it.code}: ${valueFn(it)}, ${it.status})" }
+                    "Tied for $metricLabel $scopeNote: $list."
+                }
+            }
+
+            when {
+                asksBeds && (asksMin || asksMax) -> {
+                    val target = if (asksMin) pool.minOf { it.availableBeds } else pool.maxOf { it.availableBeds }
+                    val winners = pool.filter { it.availableBeds == target }
+                    return formatWinners(
+                        winners,
+                        if (asksMin) "fewest open beds" else "most open beds"
+                    ) { "${it.availableBeds}/${it.totalBeds} open beds" }
+                }
+                asksKits && (asksMin || asksMax) -> {
+                    val target = if (asksMin) pool.minOf { it.traumaKits } else pool.maxOf { it.traumaKits }
+                    val winners = pool.filter { it.traumaKits == target }
+                    return formatWinners(
+                        winners,
+                        if (asksMin) "fewest trauma kits" else "most trauma kits"
+                    ) { "${it.traumaKits} trauma kits" }
+                }
+                asksWater && !qLower.contains("purif") && (asksMin || asksMax) -> {
+                    val target = if (asksMin) pool.minOf { it.waterLiters } else pool.maxOf { it.waterLiters }
+                    val winners = pool.filter { it.waterLiters == target }
+                    return formatWinners(
+                        winners,
+                        if (asksMin) "least water reserves" else "most water reserves"
+                    ) { "${it.waterLiters} L water" }
+                }
+                asksPower && (asksMin || asksMax) -> {
+                    val target = if (asksMin) pool.minOf { it.powerHoursLeft } else pool.maxOf { it.powerHoursLeft }
+                    val winners = pool.filter { it.powerHoursLeft == target }
+                    return formatWinners(
+                        winners,
+                        if (asksMin) "least backup power" else "most backup power"
+                    ) { "${it.powerHoursLeft} h backup power" }
+                }
+                asksSafety && (asksMin || asksMax) -> {
+                    val wantsLowestSafety = (asksMin && !qLower.contains("danger")) || (asksMax && qLower.contains("danger"))
+                    val target = if (wantsLowestSafety) pool.minOf { it.safetyLevel } else pool.maxOf { it.safetyLevel }
+                    val winners = pool.filter { it.safetyLevel == target }
+                    return formatWinners(
+                        winners,
+                        if (wantsLowestSafety) "lowest safety score" else "highest safety score"
+                    ) { "safety ${it.safetyLevel}/10" }
+                }
+                (asksClosest || asksFarthest) && ranked.isNotEmpty() -> {
+                    val chosen = if (asksClosest) ranked.minByOrNull { it.distanceKm } else ranked.maxByOrNull { it.distanceKm }
+                    if (chosen != null) {
+                        val label = if (asksClosest) "Closest" else "Farthest"
+                        return "$label operational camp: ${chosen.camp.name} (${chosen.camp.code}) — ${chosen.distanceKm} km (~${chosen.etaMinutes} min), ${chosen.camp.availableBeds}/${chosen.camp.totalBeds} open beds, safety ${chosen.camp.safetyLevel}/10."
+                    }
+                }
+            }
         }
 
         // 2. Water purification or camp water reserve queries

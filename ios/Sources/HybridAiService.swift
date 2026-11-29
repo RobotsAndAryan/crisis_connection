@@ -146,7 +146,11 @@ public final class HybridAiService: ObservableObject {
                 case .appleIntelligenceNotEnabled:
                     return (false, "Apple Intelligence disabled in Settings > Apple Intelligence & Siri")
                 case .modelNotReady:
+                    #if targetEnvironment(simulator)
+                    return (false, "iOS Simulator: Apple Intelligence requires a physical iPhone 15 Pro+ (offline queries use local engine)")
+                    #else
                     return (false, "Apple Intelligence model assets downloading in Settings")
+                    #endif
                 @unknown default:
                     return (false, "Apple Intelligence unavailable on this device")
                 }
@@ -864,6 +868,106 @@ public final class HybridAiService: ObservableObject {
                 lines.append("Recommended alternative: \(alt.camp.name) (\(alt.camp.code)), \(alt.camp.availableBeds) open beds, safety \(alt.camp.safetyLevel)/10, \(alt.distanceKm) km (~\(alt.etaMinutes) min).")
             }
             return lines.joined(separator: "\n")
+        }
+
+        // 2B. Comparative / superlative queries across non-destroyed operational camps
+        // Handles "least/fewest/most/highest beds, trauma kits, water, power, safety, closest/farthest"
+        let asksMin = ["least", "fewest", "lowest", "minimum", "smallest", "worst", "most crowded"]
+            .contains { lower.contains($0) }
+        let asksMax = ["most", "highest", "maximum", "largest", "greatest"]
+            .contains { lower.contains($0) } && !lower.contains("most crowded")
+        let asksClosest = ["closest", "nearest"].contains { lower.contains($0) }
+        let asksFarthest = ["farthest", "furthest"].contains { lower.contains($0) }
+        if (asksMin || asksMax || asksClosest || asksFarthest) && !operational.isEmpty {
+            let pool: [AidCampRecord]
+            if lower.contains("active only") || lower.contains("only active") {
+                let activeOnly = operational.filter { $0.status == "ACTIVE" }
+                pool = activeOnly.isEmpty ? operational : activeOnly
+            } else {
+                pool = operational
+            }
+            let asksBeds = lower.range(of: #"\bbeds?\b"#, options: .regularExpression) != nil
+                || lower.contains("capacity")
+                || lower.contains("crowded")
+            let asksKits = lower.contains("trauma kit") || lower.contains("kit")
+            let asksPower = ["power", "generator", "battery", "fuel"].contains { lower.contains($0) }
+            let asksSafety = ["safety", "safe", "danger", "dangerous"].contains { lower.contains($0) }
+
+            func formatWinners(
+                _ winners: [AidCampRecord],
+                metricLabel: String,
+                value: (AidCampRecord) -> String
+            ) -> String {
+                let scopeNote = (lower.contains("not destroyed") || !destroyed.isEmpty)
+                    ? "among non-destroyed camps"
+                    : "across operational camps"
+                if winners.count == 1, let w = winners.first {
+                    return "\(w.name) (\(w.code)) has the \(metricLabel) \(scopeNote): \(value(w)) (\(w.status))."
+                }
+                let list = winners.map { "\($0.name) (\($0.code): \(value($0)), \($0.status))" }.joined(separator: ", ")
+                return "Tied for \(metricLabel) \(scopeNote): \(list)."
+            }
+
+            if asksBeds && (asksMin || asksMax) {
+                let target = asksMin
+                    ? (pool.map(\.availableBeds).min() ?? 0)
+                    : (pool.map(\.availableBeds).max() ?? 0)
+                let winners = pool.filter { $0.availableBeds == target }
+                return formatWinners(
+                    winners,
+                    metricLabel: asksMin ? "fewest open beds" : "most open beds"
+                ) { "\($0.availableBeds)/\($0.totalBeds) open beds" }
+            }
+            if asksKits && (asksMin || asksMax) {
+                let target = asksMin
+                    ? (pool.map(\.traumaKits).min() ?? 0)
+                    : (pool.map(\.traumaKits).max() ?? 0)
+                let winners = pool.filter { $0.traumaKits == target }
+                return formatWinners(
+                    winners,
+                    metricLabel: asksMin ? "fewest trauma kits" : "most trauma kits"
+                ) { "\($0.traumaKits) trauma kits" }
+            }
+            if asksWaterSupply && !asksWaterPurify && (asksMin || asksMax) {
+                let target = asksMin
+                    ? (pool.map(\.waterLiters).min() ?? 0)
+                    : (pool.map(\.waterLiters).max() ?? 0)
+                let winners = pool.filter { $0.waterLiters == target }
+                return formatWinners(
+                    winners,
+                    metricLabel: asksMin ? "least water reserves" : "most water reserves"
+                ) { "\($0.waterLiters) L water" }
+            }
+            if asksPower && (asksMin || asksMax) {
+                let target = asksMin
+                    ? (pool.map(\.powerHoursLeft).min() ?? 0)
+                    : (pool.map(\.powerHoursLeft).max() ?? 0)
+                let winners = pool.filter { $0.powerHoursLeft == target }
+                return formatWinners(
+                    winners,
+                    metricLabel: asksMin ? "least backup power" : "most backup power"
+                ) { "\($0.powerHoursLeft) h backup power" }
+            }
+            if asksSafety && (asksMin || asksMax) {
+                let wantsLowestSafety = (asksMin && !lower.contains("danger")) || (asksMax && lower.contains("danger"))
+                let target = wantsLowestSafety
+                    ? (pool.map(\.safetyLevel).min() ?? 1)
+                    : (pool.map(\.safetyLevel).max() ?? 10)
+                let winners = pool.filter { $0.safetyLevel == target }
+                return formatWinners(
+                    winners,
+                    metricLabel: wantsLowestSafety ? "lowest safety score" : "highest safety score"
+                ) { "safety \($0.safetyLevel)/10" }
+            }
+            if (asksClosest || asksFarthest) && !ranked.isEmpty {
+                let chosen = asksClosest
+                    ? ranked.min(by: { $0.distanceKm < $1.distanceKm })
+                    : ranked.max(by: { $0.distanceKm < $1.distanceKm })
+                if let c = chosen {
+                    let label = asksClosest ? "Closest" : "Farthest"
+                    return "\(label) operational camp: \(c.camp.name) (\(c.camp.code)) — \(c.distanceKm) km (~\(c.etaMinutes) min), \(c.camp.availableBeds)/\(c.camp.totalBeds) open beds, safety \(c.camp.safetyLevel)/10."
+                }
+            }
         }
 
         // 3. Live supply & resource queries computed from current camps state

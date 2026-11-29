@@ -318,6 +318,18 @@ class BleMeshPacketTest {
         val cprAns = repo.buildLocalFallback("Unresponsive adult not breathing CPR", ranked, camps)
         assertTrue(cprAns.contains("Adult and Child CPR"))
         assertTrue(cprAns.contains("Nearest safe evacuation camp"))
+
+        val withDestroyed = camps.map {
+            if (it.id == "camp-south") it.copy(status = "DESTROYED", availableBeds = 0) else it
+        }
+        val rankedWithDestroyed = SafePathRouter.rankOperationalCamps(450.0, 265.0, withDestroyed)
+        val leastBeds = repo.buildLocalFallback(
+            "what is the camp with the least number of beds right now that is not destroyed.",
+            rankedWithDestroyed,
+            withDestroyed
+        )
+        assertTrue(leastBeds.contains("fewest open beds"))
+        assertFalse(leastBeds.contains("Valley Clinic Annex"))
     }
 
     @Test

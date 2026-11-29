@@ -2,6 +2,7 @@ package com.crisisconnection.android
 
 import android.content.Context
 import android.os.StatFs
+import android.util.Log
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.ConversationConfig
@@ -291,10 +292,15 @@ class LocalGemmaEngine(private val context: Context) {
         closeEngineLocked()
 
         val cachePath = context.cacheDir.absolutePath
-        val candidates = listOf(
-            "GPU" to Backend.GPU(),
-            "CPU" to Backend.CPU()
-        )
+        // On Android Emulators, virtual SwiftShader GPU lacks full OpenCL/LiteRT GPU support; use CPU directly.
+        val candidates = if (BleMeshManager.isAndroidEmulator()) {
+            listOf("CPU" to Backend.CPU())
+        } else {
+            listOf(
+                "GPU" to Backend.GPU(),
+                "CPU" to Backend.CPU()
+            )
+        }
         var lastError: Throwable? = null
         for ((label, backend) in candidates) {
             val attempt = runCatching {
@@ -308,6 +314,7 @@ class LocalGemmaEngine(private val context: Context) {
                     created.initialize()
                     created
                 } catch (initErr: Throwable) {
+                    Log.e("LocalGemmaEngine", "LiteRT-LM $label init failed: ${initErr.message}", initErr)
                     runCatching { created.close() }
                     throw initErr
                 }

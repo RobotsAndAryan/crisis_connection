@@ -630,6 +630,18 @@ final class SafePathRouterTests: XCTestCase {
         XCTAssertTrue(broad.contains("power"))
         XCTAssertTrue(broad.contains("Route:"))
         XCTAssertFalse(HybridAiService.isNarrowFactQuery("Status of St. Jude Field Hospital?", camps: camps))
+
+        let withDestroyed = camps.map {
+            $0.id == "camp-south" ? HybridAiService.applyingDestroyedState(to: $0) : $0
+        }
+        let rankedWithDestroyed = SafePathRouter.rankOperationalCamps(workerX: 450, workerY: 265, camps: withDestroyed)
+        let leastBeds = HybridAiService.buildLocalFallback(
+            query: "what is the camp with the least number of beds right now that is not destroyed.",
+            ranked: rankedWithDestroyed,
+            camps: withDestroyed
+        )
+        XCTAssertTrue(leastBeds.contains("fewest open beds"))
+        XCTAssertFalse(leastBeds.contains("Valley Clinic Annex"))
     }
 
     func testNetworkPolicyStaysOnlineOnMobileDataAndSwitchesOfflineWhenSignalLostOrDeadWifi() {
