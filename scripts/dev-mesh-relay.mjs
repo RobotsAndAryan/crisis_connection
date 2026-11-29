@@ -11,8 +11,11 @@
  */
 import net from 'node:net';
 
-const PORT = Number(process.env.DEV_MESH_RELAY_PORT || 41901);
-const HOST = process.env.DEV_MESH_RELAY_HOST || '0.0.0.0';
+const parsedPort = Number(process.env.DEV_MESH_RELAY_PORT || 41901);
+const PORT = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : 41901;
+const HOST = process.env.DEV_MESH_RELAY_HOST || '127.0.0.1';
+const MAX_BUFFER_BYTES = 8192;
+const MAX_PACKET_BYTES = 512;
 
 /** @type {Map<net.Socket, { callsign: string, buffer: string }>} */
 const clients = new Map();
@@ -48,11 +51,15 @@ const server = net.createServer((socket) => {
 
   socket.on('data', (chunk) => {
     state.buffer += chunk.toString('utf8');
+    if (Buffer.byteLength(state.buffer, 'utf8') > MAX_BUFFER_BYTES) {
+      socket.destroy();
+      return;
+    }
     let newlineIdx;
     while ((newlineIdx = state.buffer.indexOf('\n')) !== -1) {
       const line = state.buffer.slice(0, newlineIdx).trim();
       state.buffer = state.buffer.slice(newlineIdx + 1);
-      if (!line) continue;
+      if (!line || Buffer.byteLength(line, 'utf8') > MAX_PACKET_BYTES) continue;
 
       let parsed = null;
       try {
@@ -92,8 +99,13 @@ const server = net.createServer((socket) => {
   });
 });
 
+server.on('error', (err) => {
+  console.error(`[dev-mesh-relay] Failed to bind ${HOST}:${PORT}: ${err.message}`);
+  process.exitCode = 1;
+});
+
 server.listen(PORT, HOST, () => {
-  console.log(`[dev-mesh-relay] Listening on ${HOST}:${PORT}`);
+  console.log(`[dev-mesh-relay] Listening on ${HOST}:${PORT} (dev loopback only)`);
   console.log(`[dev-mesh-relay] iOS Simulator connects via 127.0.0.1:${PORT}`);
   console.log(`[dev-mesh-relay] Android Emulator connects via 127.0.0.1:${PORT} (adb reverse) or 10.0.2.2:${PORT}`);
 });

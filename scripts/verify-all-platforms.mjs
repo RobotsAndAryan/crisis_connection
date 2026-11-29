@@ -207,9 +207,16 @@ if (checkExists('shared/demo-sequence.json')) {
     let expectedOffset = 0;
     let contiguous = list.length === 6;
     for (const step of list) {
-      if (step.offsetMs !== expectedOffset || step.durationMs <= 0) {
+      if (
+        step.offsetMs !== expectedOffset ||
+        step.durationMs <= 0 ||
+        step.effectDelayMs <= 0 ||
+        step.effectDelayMs >= step.durationMs
+      ) {
         contiguous = false;
-        fail(`Non-contiguous ${label} step ${step.id}: offset=${step.offsetMs}, expected=${expectedOffset}`);
+        fail(
+          `Invalid ${label} step ${step.id}: offset=${step.offsetMs} (expected ${expectedOffset}), duration=${step.durationMs}, effectDelay=${step.effectDelayMs}`
+        );
       }
       expectedOffset += step.durationMs;
     }

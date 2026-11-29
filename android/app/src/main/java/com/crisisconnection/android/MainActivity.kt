@@ -120,6 +120,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -271,10 +272,10 @@ fun CrisisConnectionAndroidApp(
         }
 
         fun runDemoQuery(prompt: String, forceOffline: Boolean) {
-            scope.launch {
+            launch {
                 asking = true
                 query = prompt
-                runCatching {
+                try {
                     val res = repo.askFieldAssistant(
                         query = prompt,
                         camps = latestCamps,
@@ -286,13 +287,16 @@ fun CrisisConnectionAndroidApp(
                     sourceLabel = res.sourceLabel
                     engineDetail = res.engineDetail
                     responseTier = res.tier
-                }.onFailure { err ->
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
                     answer = "Unable to answer right now: ${err.message}"
                     sourceLabel = HybridAiRepository.SOURCE_OFFLINE_RULES
                     engineDetail = err.message ?: "Unexpected query error"
                     responseTier = AiInferenceTier.OFFLINE_RULES
+                } finally {
+                    asking = false
                 }
-                asking = false
             }
         }
 
@@ -303,9 +307,12 @@ fun CrisisConnectionAndroidApp(
                 when (stepSpec.id) {
                     DemoStepId.MOBILE_LIVE_BEDS -> {
                         val nowMs = System.currentTimeMillis()
-                        if (networkSnapshot.hasUsableSignal) {
-                            offlineState = NetworkOfflinePolicy.onConfirmOnline(offlineState)
+                        val nextOfflineState = if (networkSnapshot.hasUsableSignal) {
+                            NetworkOfflinePolicy.onConfirmOnline(offlineState)
+                        } else {
+                            offlineState
                         }
+                        offlineState = nextOfflineState
                         workerX = SafePathRouter.WORKER_X
                         workerY = SafePathRouter.WORKER_Y
                         selectedCampId = "camp-north"
@@ -324,7 +331,7 @@ fun CrisisConnectionAndroidApp(
                         )
                         camps = latestCamps.map { if (it.id == "camp-north") updatedNorth else it }
                         bleMesh.broadcastCamp(updatedNorth, undoOverride = true, timestampMs = nowMs)
-                        if (!latestOfflineMode) {
+                        if (!nextOfflineState.offlineMode) {
                             scope.launch { repo.updateCampBeds(updatedNorth) }
                         }
                     }
@@ -349,7 +356,7 @@ fun CrisisConnectionAndroidApp(
                         meshDraft = "En route from North with 2 trauma kits"
                         meshUrgent = true
                         // Stagger reply by 1.5s so iPhone's urgent request arrives first for a clean 2-way chat
-                        scope.launch {
+                        launch {
                             delay(1_500L)
                             if (!demoRunning) return@launch
                             val nowMs = System.currentTimeMillis()
@@ -360,6 +367,7 @@ fun CrisisConnectionAndroidApp(
                                 timestampMs = nowMs
                             )
                             if (packet != null) {
+                                val currentPeers = bleMesh.peerCount.value
                                 val item = MeshChatItem(
                                     id = packet.m,
                                     sender = bleMesh.callsign,
@@ -369,7 +377,7 @@ fun CrisisConnectionAndroidApp(
                                     hops = packet.h,
                                     timestampMs = packet.t,
                                     isSelf = true,
-                                    channelLabel = if (blePeerCount > 0) "Sent over BLE ($blePeerCount nearby)" else "Sent over BLE mesh"
+                                    channelLabel = if (currentPeers > 0) "Sent over BLE ($currentPeers nearby)" else "Sent over BLE mesh"
                                 )
                                 meshMessages = (listOf(item) + meshMessages).take(60)
                             }
@@ -820,6 +828,8 @@ fun CrisisConnectionAndroidApp(
                 Button(
                     onClick = {
                         showResetConfirm = false
+                        demoRunning = false
+                        demoFocusTarget = null
                         val nowMs = System.currentTimeMillis()
                         val existingById = latestCamps.associateBy { it.id }
                         val resetCamps = CrisisSeedData.initialCamps.map { seed ->
@@ -892,9 +902,12 @@ fun CrisisConnectionAndroidApp(
                             onClick = {
                                 if (demoRunning) {
                                     demoRunning = false
+                                    demoFocusTarget = null
                                 } else {
                                     demoElapsedMs = 0L
                                     demoStepIndex = 0
+                                    demoBeat = DemoBeat.ACTION
+                                    demoFocusTarget = null
                                     demoRunning = true
                                 }
                             },

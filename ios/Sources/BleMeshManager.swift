@@ -3,7 +3,7 @@ import Foundation
 #if canImport(CoreBluetooth)
 import CoreBluetooth
 #endif
-#if targetEnvironment(simulator) && canImport(Network)
+#if DEBUG && targetEnvironment(simulator) && canImport(Network)
 import Network
 #endif
 
@@ -978,10 +978,10 @@ private final class CoreBluetoothMeshDriver: NSObject,
 }
 #endif
 
-#if targetEnvironment(simulator) && canImport(Network)
+#if DEBUG && targetEnvironment(simulator) && canImport(Network) && canImport(CoreBluetooth)
 /// Dev-only local TCP loopback bridge for Xcode iOS Simulator (`127.0.0.1:41901`).
 /// Pipes the exact cross-platform BLE JSON wire packets between iOS Simulator and Android Emulator
-/// when `scripts/dev-mesh-relay.mjs` is running on the host Mac. Never compiled for physical devices.
+/// when `scripts/dev-mesh-relay.mjs` is running on the host Mac. Never compiled for Release or physical devices.
 private final class SimulatorDevMeshBridge: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.crisisconnection.ble.simbridge", qos: .userInitiated)
     private let localCallsign: String
@@ -1040,7 +1040,7 @@ private final class SimulatorDevMeshBridge: @unchecked Sendable {
         let conn = NWConnection(host: "127.0.0.1", port: 41901, using: .tcp)
         connection = conn
         conn.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
+            guard let self, self.connection === conn else { return }
             switch state {
             case .ready:
                 self.isConnected = true
@@ -1072,10 +1072,14 @@ private final class SimulatorDevMeshBridge: @unchecked Sendable {
 
     private func receiveNext(on conn: NWConnection) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, isComplete, error in
-            guard let self else { return }
+            guard let self, self.connection === conn else { return }
             if let data, !data.isEmpty {
                 self.receiveBuffer.append(data)
-                self.drainBuffer()
+                if self.receiveBuffer.count > 16_384 {
+                    self.receiveBuffer.removeAll()
+                } else {
+                    self.drainBuffer()
+                }
             }
             if isComplete || error != nil {
                 self.handleDisconnect()
@@ -1162,7 +1166,7 @@ public final class BleMeshManager: ObservableObject {
     #if canImport(CoreBluetooth)
     private var radioDriver: CoreBluetoothMeshDriver?
     #endif
-    #if targetEnvironment(simulator) && canImport(Network)
+    #if DEBUG && targetEnvironment(simulator) && canImport(Network) && canImport(CoreBluetooth)
     private var simulatorBridge: SimulatorDevMeshBridge?
     #endif
 
@@ -1188,7 +1192,7 @@ public final class BleMeshManager: ObservableObject {
         isAdvertising = false
         peerCount = 0
         bleStatus = "BLE unavailable (Simulator)"
-        #if canImport(Network)
+        #if DEBUG && canImport(Network) && canImport(CoreBluetooth)
         if simulatorBridge == nil {
             let bridge = SimulatorDevMeshBridge(localCallsign: localCallsign) { [weak self] event in
                 Task { @MainActor [weak self] in
@@ -1255,7 +1259,7 @@ public final class BleMeshManager: ObservableObject {
         radioDriver?.stop()
         radioDriver = nil
         #endif
-        #if targetEnvironment(simulator) && canImport(Network)
+        #if DEBUG && targetEnvironment(simulator) && canImport(Network) && canImport(CoreBluetooth)
         simulatorBridge?.stop()
         simulatorBridge = nil
         #endif
@@ -1298,7 +1302,7 @@ public final class BleMeshManager: ObservableObject {
         #if canImport(CoreBluetooth)
         radioDriver?.sendPayload(data)
         #endif
-        #if targetEnvironment(simulator) && canImport(Network)
+        #if DEBUG && targetEnvironment(simulator) && canImport(Network) && canImport(CoreBluetooth)
         simulatorBridge?.sendPayload(data)
         #endif
         lastMeshEvent = "Sent \(camp.code) v\(camp.version) over BLE"
@@ -1313,7 +1317,7 @@ public final class BleMeshManager: ObservableObject {
         #if canImport(CoreBluetooth)
         radioDriver?.sendPayload(data)
         #endif
-        #if targetEnvironment(simulator) && canImport(Network)
+        #if DEBUG && targetEnvironment(simulator) && canImport(Network) && canImport(CoreBluetooth)
         simulatorBridge?.sendPayload(data)
         #endif
         lastMeshEvent = "Relayed \(packet.id) from \(packet.s) (h=\(packet.h))"
@@ -1352,7 +1356,7 @@ public final class BleMeshManager: ObservableObject {
         #if canImport(CoreBluetooth)
         radioDriver?.sendPayload(data)
         #endif
-        #if targetEnvironment(simulator) && canImport(Network)
+        #if DEBUG && targetEnvironment(simulator) && canImport(Network) && canImport(CoreBluetooth)
         simulatorBridge?.sendPayload(data)
         #endif
         let tag = isBroadcast ? "Relayed Base Camp" : "Sent mesh msg"
@@ -1368,7 +1372,7 @@ public final class BleMeshManager: ObservableObject {
         #if canImport(CoreBluetooth)
         radioDriver?.sendPayload(data)
         #endif
-        #if targetEnvironment(simulator) && canImport(Network)
+        #if DEBUG && targetEnvironment(simulator) && canImport(Network) && canImport(CoreBluetooth)
         simulatorBridge?.sendPayload(data)
         #endif
         lastMeshEvent = "Relayed msg from \(packet.s) (h=\(packet.h))"

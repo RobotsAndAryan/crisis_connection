@@ -582,6 +582,8 @@ public struct ContentView: View {
     }
 
     private func resetDemoScenario() {
+        demoRunning = false
+        demoFocusTarget = nil
         let resetCamps = HybridAiService.buildingResetCamps(
             currentCamps: camps,
             seedCamps: CrisisSeedData.initialCamps

@@ -206,6 +206,7 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
   const [listening, setListening] = useState(false);
   const [sending, setSending] = useState(false);
   const [expandedProtocolId, setExpandedProtocolId] = useState<string>('');
+  const [selectedCampId, setSelectedCampId] = useState<string>('camp-east');
 
   useEffect(() => {
     if (!demoDirective) return;
@@ -218,7 +219,6 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
       setBroadcastsMinimized(demoDirective.minimizeBroadcasts);
     }
   }, [demoDirective]);
-  const [selectedCampId, setSelectedCampId] = useState<string>('camp-east');
   const [confirmDestroyId, setConfirmDestroyId] = useState<string | null>(null);
   const [updateBeds, setUpdateBeds] = useState<number>(6);
   const [updateStatus, setUpdateStatus] = useState<CampStatus>('ACTIVE');

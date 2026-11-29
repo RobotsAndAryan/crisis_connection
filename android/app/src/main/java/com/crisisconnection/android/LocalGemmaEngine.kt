@@ -140,6 +140,11 @@ class LocalGemmaEngine(private val context: Context) {
     suspend fun downloadModel(
         onProgress: ((downloadedMb: Long, totalMb: Long, percent: Int) -> Unit)? = null
     ): Result<File> = withContext(Dispatchers.IO) {
+        if (!isRuntimeSupported()) {
+            val err = IllegalStateException("Android Emulator virtual CPU does not support LiteRT-LM SIMD instructions")
+            _state.value = LocalGemmaState.NotDownloaded
+            return@withContext Result.failure(err)
+        }
         findInstalledModelFile()?.let { existing ->
             _state.value = LocalGemmaState.Ready(displayNameForFile(existing), existing.absolutePath)
             return@withContext Result.success(existing)
@@ -257,6 +262,11 @@ class LocalGemmaEngine(private val context: Context) {
      * Initializes the LiteRT-LM Engine once (trying GPU acceleration first, then falling back to CPU).
      */
     suspend fun warmUp(): Result<String> = withContext(Dispatchers.IO) {
+        if (!isRuntimeSupported()) {
+            return@withContext Result.failure(
+                IllegalStateException("Android Emulator virtual CPU does not support LiteRT-LM SIMD instructions")
+            )
+        }
         inferenceMutex.withLock {
             runCatching {
                 val file = findInstalledModelFile()
@@ -294,6 +304,9 @@ class LocalGemmaEngine(private val context: Context) {
         }
 
     private fun ensureEngineInitialized(modelFile: File): Engine {
+        if (!isRuntimeSupported()) {
+            throw IllegalStateException("Android Emulator virtual CPU does not support LiteRT-LM SIMD instructions")
+        }
         val current = engine
         if (current != null && loadedModelPath == modelFile.absolutePath) {
             return current

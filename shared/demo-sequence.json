@@ -148,7 +148,7 @@
       "title": "Adaptive Handset Mesh Topology",
       "caption": "Inspects live multi-hop handset topology, adaptive X-cycle gossip & Lamport version vector.",
       "actionCaption": "Action · Opening Local Mesh topology & adaptive X-cycle telemetry.",
-      "effectCaption": "Result · Live Lamport version vector & peer sync ledger — demo complete."
+      "effectCaption": "Result · Live Lamport version vector & peer sync ledger. Demo complete."
     }
   ]
 }

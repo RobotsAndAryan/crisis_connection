@@ -778,14 +778,6 @@ public final class HybridAiService: ObservableObject {
 
         // 1. Check for emergency medical protocols first when clinical/purification intent is explicit
         //    (avoid misclassifying supply-count queries like "number of trauma kits in CAMP-01").
-        let asksWaterPurify = lower.contains("purif")
-            || lower.contains("boil")
-            || lower.contains("bleach")
-            || lower.contains("cholera")
-            || lower.contains("sanit")
-            || lower.contains("drink")
-            || lower.contains("clean water")
-        let asksWaterSupply = lower.contains("water") && !asksWaterPurify
         let asksSupplyInventory = lower.contains("kit")
             || lower.contains("how many")
             || lower.contains("number of")
@@ -793,6 +785,20 @@ public final class HybridAiService: ObservableObject {
             || lower.contains("supplies")
             || lower.contains("stock")
             || lower.contains("reserve")
+        let asksWaterMetric = asksSupplyInventory
+            || lower.contains("liter")
+            || lower.contains("most")
+            || lower.contains("least")
+            || lower.contains("fewest")
+            || lower.contains("highest")
+            || lower.contains("lowest")
+        let asksWaterPurify = lower.contains("purif")
+            || lower.contains("boil")
+            || lower.contains("bleach")
+            || lower.contains("cholera")
+            || lower.contains("sanit")
+            || (!asksWaterMetric && (lower.contains("drink") || lower.contains("clean water")))
+        let asksWaterSupply = (lower.contains("water") || lower.contains("liter")) && !asksWaterPurify
 
         if !asksSupplyInventory, let proto = CrisisSeedData.protocols.first(where: { p in
             if p.id == "proto-water" {
@@ -965,7 +971,7 @@ public final class HybridAiService: ObservableObject {
                     : ranked.max(by: { $0.distanceKm < $1.distanceKm })
                 if let c = chosen {
                     let label = asksClosest ? "Closest" : "Farthest"
-                    return "\(label) operational camp: \(c.camp.name) (\(c.camp.code)) — \(c.distanceKm) km (~\(c.etaMinutes) min), \(c.camp.availableBeds)/\(c.camp.totalBeds) open beds, safety \(c.camp.safetyLevel)/10."
+                    return "\(label) operational camp: \(c.camp.name) (\(c.camp.code)) · \(c.distanceKm) km (~\(c.etaMinutes) min), \(c.camp.availableBeds)/\(c.camp.totalBeds) open beds, safety \(c.camp.safetyLevel)/10."
                 }
             }
         }
