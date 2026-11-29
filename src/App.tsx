@@ -1851,7 +1851,7 @@ export function App() {
         setDemoElapsedMs(DEMO_TOTAL_DURATION_MS);
         setDemoRunning(false);
         setDemoFocusTarget(null);
-        showToast('Synchronized 2:00 feature demo complete.');
+        showToast('Synchronized 1:30 feature demo complete.');
         return;
       }
       setDemoElapsedMs(elapsed);

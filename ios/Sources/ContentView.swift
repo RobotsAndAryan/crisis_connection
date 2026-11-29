@@ -742,7 +742,7 @@ public struct ContentView: View {
                     }
                     .tint(demoRunning ? CrisisPalette.hazard(colorScheme) : CrisisPalette.accent(colorScheme))
                     .accessibilityLabel(demoRunning ? "Stop demo" : "Play demo")
-                    .help(demoRunning ? "Stop automated feature demo" : "Play synchronized 2:00 feature demo")
+                    .help(demoRunning ? "Stop automated feature demo" : "Play synchronized 1:30 feature demo")
 
                     Button {
                         showResetConfirmation = true
@@ -1174,7 +1174,7 @@ public struct ContentView: View {
                     }
                     .tint(demoRunning ? CrisisPalette.hazard(colorScheme) : CrisisPalette.accent(colorScheme))
                     .accessibilityLabel(demoRunning ? "Stop demo" : "Play demo")
-                    .help(demoRunning ? "Stop automated feature demo" : "Play synchronized 2:00 feature demo")
+                    .help(demoRunning ? "Stop automated feature demo" : "Play synchronized 1:30 feature demo")
 
                     Button {
                         handleConnectionToggle()
@@ -1588,7 +1588,7 @@ public struct ContentView: View {
         }
     }
 
-    // MARK: - Synchronized 2:00 Feature Demo (Bottom-Docked + Two-Beat Auto-Scroll)
+    // MARK: - Synchronized 1:30 Feature Demo (Bottom-Docked + Two-Beat Auto-Scroll)
 
     private func demoRowHighlight(for targetId: String) -> Color? {
         demoRowHighlight(forAny: [targetId])

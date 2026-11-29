@@ -46,7 +46,7 @@ export interface DemoStepSpec {
 }
 
 export const DEMO_MAX_ALLOWED_DURATION_MS: number = rawSpec.maxAllowedDurationMs; // 150_000 (2m 30s)
-export const DEMO_TOTAL_DURATION_MS: number = rawSpec.totalDurationMs; // 120_000 (2m 00s)
+export const DEMO_TOTAL_DURATION_MS: number = rawSpec.totalDurationMs; // 90_000 (1m 30s)
 export const DEMO_TICK_INTERVAL_MS: number = rawSpec.tickIntervalMs; // 200 ms
 
 export const DEMO_SEQUENCE_STEPS: readonly DemoStepSpec[] = rawSpec.steps as DemoStepSpec[];

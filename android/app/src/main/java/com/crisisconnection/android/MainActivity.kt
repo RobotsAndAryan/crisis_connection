@@ -258,7 +258,7 @@ fun CrisisConnectionAndroidApp(
         }
     }
 
-    // Synchronized 2:00 (120,000 ms) cross-platform automated feature demo with two-beat auto-scrolling
+    // Synchronized 1:30 (90,000 ms) cross-platform automated feature demo with two-beat auto-scrolling
     LaunchedEffect(demoRunning) {
         if (!demoRunning) {
             demoFocusTarget = null
@@ -466,7 +466,7 @@ fun CrisisConnectionAndroidApp(
                 demoRunning = false
                 demoFocusTarget = null
                 scope.launch {
-                    snackbarHostState.showSnackbar("Synchronized 2:00 feature demo complete.")
+                    snackbarHostState.showSnackbar("Synchronized 1:30 feature demo complete.")
                 }
                 break
             }

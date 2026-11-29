@@ -193,7 +193,7 @@ if (checkExists('shared/demo-sequence.json')) {
   const maxAllowedMs = Number(canonical.maxAllowedDurationMs);
   const tickMs = Number(canonical.tickIntervalMs);
 
-  if (maxAllowedMs === 150000 && totalMs === 120000 && totalMs <= maxAllowedMs) {
+  if (maxAllowedMs === 150000 && totalMs === 90000 && totalMs <= maxAllowedMs) {
     ok(`Canonical timeline duration ${totalMs} ms (${totalMs / 1000}s) <= max ${maxAllowedMs} ms (2m 30s)`);
   } else {
     fail(`Invalid canonical timeline bounds: total=${totalMs}, max=${maxAllowedMs}`);

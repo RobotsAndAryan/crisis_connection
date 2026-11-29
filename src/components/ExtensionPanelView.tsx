@@ -475,8 +475,8 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
                 aria-pressed={demoPlayback.running}
                 title={
                   demoPlayback.running
-                    ? 'Stop synchronized 2:00 feature demo'
-                    : 'Play synchronized 2:00 automated feature demo'
+                    ? 'Stop synchronized 1:30 feature demo'
+                    : 'Play synchronized 1:30 automated feature demo'
                 }
                 className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] font-semibold transition-colors ${
                   demoPlayback.running

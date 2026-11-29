@@ -382,9 +382,9 @@ class BleMeshPacketTest {
     }
 
     @Test
-    fun playDemoSequenceMatchesCanonicalTwoMinuteTimelineAndExactStepRates() {
+    fun playDemoSequenceMatchesCanonicalNinetySecondTimelineAndExactStepRates() {
         assertEquals(150_000L, DemoSequence.MAX_ALLOWED_DURATION_MS)
-        assertEquals(120_000L, DemoSequence.TOTAL_DURATION_MS)
+        assertEquals(90_000L, DemoSequence.TOTAL_DURATION_MS)
         assertTrue(DemoSequence.TOTAL_DURATION_MS <= DemoSequence.MAX_ALLOWED_DURATION_MS)
         assertEquals(200L, DemoSequence.TICK_INTERVAL_MS)
         assertEquals(10, DemoSequence.steps.size)
@@ -419,10 +419,10 @@ class BleMeshPacketTest {
         }
         assertEquals(DemoSequence.TOTAL_DURATION_MS, cursor)
         assertEquals(0f, DemoSequence.computeProgress(0L), 0.0001f)
-        assertEquals(0.5f, DemoSequence.computeProgress(60_000L), 0.0001f)
-        assertEquals(1f, DemoSequence.computeProgress(120_000L), 0.0001f)
+        assertEquals(0.5f, DemoSequence.computeProgress(45_000L), 0.0001f)
+        assertEquals(1f, DemoSequence.computeProgress(90_000L), 0.0001f)
         assertEquals("00:00", DemoSequence.formatClock(0L))
-        assertEquals("01:12", DemoSequence.formatClock(72_000L))
-        assertEquals("02:00", DemoSequence.formatClock(120_000L))
+        assertEquals("00:54", DemoSequence.formatClock(54_000L))
+        assertEquals("01:30", DemoSequence.formatClock(90_000L))
     }
 }

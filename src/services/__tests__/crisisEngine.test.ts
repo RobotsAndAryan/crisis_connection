@@ -506,9 +506,9 @@ describe('Crisis Connection: Honest Local AI Fallback Telemetry & Dynamic Rules'
 });
 
 describe('Crisis Connection: Synchronized Cross-Platform Play Demo Timeline', () => {
-  it('enforces exact 2:00 (120,000 ms) total duration <= 2:30 max with contiguous step boundaries', () => {
+  it('enforces exact 1:30 (90,000 ms) total duration <= 2:30 max with contiguous step boundaries', () => {
     expect(DEMO_MAX_ALLOWED_DURATION_MS).toBe(150_000);
-    expect(DEMO_TOTAL_DURATION_MS).toBe(120_000);
+    expect(DEMO_TOTAL_DURATION_MS).toBe(90_000);
     expect(DEMO_TOTAL_DURATION_MS).toBeLessThanOrEqual(DEMO_MAX_ALLOWED_DURATION_MS);
     expect(DEMO_TICK_INTERVAL_MS).toBe(200);
     expect(DEMO_SEQUENCE_STEPS).toHaveLength(10);
@@ -532,10 +532,10 @@ describe('Crisis Connection: Synchronized Cross-Platform Play Demo Timeline', ()
     expect(cursor).toBe(DEMO_TOTAL_DURATION_MS);
     expect(resolveDemoStepIndex(DEMO_TOTAL_DURATION_MS)).toBe(DEMO_SEQUENCE_STEPS.length - 1);
     expect(computeDemoProgress(0)).toBe(0);
-    expect(computeDemoProgress(60_000)).toBeCloseTo(0.5, 6);
-    expect(computeDemoProgress(120_000)).toBe(1);
+    expect(computeDemoProgress(45_000)).toBeCloseTo(0.5, 6);
+    expect(computeDemoProgress(90_000)).toBe(1);
     expect(formatDemoClock(0)).toBe('00:00');
-    expect(formatDemoClock(72_000)).toBe('01:12');
-    expect(formatDemoClock(120_000)).toBe('02:00');
+    expect(formatDemoClock(54_000)).toBe('00:54');
+    expect(formatDemoClock(90_000)).toBe('01:30');
   });
 });

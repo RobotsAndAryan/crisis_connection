@@ -1,7 +1,7 @@
 package com.crisisconnection.android
 
 /**
- * Canonical cross-platform synchronized 2:00 (120,000 ms) feature demo specification.
+ * Canonical cross-platform synchronized 1:30 (90,000 ms) feature demo specification.
  * Byte-for-byte identical step IDs, offsets, durations, effect beat delays, and total duration to:
  *   - shared/demo-sequence.json
  *   - src/data/demoSequence.ts (Web PWA + Chrome Extension)
@@ -40,15 +40,15 @@ data class DemoStepSpec(
 
 object DemoSequence {
     const val MAX_ALLOWED_DURATION_MS: Long = 150_000L // 2m 30s max
-    const val TOTAL_DURATION_MS: Long = 120_000L // 2m 00s exact
+    const val TOTAL_DURATION_MS: Long = 90_000L // 1m 30s exact
     const val TICK_INTERVAL_MS: Long = 200L
 
     val steps: List<DemoStepSpec> = listOf(
         DemoStepSpec(
             id = DemoStepId.RESET_BASELINE,
             offsetMs = 0L,
-            durationMs = 10_000L,
-            effectDelayMs = 4_000L,
+            durationMs = 8_000L,
+            effectDelayMs = 3_000L,
             actionTarget = "map_overview",
             effectTarget = "optimal_route",
             title = "Sector Meridian Overview",
@@ -58,9 +58,9 @@ object DemoSequence {
         ),
         DemoStepSpec(
             id = DemoStepId.LIVE_BED_UPDATE,
-            offsetMs = 10_000L,
-            durationMs = 12_000L,
-            effectDelayMs = 4_500L,
+            offsetMs = 8_000L,
+            durationMs = 9_000L,
+            effectDelayMs = 3_500L,
             actionTarget = "selected_camp_controls",
             effectTarget = "camps_list",
             title = "Live Bed Count & Sync",
@@ -70,9 +70,9 @@ object DemoSequence {
         ),
         DemoStepSpec(
             id = DemoStepId.FIELD_AI_SPECIFIC,
-            offsetMs = 22_000L,
-            durationMs = 14_000L,
-            effectDelayMs = 5_000L,
+            offsetMs = 17_000L,
+            durationMs = 10_000L,
+            effectDelayMs = 3_500L,
             actionTarget = "field_ai_input",
             effectTarget = "field_ai_response",
             title = "Field AI: Direct Fact Lookup",
@@ -82,9 +82,9 @@ object DemoSequence {
         ),
         DemoStepSpec(
             id = DemoStepId.OFFLINE_BLACKOUT,
-            offsetMs = 36_000L,
-            durationMs = 10_000L,
-            effectDelayMs = 4_000L,
+            offsetMs = 27_000L,
+            durationMs = 8_000L,
+            effectDelayMs = 3_000L,
             actionTarget = "offline_status",
             effectTarget = "offline_ai_engine",
             title = "Offline Blackout Mode",
@@ -94,9 +94,9 @@ object DemoSequence {
         ),
         DemoStepSpec(
             id = DemoStepId.OFFLINE_AI_SUPERLATIVE,
-            offsetMs = 46_000L,
-            durationMs = 14_000L,
-            effectDelayMs = 5_000L,
+            offsetMs = 35_000L,
+            durationMs = 10_000L,
+            effectDelayMs = 3_500L,
             actionTarget = "field_ai_input",
             effectTarget = "field_ai_response",
             title = "Offline Field AI Reasoning",
@@ -106,9 +106,9 @@ object DemoSequence {
         ),
         DemoStepSpec(
             id = DemoStepId.MESH_CHAT_SEND,
-            offsetMs = 60_000L,
-            durationMs = 12_000L,
-            effectDelayMs = 4_500L,
+            offsetMs = 45_000L,
+            durationMs = 9_000L,
+            effectDelayMs = 3_500L,
             actionTarget = "mesh_composer",
             effectTarget = "mesh_chat_feed",
             title = "Offline Nearby Mesh Chat",
@@ -118,9 +118,9 @@ object DemoSequence {
         ),
         DemoStepSpec(
             id = DemoStepId.CAMP_DESTROYED_REROUTE,
-            offsetMs = 72_000L,
-            durationMs = 14_000L,
-            effectDelayMs = 5_000L,
+            offsetMs = 54_000L,
+            durationMs = 10_000L,
+            effectDelayMs = 3_500L,
             actionTarget = "camp_destroy_control",
             effectTarget = "optimal_route",
             title = "Camp Destroyed & Auto-Reroute",
@@ -130,9 +130,9 @@ object DemoSequence {
         ),
         DemoStepSpec(
             id = DemoStepId.PROTOCOLS_CPR,
-            offsetMs = 86_000L,
-            durationMs = 10_000L,
-            effectDelayMs = 4_000L,
+            offsetMs = 64_000L,
+            durationMs = 8_000L,
+            effectDelayMs = 3_000L,
             actionTarget = "protocol_cpr",
             effectTarget = "protocol_cpr_warnings",
             title = "Offline Medical Protocols",
@@ -142,9 +142,9 @@ object DemoSequence {
         ),
         DemoStepSpec(
             id = DemoStepId.ONLINE_BROADCAST_COMMAND,
-            offsetMs = 96_000L,
-            durationMs = 14_000L,
-            effectDelayMs = 5_000L,
+            offsetMs = 72_000L,
+            durationMs = 10_000L,
+            effectDelayMs = 3_500L,
             actionTarget = "broadcast_dispatch",
             effectTarget = "broadcast_history",
             title = "Reconnect & Base Camp Broadcast",
@@ -154,9 +154,9 @@ object DemoSequence {
         ),
         DemoStepSpec(
             id = DemoStepId.MESH_CLEANUP_COMPLETE,
-            offsetMs = 110_000L,
-            durationMs = 10_000L,
-            effectDelayMs = 4_500L,
+            offsetMs = 82_000L,
+            durationMs = 8_000L,
+            effectDelayMs = 3_500L,
             actionTarget = "mesh_cleanup_controls",
             effectTarget = "map_overview",
             title = "Mesh Cleanup & Demo Complete",

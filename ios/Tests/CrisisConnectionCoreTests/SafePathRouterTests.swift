@@ -799,9 +799,9 @@ final class SafePathRouterTests: XCTestCase {
         XCTAssertEqual(received.count, 1)
     }
 
-    func testPlayDemoSequenceMatchesCanonicalTwoMinuteTimelineAndExactStepRates() {
+    func testPlayDemoSequenceMatchesCanonicalNinetySecondTimelineAndExactStepRates() {
         XCTAssertEqual(DemoSequence.maxAllowedDurationMs, 150_000)
-        XCTAssertEqual(DemoSequence.totalDurationMs, 120_000)
+        XCTAssertEqual(DemoSequence.totalDurationMs, 90_000)
         XCTAssertLessThanOrEqual(DemoSequence.totalDurationMs, DemoSequence.maxAllowedDurationMs)
         XCTAssertEqual(DemoSequence.tickIntervalMs, 200)
         XCTAssertEqual(DemoSequence.steps.count, 10)
@@ -837,10 +837,10 @@ final class SafePathRouterTests: XCTestCase {
         }
         XCTAssertEqual(cursor, DemoSequence.totalDurationMs)
         XCTAssertEqual(DemoSequence.computeProgress(elapsedMs: 0), 0.0, accuracy: 0.0001)
-        XCTAssertEqual(DemoSequence.computeProgress(elapsedMs: 60_000), 0.5, accuracy: 0.0001)
-        XCTAssertEqual(DemoSequence.computeProgress(elapsedMs: 120_000), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(DemoSequence.computeProgress(elapsedMs: 45_000), 0.5, accuracy: 0.0001)
+        XCTAssertEqual(DemoSequence.computeProgress(elapsedMs: 90_000), 1.0, accuracy: 0.0001)
         XCTAssertEqual(DemoSequence.formatClock(0), "00:00")
-        XCTAssertEqual(DemoSequence.formatClock(72_000), "01:12")
-        XCTAssertEqual(DemoSequence.formatClock(120_000), "02:00")
+        XCTAssertEqual(DemoSequence.formatClock(54_000), "00:54")
+        XCTAssertEqual(DemoSequence.formatClock(90_000), "01:30")
     }
 }

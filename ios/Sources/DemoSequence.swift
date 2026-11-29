@@ -1,6 +1,6 @@
 import Foundation
 
-/// Canonical cross-platform synchronized 2:00 (120,000 ms) feature demo specification.
+/// Canonical cross-platform synchronized 1:30 (90,000 ms) feature demo specification.
 /// Byte-for-byte identical step IDs, offsets, durations, effect beat delays, and total duration to:
 ///   - shared/demo-sequence.json
 ///   - src/data/demoSequence.ts (Web PWA + Chrome Extension)
@@ -62,15 +62,15 @@ public struct DemoStepSpec: Identifiable, Equatable, Hashable, Sendable {
 
 public enum DemoSequence {
     public static let maxAllowedDurationMs: Int = 150_000 // 2m 30s max
-    public static let totalDurationMs: Int = 120_000 // 2m 00s exact
+    public static let totalDurationMs: Int = 90_000 // 1m 30s exact
     public static let tickIntervalMs: Int = 200
 
     public static let steps: [DemoStepSpec] = [
         DemoStepSpec(
             id: .resetBaseline,
             offsetMs: 0,
-            durationMs: 10_000,
-            effectDelayMs: 4_000,
+            durationMs: 8_000,
+            effectDelayMs: 3_000,
             actionTarget: "map_overview",
             effectTarget: "optimal_route",
             title: "Sector Meridian Overview",
@@ -80,9 +80,9 @@ public enum DemoSequence {
         ),
         DemoStepSpec(
             id: .liveBedUpdate,
-            offsetMs: 10_000,
-            durationMs: 12_000,
-            effectDelayMs: 4_500,
+            offsetMs: 8_000,
+            durationMs: 9_000,
+            effectDelayMs: 3_500,
             actionTarget: "selected_camp_controls",
             effectTarget: "camps_list",
             title: "Live Bed Count & Sync",
@@ -92,9 +92,9 @@ public enum DemoSequence {
         ),
         DemoStepSpec(
             id: .fieldAiSpecific,
-            offsetMs: 22_000,
-            durationMs: 14_000,
-            effectDelayMs: 5_000,
+            offsetMs: 17_000,
+            durationMs: 10_000,
+            effectDelayMs: 3_500,
             actionTarget: "field_ai_input",
             effectTarget: "field_ai_response",
             title: "Field AI: Direct Fact Lookup",
@@ -104,9 +104,9 @@ public enum DemoSequence {
         ),
         DemoStepSpec(
             id: .offlineBlackout,
-            offsetMs: 36_000,
-            durationMs: 10_000,
-            effectDelayMs: 4_000,
+            offsetMs: 27_000,
+            durationMs: 8_000,
+            effectDelayMs: 3_000,
             actionTarget: "offline_status",
             effectTarget: "offline_ai_engine",
             title: "Offline Blackout Mode",
@@ -116,9 +116,9 @@ public enum DemoSequence {
         ),
         DemoStepSpec(
             id: .offlineAiSuperlative,
-            offsetMs: 46_000,
-            durationMs: 14_000,
-            effectDelayMs: 5_000,
+            offsetMs: 35_000,
+            durationMs: 10_000,
+            effectDelayMs: 3_500,
             actionTarget: "field_ai_input",
             effectTarget: "field_ai_response",
             title: "Offline Field AI Reasoning",
@@ -128,9 +128,9 @@ public enum DemoSequence {
         ),
         DemoStepSpec(
             id: .meshChatSend,
-            offsetMs: 60_000,
-            durationMs: 12_000,
-            effectDelayMs: 4_500,
+            offsetMs: 45_000,
+            durationMs: 9_000,
+            effectDelayMs: 3_500,
             actionTarget: "mesh_composer",
             effectTarget: "mesh_chat_feed",
             title: "Offline Nearby Mesh Chat",
@@ -140,9 +140,9 @@ public enum DemoSequence {
         ),
         DemoStepSpec(
             id: .campDestroyedReroute,
-            offsetMs: 72_000,
-            durationMs: 14_000,
-            effectDelayMs: 5_000,
+            offsetMs: 54_000,
+            durationMs: 10_000,
+            effectDelayMs: 3_500,
             actionTarget: "camp_destroy_control",
             effectTarget: "optimal_route",
             title: "Camp Destroyed & Auto-Reroute",
@@ -152,9 +152,9 @@ public enum DemoSequence {
         ),
         DemoStepSpec(
             id: .protocolsCpr,
-            offsetMs: 86_000,
-            durationMs: 10_000,
-            effectDelayMs: 4_000,
+            offsetMs: 64_000,
+            durationMs: 8_000,
+            effectDelayMs: 3_000,
             actionTarget: "protocol_cpr",
             effectTarget: "protocol_cpr_warnings",
             title: "Offline Medical Protocols",
@@ -164,9 +164,9 @@ public enum DemoSequence {
         ),
         DemoStepSpec(
             id: .onlineBroadcastCommand,
-            offsetMs: 96_000,
-            durationMs: 14_000,
-            effectDelayMs: 5_000,
+            offsetMs: 72_000,
+            durationMs: 10_000,
+            effectDelayMs: 3_500,
             actionTarget: "broadcast_dispatch",
             effectTarget: "broadcast_history",
             title: "Reconnect & Base Camp Broadcast",
@@ -176,9 +176,9 @@ public enum DemoSequence {
         ),
         DemoStepSpec(
             id: .meshCleanupComplete,
-            offsetMs: 110_000,
-            durationMs: 10_000,
-            effectDelayMs: 4_500,
+            offsetMs: 82_000,
+            durationMs: 8_000,
+            effectDelayMs: 3_500,
             actionTarget: "mesh_cleanup_controls",
             effectTarget: "map_overview",
             title: "Mesh Cleanup & Demo Complete",
