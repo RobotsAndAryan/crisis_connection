@@ -491,24 +491,31 @@ class HybridAiRepository(context: Context? = null) {
                 detail = "On-device ${gemmaState.modelName} (LiteRT-LM) ready offline",
                 canDownloadLocalGemma = false
             )
+            localGemmaEngine != null && !localGemmaEngine.isRuntimeSupported() -> AiEngineStatus(
+                onDeviceStatusLabel = "Emulator offline engine",
+                onDeviceReady = false,
+                cloudModelLabel = cloudLabel,
+                detail = "Android Emulator uses Cloud Gemini when Online and smart local rules when Offline (LiteRT-LM SIMD requires a physical Android device)",
+                canDownloadLocalGemma = false
+            )
             aiCoreStatus != null -> aiCoreStatus
             gemmaState is LocalGemmaState.Error -> AiEngineStatus(
                 onDeviceStatusLabel = "Local AI unavailable",
                 onDeviceReady = false,
                 cloudModelLabel = cloudLabel,
                 detail = "$lastNanoDiagnostic · Gemma 4 error: ${gemmaState.message}",
-                canDownloadLocalGemma = localGemmaEngine != null
+                canDownloadLocalGemma = localGemmaEngine != null && localGemmaEngine.isRuntimeSupported()
             )
             else -> AiEngineStatus(
                 onDeviceStatusLabel = "AICore unavailable",
                 onDeviceReady = false,
                 cloudModelLabel = cloudLabel,
-                detail = if (localGemmaEngine != null) {
+                detail = if (localGemmaEngine != null && localGemmaEngine.isRuntimeSupported()) {
                     "AICore unsupported on this phone · Download Gemma 4 for offline AI or stay Online for Cloud Gemini"
                 } else {
                     "$lastNanoDiagnostic; offline queries use rules fallback"
                 },
-                canDownloadLocalGemma = localGemmaEngine != null
+                canDownloadLocalGemma = localGemmaEngine != null && localGemmaEngine.isRuntimeSupported()
             )
         }
 
@@ -837,9 +844,9 @@ class HybridAiRepository(context: Context? = null) {
             }
         }
 
-        // Tier 1B: Universal On-device Gemma 4 via Google AI Edge LiteRT-LM (works on all Android phones)
+        // Tier 1B: Universal On-device Gemma 4 via Google AI Edge LiteRT-LM (physical Android devices)
         val gemmaEngine = localGemmaEngine
-        if (gemmaEngine != null && gemmaEngine.isModelDownloaded()) {
+        if (gemmaEngine != null && gemmaEngine.isRuntimeSupported() && gemmaEngine.isModelDownloaded()) {
             val gemmaAttempt = runCatching {
                 val (replyText, engineLabel) = gemmaEngine.generate(
                     systemInstruction = systemInstructions,

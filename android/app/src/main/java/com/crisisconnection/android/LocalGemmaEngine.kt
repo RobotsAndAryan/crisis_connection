@@ -99,9 +99,15 @@ class LocalGemmaEngine(private val context: Context) {
         return null
     }
 
-    fun isModelDownloaded(): Boolean = findInstalledModelFile() != null
+    fun isRuntimeSupported(): Boolean = !BleMeshManager.isAndroidEmulator()
+
+    fun isModelDownloaded(): Boolean = isRuntimeSupported() && findInstalledModelFile() != null
 
     fun refreshModelPresence(): LocalGemmaState {
+        if (!isRuntimeSupported()) {
+            _state.value = LocalGemmaState.NotDownloaded
+            return _state.value
+        }
         if (_state.value is LocalGemmaState.Downloading) return _state.value
         val existing = findInstalledModelFile()
         val next = if (existing != null) {
@@ -266,6 +272,9 @@ class LocalGemmaEngine(private val context: Context) {
      */
     suspend fun generate(systemInstruction: String, prompt: String): Pair<String, String> =
         withContext(Dispatchers.IO) {
+            if (!isRuntimeSupported()) {
+                throw IllegalStateException("Android Emulator virtual CPU does not support LiteRT-LM SIMD instructions")
+            }
             inferenceMutex.withLock {
                 val file = findInstalledModelFile()
                     ?: throw IllegalStateException("Local Gemma 4 model not downloaded yet")
