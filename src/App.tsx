@@ -1568,6 +1568,7 @@ export function App() {
     return (
       <>
         <ExtensionPanelView
+          deviceCallsign={deviceCallsign}
           operatingMode={operatingMode}
           onToggleMode={(mode) => {
             setOperatingMode(mode);
@@ -1590,8 +1591,12 @@ export function App() {
           protocols={INITIAL_PROTOCOLS}
           messages={messages}
           alerts={alerts}
+          meshMessages={meshMessages}
           onDismissAlert={dismissAlert}
           onSendMessage={handleSendFieldMessage}
+          onSendMeshMessage={handleSendNearbyMeshMessage}
+          onClearMeshMessages={handleClearMeshMessages}
+          onSendBaseCampBroadcast={handleSendBaseCampBroadcast}
           onSubmitFieldReport={handleSubmitFieldReport}
           onMarkCampDestroyed={handleMarkCampDestroyed}
           onOpenSetup={() => setDiagnosticsOpen(true)}
@@ -1726,11 +1731,13 @@ export function App() {
             adaptiveCycle={adaptiveCycle}
             secondsToNextCycle={secondsToNextCycle}
             operatingMode={operatingMode}
+            firebaseConfigured={firebaseState.configured}
             camps={camps}
             onTriggerManualGossip={() => triggerMeshGossip(true)}
             onSimulateIncomingPeerReport={handleSimulateIncomingPeerReport}
             onSendMeshMessage={handleSendNearbyMeshMessage}
             onClearMeshMessages={handleClearMeshMessages}
+            onSendBaseCampBroadcast={handleSendBaseCampBroadcast}
             onOpenBaseCampBroadcast={() => setActiveTab('cloud')}
             bleSupported={bleState.supported}
             bleConnecting={bleState.connecting}

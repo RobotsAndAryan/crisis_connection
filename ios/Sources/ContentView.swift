@@ -1306,13 +1306,23 @@ public struct ContentView: View {
                         Text(meshMessages.isEmpty ? "Nearby mesh chat" : "Nearby mesh chat (\(meshMessages.count))")
                         Spacer()
                         if !meshMessages.isEmpty {
-                            Button("Clear chat") {
+                            Button(role: .destructive) {
                                 meshMessages.removeAll()
+                            } label: {
+                                Label("Clear chat", systemImage: "trash")
+                                    .font(.caption.weight(.semibold))
+                                    .textCase(nil)
+                                    .foregroundStyle(CrisisPalette.hazard(colorScheme))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(CrisisPalette.hazard(colorScheme).opacity(0.14))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8)
+                                            .stroke(CrisisPalette.hazard(colorScheme).opacity(0.45), lineWidth: 1)
+                                    )
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
                             }
-                            .font(.caption2.weight(.medium))
-                            .textCase(nil)
                             .buttonStyle(.plain)
-                            .foregroundStyle(.secondary)
                         }
                     }
                 }

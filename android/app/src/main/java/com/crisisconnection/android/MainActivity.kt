@@ -2264,21 +2264,26 @@ private fun MeshCommsScreen(
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 if (messages.isNotEmpty()) {
-                    TextButton(
+                    OutlinedButton(
                         onClick = onClearMessages,
+                        border = BorderStroke(1.dp, semantic.hazard.copy(alpha = 0.55f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = semantic.hazard.copy(alpha = 0.12f),
+                            contentColor = semantic.hazard
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         modifier = Modifier.heightIn(min = 36.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.DeleteSweep,
                             contentDescription = null,
-                            tint = semantic.mutedInk,
                             modifier = Modifier.size(16.dp)
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = "Clear chat",
                             style = MaterialTheme.typography.labelMedium,
-                            color = semantic.mutedInk
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
                 }

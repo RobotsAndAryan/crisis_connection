@@ -18,8 +18,8 @@ android {
         applicationId = "com.crisisconnection.android"
         minSdk = 26 // Required by firebase-ai-ondevice (Gemini Nano 4 via AICore)
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.0.6"
+        versionCode = 8
+        versionName = "1.0.7"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

@@ -34,11 +34,17 @@ interface LocalMeshViewProps {
   adaptiveCycle: AdaptiveCycleResult;
   secondsToNextCycle: number;
   operatingMode: OperatingMode;
+  firebaseConfigured: boolean;
   camps: AidCamp[];
   onTriggerManualGossip: () => void;
   onSimulateIncomingPeerReport: () => void;
   onSendMeshMessage: (text: string, severity: 'INFO' | 'CRITICAL') => void;
   onClearMeshMessages: () => void;
+  onSendBaseCampBroadcast: (params: {
+    title: string;
+    message: string;
+    severity: 'INFO' | 'WARNING' | 'CRITICAL';
+  }) => Promise<void>;
   onOpenBaseCampBroadcast: () => void;
   bleSupported: boolean;
   bleConnecting: boolean;
@@ -67,11 +73,13 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
   adaptiveCycle,
   secondsToNextCycle,
   operatingMode,
+  firebaseConfigured,
   camps,
   onTriggerManualGossip,
   onSimulateIncomingPeerReport,
   onSendMeshMessage,
   onClearMeshMessages,
+  onSendBaseCampBroadcast,
   onOpenBaseCampBroadcast,
   bleSupported,
   bleConnecting,
@@ -83,6 +91,11 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
   const [draft, setDraft] = useState('');
   const [urgent, setUrgent] = useState(false);
   const [broadcastsMinimized, setBroadcastsMinimized] = useState(false);
+  const [bcTitle, setBcTitle] = useState('Base Camp Announcement');
+  const [bcBody, setBcBody] = useState('');
+  const [bcSeverity, setBcSeverity] = useState<'INFO' | 'WARNING' | 'CRITICAL'>('WARNING');
+  const [bcSending, setBcSending] = useState(false);
+  const [bcError, setBcError] = useState<string | null>(null);
   const regime = regimeMeta[adaptiveCycle.regime];
 
   const handleSend = (text: string) => {
@@ -472,38 +485,122 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
                 ? `${alerts[0].title}: ${alerts[0].message}`
                 : 'Minimized · No active Base Camp broadcasts'}
             </p>
-          ) : alerts.length === 0 ? (
-            <p className="mt-2 text-xs text-ink-muted">No active Base Camp broadcasts.</p>
           ) : (
-            <div className="mt-2.5 max-h-[200px] space-y-2 overflow-y-auto">
-              {alerts.slice(0, 5).map((al) => (
-                <div
-                  key={al.id}
-                  className={`rounded-lg border bg-recessed p-2.5 text-xs ${
-                    al.severity === 'CRITICAL' ? 'border-hazard/40' : 'border-hairline'
-                  }`}
+            <>
+              {operatingMode === 'BASE_CAMP_ONLINE' && (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    const cleaned = bcBody.trim().slice(0, 180);
+                    if (!cleaned || bcSending) return;
+                    setBcError(null);
+                    setBcSending(true);
+                    try {
+                      await onSendBaseCampBroadcast({
+                        title: bcTitle.trim() || 'Base Camp Announcement',
+                        message: cleaned,
+                        severity: bcSeverity,
+                      });
+                      setBcBody('');
+                    } catch (err) {
+                      setBcError(
+                        err instanceof Error ? err.message : 'Unable to send broadcast.'
+                      );
+                    } finally {
+                      setBcSending(false);
+                    }
+                  }}
+                  className="mt-2.5 space-y-2 rounded-lg border border-hairline bg-recessed p-2.5"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span
-                      className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
-                        al.severity === 'CRITICAL'
-                          ? 'bg-hazard/15 text-hazard'
-                          : al.severity === 'WARNING'
-                            ? 'bg-caution/15 text-caution'
-                            : 'bg-accent/15 text-accent'
-                      }`}
-                    >
-                      {al.severity}
-                    </span>
-                    <span className="font-mono text-[10px] text-ink-muted">
-                      {new Date(al.timestamp).toLocaleTimeString()}
+                    <div className="flex items-center gap-1.5">
+                      {(['INFO', 'WARNING', 'CRITICAL'] as const).map((sev) => (
+                        <button
+                          key={sev}
+                          type="button"
+                          onClick={() => setBcSeverity(sev)}
+                          className={`rounded border px-2 py-0.5 font-mono text-[10px] font-medium ${
+                            bcSeverity === sev
+                              ? sev === 'CRITICAL'
+                                ? 'border-hazard/60 bg-hazard-dim/80 text-hazard'
+                                : sev === 'WARNING'
+                                  ? 'border-caution/60 bg-caution-dim/80 text-caution'
+                                  : 'border-accent/60 bg-accent/15 text-accent'
+                              : 'border-hairline bg-surface text-ink-secondary'
+                          }`}
+                        >
+                          {sev}
+                        </button>
+                      ))}
+                    </div>
+                    <span className={`font-mono text-[10px] ${firebaseConfigured ? 'text-safe' : 'text-caution'}`}>
+                      {firebaseConfigured ? 'Internet live' : 'Cloud not configured'}
                     </span>
                   </div>
-                  <div className="mt-1 font-medium text-ink-primary">{al.title}</div>
-                  <p className="mt-0.5 leading-relaxed text-ink-secondary">{al.message}</p>
+                  {bcError && (
+                    <p className="text-[11px] text-hazard">{bcError}</p>
+                  )}
+                  <input
+                    type="text"
+                    value={bcTitle}
+                    onChange={(e) => setBcTitle(e.target.value.slice(0, 48))}
+                    placeholder="Custom announcement title"
+                    className="h-8 w-full rounded-md border border-control bg-surface px-2.5 text-xs text-ink-primary placeholder:text-ink-muted focus:border-accent focus:outline-none"
+                  />
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={bcBody}
+                      onChange={(e) => setBcBody(e.target.value.slice(0, 180))}
+                      placeholder="Send custom broadcast to all internet-connected devices..."
+                      className="h-8 min-w-0 flex-1 rounded-md border border-control bg-surface px-2.5 text-xs text-ink-primary placeholder:text-ink-muted focus:border-accent focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={bcSending || !bcBody.trim()}
+                      className="btn-primary flex h-8 shrink-0 items-center gap-1.5 rounded-md px-3 text-xs font-medium disabled:opacity-50"
+                    >
+                      <SendIcon size={12} />
+                      <span>{bcSending ? 'Sending...' : 'Broadcast'}</span>
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {alerts.length === 0 ? (
+                <p className="mt-2 text-xs text-ink-muted">No active Base Camp broadcasts.</p>
+              ) : (
+                <div className="mt-2.5 max-h-[200px] space-y-2 overflow-y-auto">
+                  {alerts.slice(0, 5).map((al) => (
+                    <div
+                      key={al.id}
+                      className={`rounded-lg border bg-recessed p-2.5 text-xs ${
+                        al.severity === 'CRITICAL' ? 'border-hazard/40' : 'border-hairline'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                            al.severity === 'CRITICAL'
+                              ? 'bg-hazard/15 text-hazard'
+                              : al.severity === 'WARNING'
+                                ? 'bg-caution/15 text-caution'
+                                : 'bg-accent/15 text-accent'
+                          }`}
+                        >
+                          {al.severity}
+                        </span>
+                        <span className="font-mono text-[10px] text-ink-muted">
+                          {new Date(al.timestamp).toLocaleTimeString()}
+                        </span>
+                      </div>
+                      <div className="mt-1 font-medium text-ink-primary">{al.title}</div>
+                      <p className="mt-0.5 leading-relaxed text-ink-secondary">{al.message}</p>
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
+              )}
+            </>
           )}
         </section>
 
@@ -521,7 +618,7 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
                 <button
                   type="button"
                   onClick={onClearMeshMessages}
-                  className="rounded-md border border-hairline bg-recessed px-2 py-0.5 text-[11px] text-ink-secondary hover:border-control hover:text-ink-primary"
+                  className="rounded-md border border-hazard/55 bg-hazard/15 px-2.5 py-1 text-[11px] font-semibold text-hazard hover:bg-hazard/25"
                 >
                   Clear chat
                 </button>

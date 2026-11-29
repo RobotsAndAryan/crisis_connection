@@ -9,8 +9,10 @@ import {
   DownloadIcon,
   ExternalLinkIcon,
   ImageIcon,
+  MessageSquareIcon,
   MicIcon,
   MicOffIcon,
+  RadioIcon,
   RotateCcwIcon,
   SendIcon,
   SettingsIcon,
@@ -27,16 +29,18 @@ import {
   FieldReport,
   HazardZone,
   InferenceSourceLabel,
+  MeshChatMessage,
   OperatingMode,
 } from '../types/crisis';
-import { BleConnectedPeer } from '../services/bleMeshClient';
+import { BLE_MESH_MAX_TEXT_CHARS, BleConnectedPeer } from '../services/bleMeshClient';
 import { findBestCampRoutes } from '../services/pathfinding';
 import { TACTICAL_MAP_EDGES, TACTICAL_MAP_NODES } from '../data/seedData';
 import { FormattedText } from './FormattedText';
 
-type ExtensionTab = 'field' | 'camps';
+type ExtensionTab = 'field' | 'camps' | 'mesh';
 
 interface ExtensionPanelViewProps {
+  deviceCallsign: string;
   operatingMode: OperatingMode;
   onToggleMode: (mode: OperatingMode) => void;
   onDownloadFieldPack: () => void;
@@ -52,11 +56,19 @@ interface ExtensionPanelViewProps {
   protocols: EmergencyProtocol[];
   messages: ChatMessage[];
   alerts: EmergencyAlert[];
+  meshMessages: MeshChatMessage[];
   onDismissAlert: (id: string) => void;
   onSendMessage: (params: {
     query: string;
     imageDataUrl?: string;
     voiceUsed?: boolean;
+  }) => Promise<void>;
+  onSendMeshMessage: (text: string, severity: 'INFO' | 'CRITICAL') => void;
+  onClearMeshMessages: () => void;
+  onSendBaseCampBroadcast: (params: {
+    title: string;
+    message: string;
+    severity: 'INFO' | 'WARNING' | 'CRITICAL';
   }) => Promise<void>;
   onSubmitFieldReport: (report: Omit<FieldReport, 'id' | 'timestamp' | 'syncedToCloud'>) => void;
   onMarkCampDestroyed: (campId: string) => void;
@@ -129,6 +141,7 @@ function cleanSourceLabel(source?: InferenceSourceLabel): { label: string; dot: 
 }
 
 export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
+  deviceCallsign,
   operatingMode,
   onToggleMode,
   onDownloadFieldPack,
@@ -144,8 +157,12 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
   protocols,
   messages,
   alerts,
+  meshMessages,
   onDismissAlert,
   onSendMessage,
+  onSendMeshMessage,
+  onClearMeshMessages,
+  onSendBaseCampBroadcast,
   onSubmitFieldReport,
   onMarkCampDestroyed,
   onOpenSetup,
@@ -158,6 +175,14 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
   onDisconnectBlePeer,
 }) => {
   const [tab, setTab] = useState<ExtensionTab>('field');
+  const [broadcastTitle, setBroadcastTitle] = useState('Base Camp Announcement');
+  const [broadcastBody, setBroadcastBody] = useState('');
+  const [broadcastSeverity, setBroadcastSeverity] = useState<'INFO' | 'WARNING' | 'CRITICAL'>('WARNING');
+  const [broadcasting, setBroadcasting] = useState(false);
+  const [broadcastError, setBroadcastError] = useState<string | null>(null);
+  const [broadcastsMinimized, setBroadcastsMinimized] = useState(false);
+  const [meshDraft, setMeshDraft] = useState('');
+  const [meshUrgent, setMeshUrgent] = useState(false);
   const [input, setInput] = useState('');
   const [attachedImage, setAttachedImage] = useState<string | null>(null);
   const [voiceUsed, setVoiceUsed] = useState(false);
@@ -538,19 +563,20 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
           </div>
         </div>
 
-        {/* Focused 2-Tab Navigation */}
+        {/* Focused 3-Tab Navigation */}
         <nav
           aria-label="Extension workspace"
           role="tablist"
-          className="grid grid-cols-2 border-t border-hairline px-3 py-1.5"
+          className="grid grid-cols-3 border-t border-hairline px-3 py-1.5"
         >
           {(
             [
-              { id: 'field', label: 'Field AI & Protocols' },
+              { id: 'field', label: 'Field AI' },
               {
                 id: 'camps',
                 label: `Camps (${camps.filter((c) => c.status !== 'DESTROYED').length}/${camps.length})`,
               },
+              { id: 'mesh', label: 'Mesh & Broadcast' },
             ] as Array<{ id: ExtensionTab; label: string }>
           ).map((item) => {
             const active = tab === item.id;
@@ -1266,6 +1292,252 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
                     </div>
                   );
                 })}
+              </div>
+            </section>
+          </>
+        )}
+
+        {tab === 'mesh' && (
+          <>
+            {/* Base Camp Custom Broadcast Dispatch */}
+            <section className="rounded-xl border border-hairline bg-surface p-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <RadioIcon size={14} className="text-accent" />
+                  <h2 className="text-xs font-semibold text-ink-primary">
+                    Custom Base Camp Broadcast
+                  </h2>
+                </div>
+                <span className={`font-mono text-[10px] ${isOffline ? 'text-caution' : 'text-safe'}`}>
+                  {isOffline ? 'Online required' : firebaseConfigured ? 'Cloud live' : 'Setup Firebase'}
+                </span>
+              </div>
+              <p className="mt-1 text-[11px] text-ink-muted">
+                Sends live over the internet to all Online Android, iOS &amp; Web devices (and relays
+                over BLE to nearby Offline phones).
+              </p>
+
+              {broadcastError && (
+                <div className="mt-2 rounded-md border border-hazard/40 bg-hazard-dim/60 px-2.5 py-1.5 text-[11px] text-hazard">
+                  {broadcastError}
+                </div>
+              )}
+
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const cleaned = broadcastBody.trim().slice(0, 180);
+                  if (!cleaned || isOffline || broadcasting) return;
+                  setBroadcastError(null);
+                  setBroadcasting(true);
+                  try {
+                    await onSendBaseCampBroadcast({
+                      title: broadcastTitle.trim() || 'Base Camp Announcement',
+                      message: cleaned,
+                      severity: broadcastSeverity,
+                    });
+                    setBroadcastBody('');
+                  } catch (err) {
+                    setBroadcastError(
+                      err instanceof Error ? err.message : 'Unable to send broadcast.'
+                    );
+                  } finally {
+                    setBroadcasting(false);
+                  }
+                }}
+                className="mt-2 space-y-2"
+              >
+                <div className="flex items-center gap-1.5">
+                  {(['INFO', 'WARNING', 'CRITICAL'] as const).map((sev) => (
+                    <button
+                      key={sev}
+                      type="button"
+                      disabled={isOffline}
+                      onClick={() => setBroadcastSeverity(sev)}
+                      className={`rounded border px-2 py-0.5 font-mono text-[10px] font-medium disabled:opacity-45 ${
+                        broadcastSeverity === sev
+                          ? sev === 'CRITICAL'
+                            ? 'border-hazard/60 bg-hazard-dim/80 text-hazard'
+                            : sev === 'WARNING'
+                              ? 'border-caution/60 bg-caution-dim/80 text-caution'
+                              : 'border-accent/60 bg-accent/15 text-accent'
+                          : 'border-hairline bg-recessed text-ink-secondary'
+                      }`}
+                    >
+                      {sev}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  type="text"
+                  value={broadcastTitle}
+                  onChange={(e) => setBroadcastTitle(e.target.value.slice(0, 48))}
+                  disabled={isOffline}
+                  placeholder="Announcement title"
+                  className="h-8 w-full rounded-md border border-control bg-recessed px-2.5 text-xs text-ink-primary placeholder:text-ink-muted focus:border-accent focus:outline-none disabled:opacity-50"
+                />
+                <textarea
+                  rows={2}
+                  value={broadcastBody}
+                  onChange={(e) => setBroadcastBody(e.target.value.slice(0, 180))}
+                  disabled={isOffline}
+                  placeholder="Type custom broadcast announcement..."
+                  className="w-full rounded-md border border-control bg-recessed px-2.5 py-1.5 text-xs text-ink-primary placeholder:text-ink-muted focus:border-accent focus:outline-none disabled:opacity-50"
+                />
+                <div className="flex items-center justify-between gap-2">
+                  <span className="tabular font-mono text-[10px] text-ink-muted">
+                    {broadcastBody.length}/180
+                  </span>
+                  <button
+                    type="submit"
+                    disabled={isOffline || broadcasting || !broadcastBody.trim()}
+                    className="btn-primary flex h-8 items-center gap-1.5 rounded-md px-3 text-xs font-medium disabled:opacity-50"
+                  >
+                    <SendIcon size={12} />
+                    <span>{broadcasting ? 'Sending...' : 'Send broadcast'}</span>
+                  </button>
+                </div>
+              </form>
+            </section>
+
+            {/* Collapsible Broadcast History */}
+            <section className="rounded-xl border border-hairline bg-surface p-3">
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setBroadcastsMinimized((v) => !v)}
+                  className="flex items-center gap-1.5 text-left text-xs font-semibold text-ink-primary"
+                >
+                  <span>Broadcast history ({alerts.length})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBroadcastsMinimized((v) => !v)}
+                  className="inline-flex items-center gap-1 rounded border border-hairline bg-recessed px-2 py-0.5 text-[10px] text-ink-secondary"
+                >
+                  <span>{broadcastsMinimized ? 'Expand' : 'Minimize'}</span>
+                  {broadcastsMinimized ? <ChevronDownIcon size={11} /> : <ChevronUpIcon size={11} />}
+                </button>
+              </div>
+              {broadcastsMinimized ? (
+                <p className="mt-1.5 truncate text-[11px] text-ink-muted">
+                  {alerts[0] ? `${alerts[0].title}: ${alerts[0].message}` : 'Minimized'}
+                </p>
+              ) : alerts.length === 0 ? (
+                <p className="mt-1.5 text-[11px] text-ink-muted">No active broadcasts.</p>
+              ) : (
+                <div className="mt-2 space-y-1.5">
+                  {alerts.slice(0, 4).map((al) => (
+                    <div
+                      key={al.id}
+                      className="rounded-lg border border-hairline bg-recessed p-2 text-[11px]"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className={`font-mono text-[10px] font-semibold ${
+                            al.severity === 'CRITICAL'
+                              ? 'text-hazard'
+                              : al.severity === 'WARNING'
+                                ? 'text-caution'
+                                : 'text-accent'
+                          }`}
+                        >
+                          {al.severity}
+                        </span>
+                        <span className="font-mono text-[10px] text-ink-muted">
+                          {new Date(al.timestamp).toLocaleTimeString()}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 font-medium text-ink-primary">{al.title}</div>
+                      <div className="text-ink-secondary">{al.message}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* Nearby Mesh Chat */}
+            <section className="rounded-xl border border-hairline bg-surface p-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <MessageSquareIcon size={14} className="text-accent" />
+                  <h2 className="text-xs font-semibold text-ink-primary">Nearby mesh chat</h2>
+                </div>
+                {meshMessages.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={onClearMeshMessages}
+                    className="rounded border border-hazard/50 bg-hazard/15 px-2 py-0.5 text-[10px] font-semibold text-hazard hover:bg-hazard/25"
+                  >
+                    Clear chat
+                  </button>
+                )}
+              </div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const cleaned = meshDraft.trim().slice(0, BLE_MESH_MAX_TEXT_CHARS);
+                  if (!cleaned) return;
+                  onSendMeshMessage(cleaned, meshUrgent ? 'CRITICAL' : 'INFO');
+                  setMeshDraft('');
+                  setMeshUrgent(false);
+                }}
+                className="mt-2 flex items-center gap-1.5"
+              >
+                <button
+                  type="button"
+                  onClick={() => setMeshUrgent((v) => !v)}
+                  className={`h-8 shrink-0 rounded border px-2 font-mono text-[10px] font-semibold ${
+                    meshUrgent
+                      ? 'border-hazard/60 bg-hazard-dim/80 text-hazard'
+                      : 'border-control bg-recessed text-ink-secondary'
+                  }`}
+                >
+                  {meshUrgent ? 'URG' : 'INFO'}
+                </button>
+                <input
+                  type="text"
+                  value={meshDraft}
+                  onChange={(e) => setMeshDraft(e.target.value.slice(0, BLE_MESH_MAX_TEXT_CHARS))}
+                  placeholder={`Message nearby (${deviceCallsign})...`}
+                  className="h-8 min-w-0 flex-1 rounded-md border border-control bg-recessed px-2 text-xs text-ink-primary placeholder:text-ink-muted focus:border-accent focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={!meshDraft.trim()}
+                  className="btn-primary flex h-8 shrink-0 items-center gap-1 rounded-md px-2.5 text-xs font-medium disabled:opacity-50"
+                >
+                  <SendIcon size={12} />
+                </button>
+              </form>
+              <div className="mt-2 max-h-[200px] space-y-1.5 overflow-y-auto">
+                {meshMessages.length === 0 ? (
+                  <p className="text-[11px] text-ink-muted">No nearby mesh messages yet.</p>
+                ) : (
+                  meshMessages.map((msg) => (
+                    <div
+                      key={msg.id}
+                      className="rounded-lg border border-hairline bg-recessed p-2 text-[11px]"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          {msg.isSelf && !msg.isBroadcast && (
+                            <span className="rounded bg-safe/20 px-1.5 py-0.5 font-mono text-[9px] font-bold text-safe">
+                              YOU
+                            </span>
+                          )}
+                          <span className="font-mono text-[10px] font-medium text-ink-primary">
+                            {msg.sender}
+                          </span>
+                        </div>
+                        <span className="font-mono text-[10px] text-ink-muted">
+                          {new Date(msg.timestamp).toLocaleTimeString()}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-ink-secondary">{msg.text}</p>
+                    </div>
+                  ))
+                )}
               </div>
             </section>
           </>
