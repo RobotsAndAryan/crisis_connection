@@ -219,6 +219,7 @@ export function App() {
   const demoStartedAtRef = useRef<number>(0);
   const demoLastExecutedBeatKeyRef = useRef<number>(-1);
   const demoDirectiveSeqRef = useRef<number>(0);
+  const demoCommitTimerRef = useRef<number | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -1655,6 +1656,9 @@ export function App() {
     showToast('Demo scenario reset across local cache, mesh, and cloud');
   };
 
+  const handleCommitResolutionRef = useRef<() => Promise<void>>(async () => {});
+  handleCommitResolutionRef.current = handleCommitResolution;
+
   const executeDemoBeatRef = useRef<(stepId: DemoStepId, beat: DemoBeat) => void>(() => {});
   executeDemoBeatRef.current = (stepId: DemoStepId, beat: DemoBeat) => {
     const pushExtDirective = (patch: Omit<ExtensionDemoDirective, 'seq'>) => {
@@ -1767,7 +1771,18 @@ export function App() {
     }
 
     // Beat 2 ('effect'): scroll & highlight where Firebase AI Logic / dispatch took effect
-    // (auto-scroll effect handles smooth scrolling to `nextFocus`)
+    if (stepId === 'web_firebase_conflict_diff' && !isExtensionMode) {
+      if (demoCommitTimerRef.current !== null) {
+        window.clearTimeout(demoCommitTimerRef.current);
+      }
+      // Let viewer inspect the reconciled before-and-after update for ~3.8s, then commit & broadcast live
+      demoCommitTimerRef.current = window.setTimeout(() => {
+        demoCommitTimerRef.current = null;
+        void handleCommitResolutionRef.current().then(() => {
+          setDemoFocusTarget('conflict_workbench');
+        });
+      }, 3800);
+    }
   };
 
   // Auto-scroll to the active demo target and highlight it cleanly without obscuring top panels
@@ -1851,11 +1866,21 @@ export function App() {
         }
       }
     }, DEMO_TICK_INTERVAL_MS);
-    return () => window.clearInterval(timer);
+    return () => {
+      window.clearInterval(timer);
+      if (demoCommitTimerRef.current !== null) {
+        window.clearTimeout(demoCommitTimerRef.current);
+        demoCommitTimerRef.current = null;
+      }
+    };
   }, [demoRunning, showToast]);
 
   const handleTogglePlayDemo = useCallback(() => {
     if (demoRunning) {
+      if (demoCommitTimerRef.current !== null) {
+        window.clearTimeout(demoCommitTimerRef.current);
+        demoCommitTimerRef.current = null;
+      }
       setDemoRunning(false);
       setDemoFocusTarget(null);
       showToast('Automated demo stopped.');

@@ -109,10 +109,10 @@
       "effectDelayMs": 4500,
       "actionTarget": "conflict_workbench",
       "effectTarget": "conflict_diff",
-      "title": "Firebase AI Logic: Conflict Diff",
-      "caption": "Reconciles conflicting field reports and CCTV sensor counts into auditable cloud truth.",
-      "actionCaption": "Action · Synthesizing field reports + CCTV with Firebase AI Logic.",
-      "effectCaption": "Result · Auditable conflict diff & confidence score ready to commit."
+      "title": "Firebase AI Logic: Conflict Commit",
+      "caption": "Reconciles conflicting field reports and CCTV counts, then commits and broadcasts ground truth.",
+      "actionCaption": "Action · Collecting field reports + CCTV and weighing them with Firebase AI Logic.",
+      "effectCaption": "Result · Verified before-and-after update committed to Firestore & broadcast."
     },
     {
       "id": "web_firebase_forecast",
