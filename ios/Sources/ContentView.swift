@@ -206,7 +206,7 @@ public struct ContentView: View {
             }
         } message: {
             Text(
-                "\(unstableSignalWarningDetail ?? "Signal appears weak or unstable"). Online mode may not be reliable right now — it may be better to stay in Offline mode with local AI and BLE mesh."
+                "\(unstableSignalWarningDetail ?? "Signal appears weak or unstable"). Online mode may not be reliable right now; it may be better to stay in Offline mode with local AI and BLE mesh."
             )
         }
     }
@@ -266,7 +266,9 @@ public struct ContentView: View {
     private func handleIncomingBleTextPacket(_ packet: BleMeshTextPacket) {
         if packet.isBroadcast {
             let exists = broadcasts.contains {
-                $0.id == packet.m || ($0.message == packet.txt && $0.timestampMs == packet.t)
+                $0.id == packet.m
+                    || "bc-\(String($0.id.suffix(12)))" == packet.m
+                    || ($0.message == packet.txt && $0.timestampMs == packet.t)
             }
             if !exists {
                 let relayed = BaseCampBroadcast(

@@ -17,6 +17,7 @@ import {
   BLE_MESH_SERVICE_UUID,
   BLE_MESH_SERVICE_UUID_CANONICAL,
   BlePacketDeduplicator,
+  bleBroadcastMsgId,
   bleCodeToCampStatus,
   bleCodeToSeverity,
   campStatusToBleCode,
@@ -395,6 +396,29 @@ describe('Crisis Connection: Shared BLE Mesh Wire Protocol & Merge Rules', () =>
     expect(bcDecoded?.bc).toBe(1);
     expect(bcDecoded?.sev).toBe('W');
     expect(bcDecoded?.h).toBe(2);
+
+    // Cross-platform deterministic Base Camp broadcast BLE msgId parity (bc-<last12>)
+    expect(bleBroadcastMsgId('bc-m9k8z1a2-ab3c')).toBe('bc-9k8z1a2-ab3c');
+    expect(bleBroadcastMsgId('bc-m9k8z1a2-ab3c').length).toBeLessThanOrEqual(16);
+
+    // Trailing NUL byte padding on GATT reads must decode cleanly
+    const padded = new Uint8Array(bytes.byteLength + 2);
+    padded.set(bytes, 0);
+    expect(decodeBleMeshTextPacket(padded)).toEqual(nearbyMsg);
+
+    // Multi-byte emoji strings must truncate cleanly on code-point boundaries <= 180 bytes
+    const emojiPacket = createBleMeshTextPacket('🚨'.repeat(40), {
+      senderCallsign: 'EXT-9A1B',
+      severity: 'CRITICAL',
+      isBroadcast: false,
+      msgId: 'emoji-1',
+      timestampMs: 1764283015000,
+    });
+    const emojiBytes = encodeBleMeshTextPacket(emojiPacket);
+    expect(emojiBytes.byteLength).toBeLessThanOrEqual(BLE_MESH_MAX_BYTES);
+    const emojiDecoded = decodeBleMeshTextPacket(emojiBytes);
+    expect(emojiDecoded).not.toBeNull();
+    expect(emojiDecoded!.txt).not.toContain('\uFFFD');
   });
 });
 

@@ -80,6 +80,7 @@ import {
 } from './services/meshSync';
 import {
   applyBleCampUpdate,
+  bleBroadcastMsgId,
   bleCodeToSeverity,
   BleBridgeSnapshot,
   BleMeshBridge,
@@ -87,6 +88,7 @@ import {
   BleMeshTextPacket,
   campBleFingerprint,
   generateBleCallsign,
+  generateBleMsgId,
   isWebBluetoothSupported,
 } from './services/bleMeshClient';
 import { SampleCctvPreset } from './utils/cctvGenerator';
@@ -133,6 +135,15 @@ function getInitialTab(): ActiveTab {
     return param;
   }
   return 'map';
+}
+
+function formatBroadcastText(title: string, message: string): string {
+  const cleanTitle = title.trim();
+  const cleanMessage = message.trim();
+  if (cleanTitle && cleanTitle !== 'Base Camp Broadcast' && cleanTitle !== cleanMessage) {
+    return `${cleanTitle}: ${cleanMessage}`;
+  }
+  return cleanMessage || cleanTitle;
 }
 
 export function App() {
@@ -206,6 +217,7 @@ export function App() {
     new Map(camps.map((c) => [c.id, campBleFingerprint(c)]))
   );
   const firestoreHydratedRef = useRef<boolean>(false);
+  const knownCloudAlertIdsRef = useRef<Set<string>>(new Set());
 
   campsRef.current = camps;
   alertsRef.current = alerts;
@@ -325,7 +337,6 @@ export function App() {
       }
     });
     let alertsHydrated = false;
-    const knownCloudAlertIds = new Set<string>();
     const unsubAlerts = subscribeToFirestoreAlerts((cloudAlerts) => {
       setAlerts((prev) =>
         mergeById(prev, cloudAlerts, seenAlertIds, 'start').sort((a, b) =>
@@ -333,17 +344,19 @@ export function App() {
         )
       );
       if (!alertsHydrated) {
-        for (const a of cloudAlerts) knownCloudAlertIds.add(a.id);
+        for (const a of cloudAlerts) knownCloudAlertIdsRef.current.add(a.id);
         alertsHydrated = true;
         return;
       }
-      const brandNew = cloudAlerts.filter((a) => !knownCloudAlertIds.has(a.id));
+      const brandNew = cloudAlerts.filter((a) => !knownCloudAlertIdsRef.current.has(a.id));
       for (const a of brandNew) {
-        knownCloudAlertIds.add(a.id);
+        knownCloudAlertIdsRef.current.add(a.id);
+        const bleMsgId = bleBroadcastMsgId(a.id);
+        const compactText = formatBroadcastText(a.title, a.message);
         const entry: MeshChatMessage = {
           id: a.id,
           sender: a.source || 'BASE-HQ',
-          text: `${a.title}: ${a.message}`,
+          text: compactText,
           severity: a.severity,
           isBroadcast: true,
           hops: 2,
@@ -352,15 +365,19 @@ export function App() {
           isSelf: false,
         };
         setMeshMessages((prev) =>
-          prev.some((m) => m.id === entry.id) ? prev : [entry, ...prev.slice(0, 59)]
+          prev.some((m) => m.id === entry.id || m.id === bleMsgId)
+            ? prev
+            : [entry, ...prev.slice(0, 59)]
         );
-        void bleBridgeRef.current?.broadcastTextMessage(`${a.title}: ${a.message}`, {
-          severity: a.severity,
-          isBroadcast: true,
-          senderOverride: 'BASE-HQ',
-          msgId: `bc-${a.id.slice(-12)}`,
-          hopsRemaining: 2,
-        });
+        if (!bleBridgeRef.current?.hasSeenMsgId(bleMsgId)) {
+          void bleBridgeRef.current?.broadcastTextMessage(compactText, {
+            severity: a.severity,
+            isBroadcast: true,
+            senderOverride: 'BASE-HQ',
+            msgId: bleMsgId,
+            hopsRemaining: 2,
+          });
+        }
       }
     });
     const unsubReports = subscribeToFirestoreReports((cloudReports) => {
@@ -419,10 +436,17 @@ export function App() {
           isSelf: false,
         };
         setMeshMessages((prev) =>
-          prev.some((m) => m.id === chatMsg.id) ? prev : [chatMsg, ...prev.slice(0, 59)]
+          prev.some(
+            (m) =>
+              m.id === chatMsg.id ||
+              (packet.bc === 1 && m.isBroadcast && bleBroadcastMsgId(m.id) === packet.m)
+          )
+            ? prev
+            : [chatMsg, ...prev.slice(0, 59)]
         );
+        let bcAlert: EmergencyAlert | undefined;
         if (packet.bc === 1) {
-          const bcAlert: EmergencyAlert = {
+          bcAlert = {
             id: `alert-ble-bc-${packet.m}`,
             severity,
             title: 'Base Camp Broadcast (BLE relay)',
@@ -433,7 +457,9 @@ export function App() {
             propagatedViaMesh: true,
           };
           setAlerts((prev) =>
-            prev.some((a) => a.id === bcAlert.id) ? prev : [bcAlert, ...prev]
+            prev.some((a) => a.id === bcAlert!.id || bleBroadcastMsgId(a.id) === packet.m)
+              ? prev
+              : [bcAlert!, ...prev]
           );
         }
         if (packet.h > 0) {
@@ -443,6 +469,7 @@ export function App() {
           type: 'MESH_TEXT_MESSAGE',
           cycleSec: 4,
           meshMessage: chatMsg,
+          alerts: bcAlert ? [bcAlert] : undefined,
           viaBle: true,
         });
         showToast(
@@ -555,7 +582,7 @@ export function App() {
     (text: string, severity: 'INFO' | 'CRITICAL') => {
       const cleaned = text.trim().slice(0, 96);
       if (!cleaned) return;
-      const msgId = `msg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const msgId = generateBleMsgId();
       const nowIso = new Date().toISOString();
       const chatMsg: MeshChatMessage = {
         id: msgId,
@@ -602,6 +629,7 @@ export function App() {
       }
       const nowIso = new Date().toISOString();
       const alertId = `bc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const bleMsgId = bleBroadcastMsgId(alertId);
       const alert: EmergencyAlert = {
         id: alertId,
         severity: params.severity,
@@ -612,21 +640,26 @@ export function App() {
         acknowledged: false,
         propagatedViaMesh: true,
       };
+      const compactText = formatBroadcastText(alert.title, alert.message);
+
+      // Mark alertId before Firestore write so local latency-compensated onSnapshot does not echo or double-send over BLE.
+      knownCloudAlertIdsRef.current.add(alertId);
 
       // Push live over Firestore emergencyAlerts to EVERY Android, iOS, and Web user with internet
       const cloudRes = await publishBroadcastToFirestore(alert);
       if (!cloudRes.ok) {
+        knownCloudAlertIdsRef.current.delete(alertId);
         throw new Error(
           cloudRes.error ?? 'Could not deliver broadcast over Cloud Firestore. Check connection.'
         );
       }
 
-      setAlerts((prev) => [alert, ...prev]);
+      setAlerts((prev) => (prev.some((a) => a.id === alert.id) ? prev : [alert, ...prev]));
 
       const feedEntry: MeshChatMessage = {
         id: alertId,
         sender: 'BASE-HQ',
-        text: `${alert.title}: ${alert.message}`,
+        text: compactText,
         severity: alert.severity,
         isBroadcast: true,
         hops: 2,
@@ -634,7 +667,11 @@ export function App() {
         channel: 'BASE_CAMP_CLOUD',
         isSelf: true,
       };
-      setMeshMessages((prev) => [feedEntry, ...prev.slice(0, 59)]);
+      setMeshMessages((prev) =>
+        prev.some((m) => m.id === alertId || m.id === bleMsgId)
+          ? prev
+          : [feedEntry, ...prev.slice(0, 59)]
+      );
 
       // Also broadcast over local BroadcastChannel and any directly paired BLE handsets
       transceiverRef.current?.broadcast({
@@ -643,11 +680,11 @@ export function App() {
         meshMessage: feedEntry,
         alerts: [alert],
       });
-      void bleBridgeRef.current?.broadcastTextMessage(`${alert.title}: ${alert.message}`, {
+      void bleBridgeRef.current?.broadcastTextMessage(compactText, {
         severity: alert.severity,
         isBroadcast: true,
         senderOverride: 'BASE-HQ',
-        msgId: alertId.slice(0, 16),
+        msgId: bleMsgId,
         hopsRemaining: 2,
       });
 
@@ -751,24 +788,54 @@ export function App() {
 
       if (packet.type === 'MESH_TEXT_MESSAGE' && packet.meshMessage) {
         const incoming = packet.meshMessage;
+        const relayMsgId =
+          incoming.isBroadcast && incoming.channel === 'BASE_CAMP_CLOUD'
+            ? bleBroadcastMsgId(incoming.id)
+            : incoming.id.slice(0, 16);
         setMeshMessages((prev) =>
-          prev.some((m) => m.id === incoming.id)
+          prev.some(
+            (m) =>
+              m.id === incoming.id ||
+              m.id === relayMsgId ||
+              (incoming.isBroadcast && m.isBroadcast && bleBroadcastMsgId(m.id) === relayMsgId)
+          )
             ? prev
             : [
                 {
                   ...incoming,
                   isSelf: false,
-                  channel: packet.viaBle ? 'BLE_MESH' : 'BROADCAST_CHANNEL',
+                  channel: packet.viaBle
+                    ? 'BLE_MESH'
+                    : incoming.channel === 'BASE_CAMP_CLOUD'
+                      ? 'BASE_CAMP_CLOUD'
+                      : 'BROADCAST_CHANNEL',
                 },
                 ...prev.slice(0, 59),
               ]
         );
-        if (!packet.viaBle) {
+        if (packet.alerts && packet.alerts.length > 0) {
+          for (const a of packet.alerts) {
+            knownCloudAlertIdsRef.current.add(a.id);
+          }
+          setAlerts((prev) => {
+            const existingIds = new Set(prev.map((a) => a.id));
+            const existingBleIds = new Set(prev.map((a) => bleBroadcastMsgId(a.id)));
+            const fresh = packet.alerts!.filter(
+              (a) => !existingIds.has(a.id) && !existingBleIds.has(bleBroadcastMsgId(a.id))
+            );
+            return fresh.length > 0 ? [...fresh, ...prev] : prev;
+          });
+        }
+        if (
+          !packet.viaBle &&
+          incoming.hops > 0 &&
+          !bleBridgeRef.current?.hasSeenMsgId(relayMsgId)
+        ) {
           void bleBridgeRef.current?.broadcastTextMessage(incoming.text, {
             severity: incoming.severity,
             isBroadcast: incoming.isBroadcast,
             senderOverride: incoming.sender,
-            msgId: incoming.id,
+            msgId: relayMsgId,
             hopsRemaining: Math.max(0, incoming.hops - 1),
           });
         }

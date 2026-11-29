@@ -354,7 +354,7 @@ class BleMeshPacketTest {
         val longBroadcast = BleMeshTextPacket(
             m = "bc-alert-01",
             s = "BASE-HQ",
-            txt = "Evacuate Sector 4 immediately — bridge flooding confirmed — move north to Highland Shelter now!! Extra padding text",
+            txt = "Evacuate Sector 4 immediately: bridge flooding confirmed, move north to Highland Shelter now!! Extra padding text",
             sev = "CRITICAL",
             bc = 1,
             t = 1764283009999L,

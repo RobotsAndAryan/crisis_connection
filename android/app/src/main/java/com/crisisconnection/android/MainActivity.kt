@@ -317,7 +317,9 @@ fun CrisisConnectionAndroidApp(
                 val severity = BleMeshCodec.severityFromCode(packet.sev)
                 if (packet.isBroadcast) {
                     val alreadyExists = latestBroadcasts.any {
-                        it.id == packet.m || (it.message == packet.txt && it.timestampMs == packet.t)
+                        it.id == packet.m ||
+                            "bc-${it.id.takeLast(12)}" == packet.m ||
+                            (it.message == packet.txt && it.timestampMs == packet.t)
                     }
                     if (!alreadyExists) {
                         val relayedBroadcast = BaseCampBroadcast(
@@ -581,7 +583,7 @@ fun CrisisConnectionAndroidApp(
             title = { Text("Weak or unstable signal") },
             text = {
                 Text(
-                    "$detail. Online mode may not be reliable right now — it may be better to stay in Offline mode with local AI and BLE mesh."
+                    "$detail. Online mode may not be reliable right now; it may be better to stay in Offline mode with local AI and BLE mesh."
                 )
             },
             confirmButton = {

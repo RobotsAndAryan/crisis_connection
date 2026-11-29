@@ -1308,7 +1308,11 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
                     Custom Base Camp Broadcast
                   </h2>
                 </div>
-                <span className={`font-mono text-[10px] ${isOffline ? 'text-caution' : 'text-safe'}`}>
+                <span
+                  className={`font-mono text-[10px] ${
+                    isOffline || !firebaseConfigured ? 'text-caution' : 'text-safe'
+                  }`}
+                >
                   {isOffline ? 'Online required' : firebaseConfigured ? 'Cloud live' : 'Setup Firebase'}
                 </span>
               </div>

@@ -102,7 +102,7 @@ public enum NetworkOfflinePolicy {
         }
         if !reasons.isEmpty {
             let joined = reasons.joined(separator: "; ")
-            let formatted = joined.prefix(1).uppercased() + joined.dropFirst()
+            let formatted = joined.prefix(1).uppercased() + String(joined.dropFirst())
             return (.unstable, formatted)
         }
         return (.good, nil)
@@ -139,10 +139,10 @@ public enum NetworkOfflinePolicy {
         snapshot: NetworkSnapshot
     ) -> SwitchToOnlineDecision {
         if !snapshot.hasAnyTransport {
-            return .blocked("Cannot switch to Online — both Wi-Fi and mobile data are turned off.")
+            return .blocked("Cannot switch to Online: both Wi-Fi and mobile data are turned off.")
         }
         if !snapshot.hasUsableSignal {
-            return .blocked("Cannot switch to Online — \(offlineReason(for: snapshot).lowercased()).")
+            return .blocked("Cannot switch to Online: \(offlineReason(for: snapshot).lowercased()).")
         }
         if snapshot.signalQuality == .unstable {
             let detail = snapshot.signalDetail ?? "Signal appears weak or unstable"
