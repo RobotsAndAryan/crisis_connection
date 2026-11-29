@@ -219,18 +219,21 @@ if (checkExists('shared/demo-sequence.json')) {
   const appSrc = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
   const topBarSrc = fs.readFileSync(path.join(root, 'src/components/TopCommandBar.tsx'), 'utf8');
   const extPanelSrc = fs.readFileSync(path.join(root, 'src/components/ExtensionPanelView.tsx'), 'utf8');
+  const demoBarSrc = fs.readFileSync(path.join(root, 'src/components/DemoPlaybackBar.tsx'), 'utf8');
   if (
     webSeqSrc.includes('shared/demo-sequence.json') &&
     appSrc.includes('performance.now()') &&
+    appSrc.includes('scrollIntoView') &&
+    demoBarSrc.includes('sticky bottom-0') &&
     topBarSrc.includes('onTogglePlayDemo') &&
     extPanelSrc.includes('onTogglePlayDemo')
   ) {
-    ok('Web App + Chrome Extension consume shared/demo-sequence.json with performance.now() monotonic clock');
+    ok('Web App + Chrome Extension consume shared/demo-sequence.json with bottom-docked bar, performance.now() clock & smooth auto-scroll');
   } else {
     fail('Web App / Chrome Extension Play Demo wiring incomplete');
   }
 
-  // Verify Android DemoSequence.kt parity
+  // Verify Android DemoSequence.kt parity (including two-beat effectDelayMs + action/effect targets)
   const ktSeq = fs.readFileSync(
     path.join(root, 'android/app/src/main/java/com/crisisconnection/android/DemoSequence.kt'),
     'utf8'
@@ -249,32 +252,40 @@ if (checkExists('shared/demo-sequence.json')) {
   }
   const ktSteps = [];
   for (const m of ktSeq.matchAll(
-    /DemoStepSpec\(\s*id\s*=\s*DemoStepId\.([A-Z0-9_]+),\s*offsetMs\s*=\s*([0-9_]+)L,\s*durationMs\s*=\s*([0-9_]+)L/g
+    /DemoStepSpec\(\s*id\s*=\s*DemoStepId\.([A-Z0-9_]+),\s*offsetMs\s*=\s*([0-9_]+)L,\s*durationMs\s*=\s*([0-9_]+)L,\s*effectDelayMs\s*=\s*([0-9_]+)L,\s*actionTarget\s*=\s*"([a-z0-9_]+)",\s*effectTarget\s*=\s*"([a-z0-9_]+)"/g
   )) {
     ktSteps.push({
       id: ktEnumMap.get(m[1]) ?? m[1],
       offsetMs: Number(m[2].replace(/_/g, '')),
       durationMs: Number(m[3].replace(/_/g, '')),
+      effectDelayMs: Number(m[4].replace(/_/g, '')),
+      actionTarget: m[5],
+      effectTarget: m[6],
     });
   }
 
-  const canonicalTuples = canonicalSteps.map((s) => `${s.id}@${s.offsetMs}+${s.durationMs}`);
-  const ktTuples = ktSteps.map((s) => `${s.id}@${s.offsetMs}+${s.durationMs}`);
+  const canonicalTuples = canonicalSteps.map(
+    (s) => `${s.id}@${s.offsetMs}+${s.durationMs}|fx+${s.effectDelayMs}:${s.actionTarget}->${s.effectTarget}`
+  );
+  const ktTuples = ktSteps.map(
+    (s) => `${s.id}@${s.offsetMs}+${s.durationMs}|fx+${s.effectDelayMs}:${s.actionTarget}->${s.effectTarget}`
+  );
   if (
     ktTotal === totalMs &&
     ktMax === maxAllowedMs &&
     ktTick === tickMs &&
     JSON.stringify(ktTuples) === JSON.stringify(canonicalTuples) &&
-    ktMain.includes('SystemClock.elapsedRealtime()')
+    ktMain.includes('SystemClock.elapsedRealtime()') &&
+    ktMain.includes('animateScrollToItem')
   ) {
-    ok(`Android DemoSequence.kt matches all 10 step timings (${ktTotal} ms, ${ktTick} ms tick, elapsedRealtime clock)`);
+    ok(`Android DemoSequence.kt matches all 10 two-beat step timings & scroll targets (${ktTotal} ms, ${ktTick} ms tick, elapsedRealtime clock)`);
   } else {
     fail(
       `Android DemoSequence.kt timing drift detected (total=${ktTotal}, max=${ktMax}, tick=${ktTick}, steps=${ktTuples.length})`
     );
   }
 
-  // Verify iOS/macOS DemoSequence.swift parity
+  // Verify iOS/macOS DemoSequence.swift parity (including two-beat effectDelayMs + action/effect targets)
   const swSeq = fs.readFileSync(path.join(root, 'ios/Sources/DemoSequence.swift'), 'utf8');
   const swView = fs.readFileSync(path.join(root, 'ios/Sources/ContentView.swift'), 'utf8');
   const swTotal = Number((swSeq.match(/totalDurationMs:\s*Int\s*=\s*([0-9_]+)/)?.[1] ?? '').replace(/_/g, ''));
@@ -287,24 +298,31 @@ if (checkExists('shared/demo-sequence.json')) {
   }
   const swSteps = [];
   for (const m of swSeq.matchAll(
-    /DemoStepSpec\(\s*id:\s*\.([A-Za-z0-9_]+),\s*offsetMs:\s*([0-9_]+),\s*durationMs:\s*([0-9_]+)/g
+    /DemoStepSpec\(\s*id:\s*\.([A-Za-z0-9_]+),\s*offsetMs:\s*([0-9_]+),\s*durationMs:\s*([0-9_]+),\s*effectDelayMs:\s*([0-9_]+),\s*actionTarget:\s*"([a-z0-9_]+)",\s*effectTarget:\s*"([a-z0-9_]+)"/g
   )) {
     swSteps.push({
       id: swEnumMap.get(m[1]) ?? m[1],
       offsetMs: Number(m[2].replace(/_/g, '')),
       durationMs: Number(m[3].replace(/_/g, '')),
+      effectDelayMs: Number(m[4].replace(/_/g, '')),
+      actionTarget: m[5],
+      effectTarget: m[6],
     });
   }
 
-  const swTuples = swSteps.map((s) => `${s.id}@${s.offsetMs}+${s.durationMs}`);
+  const swTuples = swSteps.map(
+    (s) => `${s.id}@${s.offsetMs}+${s.durationMs}|fx+${s.effectDelayMs}:${s.actionTarget}->${s.effectTarget}`
+  );
   if (
     swTotal === totalMs &&
     swMax === maxAllowedMs &&
     swTick === tickMs &&
     JSON.stringify(swTuples) === JSON.stringify(canonicalTuples) &&
-    swView.includes('ProcessInfo.processInfo.systemUptime')
+    swView.includes('ProcessInfo.processInfo.systemUptime') &&
+    swView.includes('ScrollViewReader') &&
+    !swView.includes('.safeAreaInset(edge: .top')
   ) {
-    ok(`iOS/macOS DemoSequence.swift matches all 10 step timings (${swTotal} ms, ${swTick} ms tick, systemUptime clock)`);
+    ok(`iOS/macOS DemoSequence.swift matches all 10 two-beat step timings & scroll targets (${swTotal} ms, ${swTick} ms tick, bottom-docked, systemUptime clock)`);
   } else {
     fail(
       `iOS DemoSequence.swift timing drift detected (total=${swTotal}, max=${swMax}, tick=${swTick}, steps=${swTuples.length})`

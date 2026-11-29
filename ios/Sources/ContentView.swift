@@ -78,6 +78,8 @@ public struct ContentView: View {
     @State private var demoRunning: Bool = false
     @State private var demoElapsedMs: Int = 0
     @State private var demoStepIndex: Int = 0
+    @State private var demoBeat: DemoBeat = .action
+    @State private var demoFocusTarget: String? = nil
     @State private var expandedProtocolId: String = "proto-cpr"
 
     public init() {}
@@ -133,11 +135,6 @@ public struct ContentView: View {
                 .tag(CrisisTab.protocols)
         }
         .tint(offlineMode ? CrisisPalette.caution(colorScheme) : CrisisPalette.accent(colorScheme))
-        .safeAreaInset(edge: .top, spacing: 0) {
-            if demoRunning {
-                demoPlaybackBanner
-            }
-        }
         .task(id: demoRunning) {
             await runSynchronizedDemoLoop()
         }
@@ -712,9 +709,100 @@ public struct ContentView: View {
 
     private var campsTab: some View {
         NavigationStack {
+            ScrollViewReader { proxy in
+                campsList
+                    .onChange(of: demoFocusTarget) { _, target in
+                        scrollDemoTarget(target, in: .camps, proxy: proxy)
+                    }
+                    .onAppear {
+                        scrollDemoTarget(demoFocusTarget, in: .camps, proxy: proxy)
+                    }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if demoRunning {
+                    demoPlaybackBanner
+                }
+            }
+            #if os(iOS)
+            .listStyle(.insetGrouped)
+            .navigationBarTitleDisplayMode(.inline)
+            #else
+            .listStyle(.inset)
+            #endif
+            .navigationTitle("Crisis Connection")
+            .toolbar {
+                ToolbarItemGroup(placement: .automatic) {
+                    Button {
+                        togglePlayDemo()
+                    } label: {
+                        Label(
+                            demoRunning ? "Stop" : "Demo",
+                            systemImage: demoRunning ? "stop.fill" : "play.fill"
+                        )
+                    }
+                    .tint(demoRunning ? CrisisPalette.hazard(colorScheme) : CrisisPalette.accent(colorScheme))
+                    .accessibilityLabel(demoRunning ? "Stop demo" : "Play demo")
+                    .help(demoRunning ? "Stop automated feature demo" : "Play synchronized 2:00 feature demo")
+
+                    Button {
+                        showResetConfirmation = true
+                    } label: {
+                        Image(systemName: "arrow.counterclockwise")
+                    }
+                    .accessibilityLabel("Reset demo")
+                    .help("Reset demo scenario")
+
+                    Button {
+                        handleConnectionToggle()
+                    } label: {
+                        Label(connectionToolbarTitle, systemImage: connectionToolbarIcon)
+                    }
+                    .accessibilityLabel(
+                        offlineMode
+                            ? (service.firebaseConfigured ? "Switch to Online" : "Switch to Local")
+                            : "Switch to Offline"
+                    )
+                }
+            }
+            .confirmationDialog(
+                "Report \(campPendingDestroy?.code ?? "camp") destroyed",
+                isPresented: Binding(
+                    get: { campPendingDestroy != nil },
+                    set: { if !$0 { campPendingDestroy = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let target = campPendingDestroy {
+                    Button("Confirm destroy \(target.code)", role: .destructive) {
+                        confirmDestroyCamp(target)
+                    }
+                }
+                Button("Cancel", role: .cancel) {
+                    campPendingDestroy = nil
+                }
+            } message: {
+                Text("This marks the camp inoperable, zeros open beds, and recalculates evacuation routes.")
+            }
+        }
+        .confirmationDialog(
+            "Reset demo scenario?",
+            isPresented: $showResetConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Reset demo", role: .destructive) {
+                resetDemoScenario()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Restores all aid camps, open beds, and your map position to initial defaults.")
+        }
+    }
+
+    private var campsList: some View {
             List {
                 Section {
                     syncStatusBannerRow
+                        .id("map_overview")
                     bleMeshStatusRow
                 }
 
@@ -812,6 +900,8 @@ public struct ContentView: View {
                             .font(.caption.monospaced().monospacedDigit())
                         }
                         .padding(.vertical, 4)
+                        .id("optimal_route")
+                        .listRowBackground(demoRowHighlight(for: "optimal_route"))
                     }
                 }
 
@@ -849,6 +939,8 @@ public struct ContentView: View {
                             }
                         }
                         .padding(.vertical, 4)
+                        .id("selected_camp_controls")
+                        .listRowBackground(demoRowHighlight(for: "selected_camp_controls"))
 
                         if current.status != "DESTROYED" {
                             Stepper(
@@ -872,6 +964,8 @@ public struct ContentView: View {
                                 Label("Report camp destroyed", systemImage: "exclamationmark.octagon")
                                     .frame(minHeight: 44)
                             }
+                            .id("camp_destroy_control")
+                            .listRowBackground(demoRowHighlight(for: "camp_destroy_control"))
                         }
                     }
                 }
@@ -903,88 +997,18 @@ public struct ContentView: View {
                             }
                             .frame(minHeight: 44)
                         }
+                        .id(camp.id == "camp-east" ? "camps_list" : camp.id)
+                        .listRowBackground(camp.id == "camp-east" ? demoRowHighlight(for: "camps_list") : nil)
                     }
                 }
             }
-            #if os(iOS)
-            .listStyle(.insetGrouped)
-            .navigationBarTitleDisplayMode(.inline)
-            #else
-            .listStyle(.inset)
-            #endif
-            .navigationTitle("Crisis Connection")
-            .toolbar {
-                ToolbarItemGroup(placement: .automatic) {
-                    Button {
-                        togglePlayDemo()
-                    } label: {
-                        Label(
-                            demoRunning ? "Stop" : "Demo",
-                            systemImage: demoRunning ? "stop.fill" : "play.fill"
-                        )
-                    }
-                    .tint(demoRunning ? CrisisPalette.hazard(colorScheme) : CrisisPalette.accent(colorScheme))
-                    .accessibilityLabel(demoRunning ? "Stop demo" : "Play demo")
-                    .help(demoRunning ? "Stop automated feature demo" : "Play synchronized 2:00 feature demo")
-
-                    Button {
-                        showResetConfirmation = true
-                    } label: {
-                        Image(systemName: "arrow.counterclockwise")
-                    }
-                    .accessibilityLabel("Reset demo")
-                    .help("Reset demo scenario")
-
-                    Button {
-                        handleConnectionToggle()
-                    } label: {
-                        Label(connectionToolbarTitle, systemImage: connectionToolbarIcon)
-                    }
-                    .accessibilityLabel(
-                        offlineMode
-                            ? (service.firebaseConfigured ? "Switch to Online" : "Switch to Local")
-                            : "Switch to Offline"
-                    )
-                }
-            }
-            .confirmationDialog(
-                "Report \(campPendingDestroy?.code ?? "camp") destroyed",
-                isPresented: Binding(
-                    get: { campPendingDestroy != nil },
-                    set: { if !$0 { campPendingDestroy = nil } }
-                ),
-                titleVisibility: .visible
-            ) {
-                if let target = campPendingDestroy {
-                    Button("Confirm destroy \(target.code)", role: .destructive) {
-                        confirmDestroyCamp(target)
-                    }
-                }
-                Button("Cancel", role: .cancel) {
-                    campPendingDestroy = nil
-                }
-            } message: {
-                Text("This marks the camp inoperable, zeros open beds, and recalculates evacuation routes.")
-            }
-        }
-        .confirmationDialog(
-            "Reset demo scenario?",
-            isPresented: $showResetConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button("Reset demo", role: .destructive) {
-                resetDemoScenario()
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Restores all aid camps, open beds, and your map position to initial defaults.")
-        }
     }
 
     // MARK: - Field AI Tab (Clean Triage)
 
     private var fieldAiTab: some View {
         NavigationStack {
+            ScrollViewReader { proxy in
             List {
                 Section("AI engine status") {
                     VStack(alignment: .leading, spacing: 6) {
@@ -1030,6 +1054,8 @@ public struct ContentView: View {
                         .padding(.top, 2)
                     }
                     .padding(.vertical, 2)
+                    .id("offline_ai_engine")
+                    .listRowBackground(demoRowHighlight(for: "offline_ai_engine"))
                 }
 
                 Section("Quick triage prompts") {
@@ -1053,6 +1079,8 @@ public struct ContentView: View {
                     TextField("Ask about camps, beds, CPR, or trauma", text: $query, axis: .vertical)
                         .lineLimit(2...5)
                         .focused($isQueryFocused)
+                        .id("field_ai_input")
+                        .listRowBackground(demoRowHighlight(for: "field_ai_input"))
 
                     Button {
                         runQuery(query)
@@ -1101,6 +1129,20 @@ public struct ContentView: View {
                             .font(.body)
                     }
                     .padding(.vertical, 4)
+                    .id("field_ai_response")
+                    .listRowBackground(demoRowHighlight(for: "field_ai_response"))
+                }
+            }
+            .onChange(of: demoFocusTarget) { _, target in
+                scrollDemoTarget(target, in: .fieldAi, proxy: proxy)
+            }
+            .onAppear {
+                scrollDemoTarget(demoFocusTarget, in: .fieldAi, proxy: proxy)
+            }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if demoRunning {
+                    demoPlaybackBanner
                 }
             }
             .scrollDismissesKeyboard(.interactively)
@@ -1156,9 +1198,11 @@ public struct ContentView: View {
 
     private var meshTab: some View {
         NavigationStack {
+            ScrollViewReader { proxy in
             List {
                 Section {
                     syncStatusBannerRow
+                        .id("mesh_top")
                     bleMeshStatusRow
                 }
 
@@ -1169,10 +1213,14 @@ public struct ContentView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
+                                .id("mesh_broadcasts_anchor")
+                                .listRowBackground(demoRowHighlight(for: "mesh_cleanup_controls"))
                         } else {
                             Text("Minimized · No active broadcasts")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .id("mesh_broadcasts_anchor")
+                                .listRowBackground(demoRowHighlight(for: "mesh_cleanup_controls"))
                         }
                     } else {
                         Text(
@@ -1182,6 +1230,8 @@ public struct ContentView: View {
                         )
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .id("mesh_broadcasts_anchor")
+                        .listRowBackground(demoRowHighlight(forAny: ["broadcast_dispatch", "broadcast_history"]))
 
                         if broadcasts.isEmpty {
                             Text("No active Base Camp broadcasts.")
@@ -1298,6 +1348,8 @@ public struct ContentView: View {
                         }
                     }
                     .padding(.vertical, 2)
+                    .id("mesh_composer")
+                    .listRowBackground(demoRowHighlight(for: "mesh_composer"))
                 }
 
                 Section {
@@ -1305,6 +1357,7 @@ public struct ContentView: View {
                         Text("No nearby mesh messages yet. Messages hop up to 3 nearby Android, iOS, or Web Bluetooth devices without internet.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
+                            .id("mesh_chat_feed")
                     } else {
                         ForEach(meshMessages) { msg in
                             let accent: Color = {
@@ -1338,6 +1391,8 @@ public struct ContentView: View {
                                     .foregroundStyle(.secondary)
                             }
                             .padding(.vertical, 2)
+                            .id(msg.id == meshMessages.first?.id ? "mesh_chat_feed" : msg.id)
+                            .listRowBackground(msg.id == meshMessages.first?.id ? demoRowHighlight(for: "mesh_chat_feed") : nil)
                         }
                     }
                 } header: {
@@ -1364,6 +1419,18 @@ public struct ContentView: View {
                             .buttonStyle(.plain)
                         }
                     }
+                }
+            }
+            .onChange(of: demoFocusTarget) { _, target in
+                scrollDemoTarget(target, in: .mesh, proxy: proxy)
+            }
+            .onAppear {
+                scrollDemoTarget(demoFocusTarget, in: .mesh, proxy: proxy)
+            }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if demoRunning {
+                    demoPlaybackBanner
                 }
             }
             .scrollDismissesKeyboard(.interactively)
@@ -1418,6 +1485,7 @@ public struct ContentView: View {
 
     private var protocolsTab: some View {
         NavigationStack {
+            ScrollViewReader { proxy in
             List {
                 ForEach(CrisisSeedData.protocols) { proto in
                     DisclosureGroup(
@@ -1453,6 +1521,7 @@ public struct ContentView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .background(CrisisPalette.caution(colorScheme).opacity(0.12))
                                 .clipShape(RoundedRectangle(cornerRadius: 8))
+                                .id(proto.id == "proto-cpr" ? "protocol_cpr_warnings" : "\(proto.id)-warnings")
                             }
                         }
                         .padding(.vertical, 6)
@@ -1478,6 +1547,22 @@ public struct ContentView: View {
                         }
                         .frame(minHeight: 44)
                     }
+                    .id(proto.id == "proto-cpr" ? "protocol_cpr" : proto.id)
+                    .listRowBackground(
+                        demoRowHighlight(forAny: proto.id == "proto-cpr" ? ["protocol_cpr", "protocol_cpr_warnings"] : [])
+                    )
+                }
+            }
+            .onChange(of: demoFocusTarget) { _, target in
+                scrollDemoTarget(target, in: .protocols, proxy: proxy)
+            }
+            .onAppear {
+                scrollDemoTarget(demoFocusTarget, in: .protocols, proxy: proxy)
+            }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if demoRunning {
+                    demoPlaybackBanner
                 }
             }
             #if os(iOS)
@@ -1503,21 +1588,127 @@ public struct ContentView: View {
         }
     }
 
-    // MARK: - Synchronized 2:00 Feature Demo
+    // MARK: - Synchronized 2:00 Feature Demo (Bottom-Docked + Two-Beat Auto-Scroll)
+
+    private func demoRowHighlight(for targetId: String) -> Color? {
+        demoRowHighlight(forAny: [targetId])
+    }
+
+    private func demoRowHighlight(forAny targets: [String]) -> Color? {
+        guard demoRunning, let active = demoFocusTarget, targets.contains(active) else { return nil }
+        let tone = demoBeat == .effect
+            ? CrisisPalette.safe(colorScheme)
+            : CrisisPalette.accent(colorScheme)
+        return tone.opacity(0.11)
+    }
+
+    private func scrollDemoTarget(_ target: String?, in tab: CrisisTab, proxy: ScrollViewProxy) {
+        guard demoRunning, let target, selectedTab == tab else { return }
+        let resolvedId: String?
+        let anchor: UnitPoint
+        switch tab {
+        case .camps:
+            switch target {
+            case "map_overview", "offline_status":
+                resolvedId = "map_overview"
+                anchor = .top
+            case "optimal_route":
+                resolvedId = "optimal_route"
+                anchor = .center
+            case "selected_camp_controls":
+                resolvedId = "selected_camp_controls"
+                anchor = .center
+            case "camp_destroy_control":
+                resolvedId = "camp_destroy_control"
+                anchor = .center
+            case "camps_list":
+                resolvedId = "camps_list"
+                anchor = .center
+            default:
+                resolvedId = nil
+                anchor = .center
+            }
+        case .fieldAi:
+            switch target {
+            case "offline_status", "offline_ai_engine":
+                resolvedId = "offline_ai_engine"
+                anchor = .top
+            case "field_ai_input":
+                resolvedId = "field_ai_input"
+                anchor = .center
+            case "field_ai_response":
+                resolvedId = "field_ai_response"
+                anchor = .bottom
+            default:
+                resolvedId = nil
+                anchor = .center
+            }
+        case .mesh:
+            switch target {
+            case "broadcast_dispatch", "broadcast_history", "mesh_cleanup_controls":
+                resolvedId = "mesh_broadcasts_anchor"
+                anchor = .top
+            case "mesh_composer":
+                resolvedId = "mesh_composer"
+                anchor = .center
+            case "mesh_chat_feed":
+                resolvedId = "mesh_chat_feed"
+                anchor = .bottom
+            default:
+                resolvedId = nil
+                anchor = .center
+            }
+        case .protocols:
+            switch target {
+            case "protocol_cpr":
+                resolvedId = "protocol_cpr"
+                anchor = .top
+            case "protocol_cpr_warnings":
+                resolvedId = "protocol_cpr_warnings"
+                anchor = .bottom
+            default:
+                resolvedId = nil
+                anchor = .center
+            }
+        }
+        guard let resolvedId else { return }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            if reduceMotion {
+                proxy.scrollTo(resolvedId, anchor: anchor)
+            } else {
+                withAnimation(.easeInOut(duration: 0.45)) {
+                    proxy.scrollTo(resolvedId, anchor: anchor)
+                }
+            }
+        }
+    }
 
     @ViewBuilder
     private var demoPlaybackBanner: some View {
         let step = DemoSequence.steps.indices.contains(demoStepIndex)
             ? DemoSequence.steps[demoStepIndex]
             : DemoSequence.steps[0]
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
+        let isEffect = demoBeat == .effect
+        let tone = isEffect ? CrisisPalette.safe(colorScheme) : CrisisPalette.accent(colorScheme)
+        let activeCaption = isEffect ? step.effectCaption : step.actionCaption
+        VStack(alignment: .leading, spacing: 5) {
+            ProgressView(value: DemoSequence.computeProgress(elapsedMs: demoElapsedMs))
+                .tint(tone)
+            HStack(spacing: 6) {
                 Text("STEP \(demoStepIndex + 1)/\(DemoSequence.steps.count)")
                     .font(.caption2.weight(.bold).monospacedDigit())
                     .foregroundStyle(CrisisPalette.accent(colorScheme))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(CrisisPalette.accent(colorScheme).opacity(0.16))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                Text(isEffect ? "RESULT" : "ACTION")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(tone)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(tone.opacity(0.16))
                     .clipShape(RoundedRectangle(cornerRadius: 4))
                 Text(step.title)
                     .font(.caption.weight(.semibold))
@@ -1528,22 +1719,21 @@ public struct ContentView: View {
                     .foregroundStyle(.secondary)
                 Button("Stop") {
                     demoRunning = false
+                    demoFocusTarget = nil
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(CrisisPalette.hazard(colorScheme))
                 .buttonStyle(.plain)
             }
-            Text(step.caption)
+            Text(activeCaption)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
-            ProgressView(value: DemoSequence.computeProgress(elapsedMs: demoElapsedMs))
-                .tint(CrisisPalette.accent(colorScheme))
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.vertical, 8)
         .background(.ultraThinMaterial)
-        .overlay(alignment: .bottom) {
+        .overlay(alignment: .top) {
             Divider()
         }
     }
@@ -1551,9 +1741,12 @@ public struct ContentView: View {
     private func togglePlayDemo() {
         if demoRunning {
             demoRunning = false
+            demoFocusTarget = nil
         } else {
             demoElapsedMs = 0
             demoStepIndex = 0
+            demoBeat = .action
+            demoFocusTarget = nil
             demoRunning = true
         }
     }
@@ -1561,100 +1754,125 @@ public struct ContentView: View {
     private func runSynchronizedDemoLoop() async {
         guard demoRunning else { return }
         let startUptime = ProcessInfo.processInfo.systemUptime
-        var lastExecuted = -1
+        var lastExecutedBeatKey = -1
 
         while demoRunning && !Task.isCancelled {
             let elapsedMs = Int(((ProcessInfo.processInfo.systemUptime - startUptime) * 1000.0).rounded())
             if elapsedMs >= DemoSequence.totalDurationMs {
                 demoElapsedMs = DemoSequence.totalDurationMs
                 demoRunning = false
+                demoFocusTarget = nil
                 break
             }
             demoElapsedMs = elapsedMs
             let nextIdx = DemoSequence.resolveStepIndex(elapsedMs: elapsedMs)
-            if nextIdx > lastExecuted {
-                for idx in (lastExecuted + 1)...nextIdx {
-                    lastExecuted = idx
+            let nextBeat = DemoSequence.resolveBeat(elapsedMs: elapsedMs, stepIndex: nextIdx)
+            let nextBeatKey = nextIdx * 2 + (nextBeat == .effect ? 1 : 0)
+            if nextBeatKey > lastExecutedBeatKey {
+                for key in (lastExecutedBeatKey + 1)...nextBeatKey {
+                    lastExecutedBeatKey = key
+                    let idx = key / 2
+                    let beat: DemoBeat = (key % 2 == 0) ? .action : .effect
                     demoStepIndex = idx
-                    executeDemoStep(DemoSequence.steps[idx].id)
+                    demoBeat = beat
+                    executeDemoBeat(DemoSequence.steps[idx], beat: beat)
                 }
             }
             try? await Task.sleep(nanoseconds: UInt64(DemoSequence.tickIntervalMs) * 1_000_000)
         }
     }
 
-    private func executeDemoStep(_ stepId: DemoStepId) {
-        switch stepId {
-        case .resetBaseline:
-            if networkMonitor.snapshot.hasUsableSignal {
-                offlineState = NetworkOfflinePolicy.onConfirmOnline(current: offlineState)
-            }
-            resetDemoScenario()
-            broadcastsMinimized = false
-            selectedTab = .camps
-        case .liveBedUpdate:
-            selectedTab = .camps
-            selectedCampId = "camp-east"
-            adjustBeds(campId: "camp-east", delta: -2)
-        case .fieldAiSpecific:
-            selectedTab = .fieldAi
-            runDemoQuery("What is the number of trauma kits in CAMP-01?", forceOffline: offlineMode)
-        case .offlineBlackout:
-            offlineState = NetworkOfflinePolicy.onSwitchToOffline(current: offlineState)
-        case .offlineAiSuperlative:
-            selectedTab = .fieldAi
-            runDemoQuery(
-                "What is the camp with the least number of beds right now that is not destroyed?",
-                forceOffline: true
-            )
-        case .meshChatSend:
-            selectedTab = .mesh
-            broadcastsMinimized = false
-            sendNearbyMeshMessage("Need trauma backup at East Gate", urgent: true)
-        case .campDestroyedReroute:
-            selectedTab = .camps
-            selectedCampId = "camp-east"
-            if let target = camps.first(where: { $0.id == "camp-east" }) {
-                confirmDestroyCamp(target)
-            }
-        case .protocolsCpr:
-            expandedProtocolId = "proto-cpr"
-            selectedTab = .protocols
-        case .onlineBroadcastCommand:
-            if let seedEast = CrisisSeedData.initialCamps.first(where: { $0.id == "camp-east" }),
-               let idx = camps.firstIndex(where: { $0.id == "camp-east" }) {
-                let restored = HybridAiService.applyingRestoredState(
-                    from: seedEast,
-                    currentVersion: camps[idx].version
-                )
-                camps[idx] = restored
-                lastDestroyedUndo = nil
-                lastCampUpdatedMs[restored.id] = BleMeshPacket.nowEpochMs()
-                lastBroadcastSignatureByCamp[restored.id] = BleCampStateSignature(camp: restored)
-                _ = bleMesh.broadcastCamp(restored, isUndo: true)
+    private func executeDemoBeat(_ stepSpec: DemoStepSpec, beat: DemoBeat) {
+        demoFocusTarget = (beat == .effect) ? stepSpec.effectTarget : stepSpec.actionTarget
+
+        if beat == .action {
+            switch stepSpec.id {
+            case .resetBaseline:
                 if networkMonitor.snapshot.hasUsableSignal {
                     offlineState = NetworkOfflinePolicy.onConfirmOnline(current: offlineState)
-                    Task { await service.restoreCamp(restored) }
                 }
+                resetDemoScenario()
+                broadcastsMinimized = false
+                selectedTab = .camps
+            case .liveBedUpdate:
+                selectedTab = .camps
+                selectedCampId = "camp-east"
+                adjustBeds(campId: "camp-east", delta: -2)
+            case .fieldAiSpecific:
+                selectedTab = .fieldAi
+                runDemoQuery("What is the number of trauma kits in CAMP-01?", forceOffline: offlineMode)
+            case .offlineBlackout:
+                offlineState = NetworkOfflinePolicy.onSwitchToOffline(current: offlineState)
+            case .offlineAiSuperlative:
+                selectedTab = .fieldAi
+                runDemoQuery(
+                    "What is the camp with the least number of beds right now that is not destroyed?",
+                    forceOffline: true
+                )
+            case .meshChatSend:
+                selectedTab = .mesh
+                broadcastsMinimized = false
+                meshDraft = "Need trauma backup at East Gate"
+                meshUrgent = true
+                sendNearbyMeshMessage("Need trauma backup at East Gate", urgent: true)
+            case .campDestroyedReroute:
+                selectedTab = .camps
+                selectedCampId = "camp-east"
+                if let target = camps.first(where: { $0.id == "camp-east" }) {
+                    confirmDestroyCamp(target)
+                }
+            case .protocolsCpr:
+                expandedProtocolId = "proto-cpr"
+                selectedTab = .protocols
+            case .onlineBroadcastCommand:
+                if let seedEast = CrisisSeedData.initialCamps.first(where: { $0.id == "camp-east" }),
+                   let idx = camps.firstIndex(where: { $0.id == "camp-east" }) {
+                    let restored = HybridAiService.applyingRestoredState(
+                        from: seedEast,
+                        currentVersion: camps[idx].version
+                    )
+                    camps[idx] = restored
+                    lastDestroyedUndo = nil
+                    lastCampUpdatedMs[restored.id] = BleMeshPacket.nowEpochMs()
+                    lastBroadcastSignatureByCamp[restored.id] = BleCampStateSignature(camp: restored)
+                    _ = bleMesh.broadcastCamp(restored, isUndo: true)
+                    if networkMonitor.snapshot.hasUsableSignal {
+                        offlineState = NetworkOfflinePolicy.onConfirmOnline(current: offlineState)
+                        Task { await service.restoreCamp(restored) }
+                    }
+                }
+                let nowMs = BleMeshPacket.nowEpochMs()
+                let demoBroadcast = BaseCampBroadcast(
+                    id: "demo-bc-\(nowMs)",
+                    title: "Demo Base Camp Dispatch",
+                    message: "Supply convoy arriving at CAMP-01 in 15 min — resume normal intake.",
+                    severity: "INFO",
+                    source: "Base Camp Command",
+                    timestampMs: nowMs,
+                    acknowledged: false,
+                    viaBleRelay: false
+                )
+                broadcasts = Array(([demoBroadcast] + broadcasts).prefix(30))
+                broadcastsMinimized = false
+                selectedTab = .mesh
+            case .meshCleanupComplete:
+                selectedTab = .mesh
+                broadcastsMinimized = true
+                meshMessages.removeAll()
+                meshDraft = ""
+                meshUrgent = false
             }
-            let nowMs = BleMeshPacket.nowEpochMs()
-            let demoBroadcast = BaseCampBroadcast(
-                id: "demo-bc-\(nowMs)",
-                title: "Demo Base Camp Dispatch",
-                message: "Supply convoy arriving at CAMP-01 in 15 min — resume normal intake.",
-                severity: "INFO",
-                source: "Base Camp Command",
-                timestampMs: nowMs,
-                acknowledged: false,
-                viaBleRelay: false
-            )
-            broadcasts = Array(([demoBroadcast] + broadcasts).prefix(30))
-            broadcastsMinimized = false
-            selectedTab = .mesh
+            return
+        }
+
+        // Beat 2 (.effect): move/scroll to where the action took effect
+        switch stepSpec.id {
+        case .offlineBlackout:
+            selectedTab = .fieldAi
         case .meshCleanupComplete:
-            broadcastsMinimized = true
-            meshMessages.removeAll()
             selectedTab = .camps
+        default:
+            break
         }
     }
 

@@ -242,6 +242,7 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
         <div className="flex w-full items-center justify-between gap-2 sm:w-auto sm:flex-wrap sm:justify-end">
           {/* Operating Mode Segmented Control */}
           <div
+            data-demo-target="offline_status"
             role="group"
             aria-label="Operating mode"
             className="flex h-9 items-center rounded-lg border border-hairline bg-recessed p-0.5 sm:h-8"

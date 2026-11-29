@@ -45,6 +45,7 @@ export type ExtensionTab = 'field' | 'camps' | 'mesh';
 export interface ExtensionDemoDirective {
   seq: number;
   tab?: ExtensionTab;
+  selectCampId?: string;
   expandProtocolId?: string;
   minimizeBroadcasts?: boolean;
 }
@@ -209,6 +210,7 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
   useEffect(() => {
     if (!demoDirective) return;
     if (demoDirective.tab) setTab(demoDirective.tab);
+    if (demoDirective.selectCampId) setSelectedCampId(demoDirective.selectCampId);
     if (demoDirective.expandProtocolId !== undefined) {
       setExpandedProtocolId(demoDirective.expandProtocolId);
     }
@@ -448,7 +450,7 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
   };
 
   return (
-    <div className="flex min-h-screen flex-col bg-canvas text-ink-primary">
+    <div className="flex h-screen flex-col overflow-hidden bg-canvas text-ink-primary">
       {/* Compact Extension Header: Zero Website/Demo Clutter */}
       <header
         className={`sticky top-0 z-40 border-b backdrop-blur-sm transition-colors duration-150 ${
@@ -529,6 +531,7 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
 
           <div className="flex items-center gap-1.5">
             <div
+              data-demo-target="offline_status"
               role="group"
               aria-label="Operating mode"
               className="flex h-8 shrink-0 items-center rounded-lg border border-hairline bg-recessed p-0.5"
@@ -661,15 +664,20 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
         )}
       </header>
 
-      <DemoPlaybackBar playback={demoPlayback} onStop={onTogglePlayDemo} compact />
-
-      {/* Main Lean Side Panel Content */}
-      <main className="flex-1 space-y-3 p-3">
+      {/* Main Lean Side Panel Content (scrollable cleanly above bottom-docked demo bar) */}
+      <main data-demo-scroll-container="true" className="flex-1 space-y-3 overflow-y-auto p-3">
         {tab === 'field' && (
           <>
             {/* Compact Triage Chat */}
-            <section className="overflow-hidden rounded-xl border border-hairline bg-surface">
-              <div className="h-[290px] space-y-2.5 overflow-y-auto p-3" aria-live="polite">
+            <section
+              data-demo-target="offline_ai_engine"
+              className="overflow-hidden rounded-xl border border-hairline bg-surface"
+            >
+              <div
+                data-demo-target="field_ai_response"
+                className="h-[290px] space-y-2.5 overflow-y-auto p-3"
+                aria-live="polite"
+              >
                 {messages.map((msg) => {
                   const src = msg.role === 'assistant' ? cleanSourceLabel(msg.inferenceSource) : null;
                   return (
@@ -778,6 +786,7 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
                     {listening ? <MicOffIcon size={15} /> : <MicIcon size={15} />}
                   </button>
                   <input
+                    data-demo-target="field_ai_input"
                     type="text"
                     aria-label="Ask Field AI"
                     value={input}
@@ -799,7 +808,10 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
             </section>
 
             {/* Offline Protocols Accordion */}
-            <section className="rounded-xl border border-hairline bg-surface p-3">
+            <section
+              data-demo-target="protocol_cpr"
+              className="rounded-xl border border-hairline bg-surface p-3"
+            >
               <div className="mb-2 flex items-center justify-between">
                 <h2 className="text-xs font-semibold text-ink-primary">Offline protocols</h2>
                 <span className="font-mono text-[11px] text-ink-muted">{protocols.length}</span>
@@ -831,7 +843,12 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
                             ))}
                           </ol>
                           {proto.warnings.length > 0 && (
-                            <div className="rounded-md border border-caution/30 bg-caution-dim/60 p-2 text-[11px] text-ink-secondary">
+                            <div
+                              data-demo-target={
+                                proto.id === 'proto-cpr' ? 'protocol_cpr_warnings' : undefined
+                              }
+                              className="rounded-md border border-caution/30 bg-caution-dim/60 p-2 text-[11px] text-ink-secondary"
+                            >
                               {proto.warnings.join(' · ')}
                             </div>
                           )}
@@ -849,6 +866,7 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
           <>
             {/* Compact Sector Meridian Tactical Mini-Map */}
             <section
+              data-demo-target="map_overview"
               aria-label="Sector Meridian tactical mini-map"
               className="overflow-hidden rounded-xl border border-hairline bg-surface p-2"
             >
@@ -1170,7 +1188,10 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
             )}
 
             {/* Best Evacuation Route Summary */}
-            <section className="rounded-xl border border-hairline bg-surface p-3.5">
+            <section
+              data-demo-target="optimal_route"
+              className="rounded-xl border border-hairline bg-surface p-3.5"
+            >
               <div className="text-[11px] font-medium text-ink-muted">Best evacuation camp</div>
               {routing.safestOptimalRoute ? (
                 <div className="mt-1.5 space-y-2">
@@ -1196,7 +1217,10 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
             </section>
 
             {/* Compact Sector Camps List with Inline Quick Actions */}
-            <section className="rounded-xl border border-hairline bg-surface p-3">
+            <section
+              data-demo-target="camps_list"
+              className="rounded-xl border border-hairline bg-surface p-3"
+            >
               <div className="mb-2 flex items-center justify-between">
                 <h2 className="text-xs font-semibold text-ink-primary">Sector aid camps</h2>
                 <span className="font-mono text-[11px] text-ink-muted">
@@ -1246,13 +1270,19 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
                       </button>
 
                       {selected && (
-                        <div className="space-y-2 border-t border-hairline bg-surface/70 px-3 py-2.5 text-xs">
+                        <div
+                          data-demo-target="selected_camp_controls"
+                          className="space-y-2 border-t border-hairline bg-surface/70 px-3 py-2.5 text-xs"
+                        >
                           <div className="flex items-center justify-between text-[11px] text-ink-secondary">
                             <span>{camp.sector}</span>
                             <span className={meta.tone}>{meta.label}</span>
                           </div>
 
-                          <div className="flex flex-wrap gap-2">
+                          <div
+                            data-demo-target="camp_destroy_control"
+                            className="flex flex-wrap gap-2 rounded-md"
+                          >
                             <button
                               onClick={() => startCampEdit(camp)}
                               className="btn-secondary h-8 flex-1 rounded-md px-2.5 text-xs font-medium"
@@ -1346,7 +1376,10 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
         {tab === 'mesh' && (
           <>
             {/* Base Camp Custom Broadcast Dispatch */}
-            <section className="rounded-xl border border-hairline bg-surface p-3">
+            <section
+              data-demo-target="broadcast_dispatch"
+              className="rounded-xl border border-hairline bg-surface p-3"
+            >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
                   <RadioIcon size={14} className="text-accent" />
@@ -1451,8 +1484,14 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
             </section>
 
             {/* Collapsible Broadcast History */}
-            <section className="rounded-xl border border-hairline bg-surface p-3">
-              <div className="flex items-center justify-between gap-2">
+            <section
+              data-demo-target="broadcast_history"
+              className="rounded-xl border border-hairline bg-surface p-3"
+            >
+              <div
+                data-demo-target="mesh_cleanup_controls"
+                className="flex items-center justify-between gap-2 rounded-md"
+              >
                 <button
                   type="button"
                   onClick={() => setBroadcastsMinimized((v) => !v)}
@@ -1524,6 +1563,7 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
                 )}
               </div>
               <form
+                data-demo-target="mesh_composer"
                 onSubmit={(e) => {
                   e.preventDefault();
                   const cleaned = meshDraft.trim().slice(0, BLE_MESH_MAX_TEXT_CHARS);
@@ -1560,7 +1600,10 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
                   <SendIcon size={12} />
                 </button>
               </form>
-              <div className="mt-2 max-h-[200px] space-y-1.5 overflow-y-auto">
+              <div
+                data-demo-target="mesh_chat_feed"
+                className="mt-2 max-h-[200px] space-y-1.5 overflow-y-auto rounded-lg"
+              >
                 {meshMessages.length === 0 ? (
                   <p className="text-[11px] text-ink-muted">No nearby mesh messages yet.</p>
                 ) : (
@@ -1593,6 +1636,8 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
           </>
         )}
       </main>
+
+      <DemoPlaybackBar playback={demoPlayback} onStop={onTogglePlayDemo} compact />
     </div>
   );
 };

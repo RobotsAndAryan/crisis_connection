@@ -407,7 +407,11 @@ class BleMeshPacketTest {
         DemoSequence.steps.forEachIndexed { idx, step ->
             assertEquals(cursor, step.offsetMs)
             assertTrue(step.durationMs > 0L)
+            assertTrue(step.effectDelayMs in 1L until step.durationMs)
             assertEquals(idx, DemoSequence.resolveStepIndex(step.offsetMs))
+            assertEquals(DemoBeat.ACTION, DemoSequence.resolveBeat(step.offsetMs, idx))
+            assertEquals(DemoBeat.ACTION, DemoSequence.resolveBeat(step.offsetMs + step.effectDelayMs - 1L, idx))
+            assertEquals(DemoBeat.EFFECT, DemoSequence.resolveBeat(step.offsetMs + step.effectDelayMs, idx))
             if (idx > 0) {
                 assertEquals(idx - 1, DemoSequence.resolveStepIndex(step.offsetMs - 1L))
             }

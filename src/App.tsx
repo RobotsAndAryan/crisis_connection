@@ -107,8 +107,11 @@ import {
   DEMO_SEQUENCE_STEPS,
   DEMO_TICK_INTERVAL_MS,
   DEMO_TOTAL_DURATION_MS,
+  DemoBeat,
+  DemoFocusTarget,
   DemoPlaybackState,
   DemoStepId,
+  resolveDemoBeat,
   resolveDemoStepIndex,
 } from './data/demoSequence';
 
@@ -204,10 +207,13 @@ export function App() {
   const [demoRunning, setDemoRunning] = useState(false);
   const [demoElapsedMs, setDemoElapsedMs] = useState(0);
   const [demoStepIndex, setDemoStepIndex] = useState(0);
+  const [demoBeat, setDemoBeat] = useState<DemoBeat>('action');
+  const [demoFocusTarget, setDemoFocusTarget] = useState<DemoFocusTarget | null>(null);
+  const [demoMinimizeBroadcasts, setDemoMinimizeBroadcasts] = useState<boolean | undefined>(undefined);
   const [extensionDemoDirective, setExtensionDemoDirective] =
     useState<ExtensionDemoDirective | null>(null);
   const demoStartedAtRef = useRef<number>(0);
-  const demoLastExecutedStepRef = useRef<number>(-1);
+  const demoLastExecutedBeatKeyRef = useRef<number>(-1);
   const demoDirectiveSeqRef = useRef<number>(0);
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -1645,118 +1651,197 @@ export function App() {
     showToast('Demo scenario reset across local cache, mesh, and cloud');
   };
 
-  const executeDemoStepRef = useRef<(stepId: DemoStepId) => void>(() => {});
-  executeDemoStepRef.current = (stepId: DemoStepId) => {
+  const executeDemoBeatRef = useRef<(stepId: DemoStepId, beat: DemoBeat) => void>(() => {});
+  executeDemoBeatRef.current = (stepId: DemoStepId, beat: DemoBeat) => {
     const pushExtDirective = (patch: Omit<ExtensionDemoDirective, 'seq'>) => {
       demoDirectiveSeqRef.current += 1;
       setExtensionDemoDirective({ seq: demoDirectiveSeqRef.current, ...patch });
     };
 
-    switch (stepId) {
-      case 'reset_baseline': {
-        setOperatingMode('BASE_CAMP_ONLINE');
-        handleResetDemo();
-        setActiveTab('map');
-        pushExtDirective({ tab: 'camps', expandProtocolId: '', minimizeBroadcasts: false });
-        break;
-      }
-      case 'live_bed_update': {
-        setActiveTab('map');
-        pushExtDirective({ tab: 'camps' });
-        const target = campsRef.current.find((c) => c.id === 'camp-east');
-        if (target && target.status !== 'DESTROYED') {
-          const nextBeds = Math.max(0, target.availableBeds - 2);
-          handleSubmitFieldReport({
-            campId: target.id,
-            campName: target.name,
-            workerId: deviceCallsign,
-            workerName: `${deviceCallsign} (Demo)`,
-            reportedBeds: nextBeds,
-            reportedSafety: target.safetyLevel,
-            reportedStatus: nextBeds <= 4 ? 'OVERCROWDED' : 'ACTIVE',
-            notes: 'Automated demo: live bed intake update (-2 beds).',
-            source: 'FIELD_WORKER',
+    const stepSpec = DEMO_SEQUENCE_STEPS.find((s) => s.id === stepId);
+    const nextFocus = stepSpec
+      ? beat === 'effect'
+        ? stepSpec.effectTarget
+        : stepSpec.actionTarget
+      : null;
+    setDemoFocusTarget(nextFocus);
+
+    if (beat === 'action') {
+      switch (stepId) {
+        case 'reset_baseline': {
+          setOperatingMode('BASE_CAMP_ONLINE');
+          handleResetDemo();
+          setDemoMinimizeBroadcasts(false);
+          setActiveTab('map');
+          pushExtDirective({
+            tab: 'camps',
+            selectCampId: 'camp-east',
+            expandProtocolId: '',
+            minimizeBroadcasts: false,
           });
+          break;
         }
-        break;
+        case 'live_bed_update': {
+          setActiveTab('map');
+          pushExtDirective({ tab: 'camps', selectCampId: 'camp-east' });
+          const target = campsRef.current.find((c) => c.id === 'camp-east');
+          if (target && target.status !== 'DESTROYED') {
+            const nextBeds = Math.max(0, target.availableBeds - 2);
+            handleSubmitFieldReport({
+              campId: target.id,
+              campName: target.name,
+              workerId: deviceCallsign,
+              workerName: `${deviceCallsign} (Demo)`,
+              reportedBeds: nextBeds,
+              reportedSafety: target.safetyLevel,
+              reportedStatus: nextBeds <= 4 ? 'OVERCROWDED' : 'ACTIVE',
+              notes: 'Automated demo: live bed intake update (-2 beds).',
+              source: 'FIELD_WORKER',
+            });
+          }
+          break;
+        }
+        case 'field_ai_specific': {
+          setActiveTab('field');
+          pushExtDirective({ tab: 'field', expandProtocolId: '' });
+          void handleSendFieldMessage({
+            query: 'What is the number of trauma kits in CAMP-01?',
+          });
+          break;
+        }
+        case 'offline_blackout': {
+          setOperatingMode('FIELD_OFFLINE');
+          showToast('Demo: Switched to Offline blackout mode');
+          break;
+        }
+        case 'offline_ai_superlative': {
+          setActiveTab('field');
+          pushExtDirective({ tab: 'field' });
+          void handleSendFieldMessage({
+            query: 'What is the camp with the least number of beds right now that is not destroyed?',
+          });
+          break;
+        }
+        case 'mesh_chat_send': {
+          setActiveTab('mesh');
+          setDemoMinimizeBroadcasts(false);
+          pushExtDirective({ tab: 'mesh', minimizeBroadcasts: false });
+          handleSendNearbyMeshMessage('Need trauma backup at East Gate', 'CRITICAL');
+          break;
+        }
+        case 'camp_destroyed_reroute': {
+          setActiveTab('map');
+          pushExtDirective({ tab: 'camps', selectCampId: 'camp-east' });
+          handleMarkCampDestroyed('camp-east');
+          break;
+        }
+        case 'protocols_cpr': {
+          setActiveTab('field');
+          pushExtDirective({ tab: 'field', expandProtocolId: 'proto-cpr' });
+          void handleSendFieldMessage({
+            query: 'Adult unresponsive and not breathing, give CPR steps',
+          });
+          break;
+        }
+        case 'online_broadcast_command': {
+          const seedEast = INITIAL_AID_CAMPS.find((c) => c.id === 'camp-east');
+          const currentEast = campsRef.current.find((c) => c.id === 'camp-east');
+          if (seedEast && currentEast) {
+            const restored: AidCamp = {
+              ...seedEast,
+              version: Math.max(currentEast.version, seedEast.version) + 1,
+              lastUpdated: new Date().toISOString(),
+              lastUpdatedBy: `${deviceCallsign} (Demo Restore)`,
+            };
+            setCamps((prev) => prev.map((c) => (c.id === 'camp-east' ? restored : c)));
+            broadcastCampOverBle(restored, { undoOverride: true });
+            void pushCampToFirestore(restored);
+          }
+          setOperatingMode('BASE_CAMP_ONLINE');
+          setDemoMinimizeBroadcasts(false);
+          setActiveTab('cloud');
+          pushExtDirective({ tab: 'mesh', minimizeBroadcasts: false });
+          void handleSendBaseCampBroadcast({
+            title: 'Demo Base Camp Dispatch',
+            message: 'Supply convoy arriving at CAMP-01 in 15 min — resume normal intake.',
+            severity: 'INFO',
+          }).catch(() => {});
+          break;
+        }
+        case 'mesh_cleanup_complete': {
+          setActiveTab('mesh');
+          setDemoMinimizeBroadcasts(true);
+          pushExtDirective({ tab: 'mesh', minimizeBroadcasts: true });
+          handleClearMeshMessages();
+          break;
+        }
       }
-      case 'field_ai_specific': {
-        setActiveTab('field');
-        pushExtDirective({ tab: 'field', expandProtocolId: '' });
-        void handleSendFieldMessage({
-          query: 'What is the number of trauma kits in CAMP-01?',
-        });
-        break;
-      }
+      return;
+    }
+
+    // Beat 2 ('effect'): scroll & focus where the action actually took effect in the app
+    switch (stepId) {
       case 'offline_blackout': {
-        setOperatingMode('FIELD_OFFLINE');
-        showToast('Demo: Switched to Offline blackout mode');
-        break;
-      }
-      case 'offline_ai_superlative': {
         setActiveTab('field');
         pushExtDirective({ tab: 'field' });
-        void handleSendFieldMessage({
-          query: 'What is the camp with the least number of beds right now that is not destroyed?',
-        });
-        break;
-      }
-      case 'mesh_chat_send': {
-        setActiveTab('mesh');
-        pushExtDirective({ tab: 'mesh', minimizeBroadcasts: false });
-        handleSendNearbyMeshMessage('Need trauma backup at East Gate', 'CRITICAL');
-        break;
-      }
-      case 'camp_destroyed_reroute': {
-        setActiveTab('map');
-        pushExtDirective({ tab: 'camps' });
-        handleMarkCampDestroyed('camp-east');
-        break;
-      }
-      case 'protocols_cpr': {
-        setActiveTab('field');
-        pushExtDirective({ tab: 'field', expandProtocolId: 'proto-cpr' });
-        void handleSendFieldMessage({
-          query: 'Adult unresponsive and not breathing, give CPR steps',
-        });
-        break;
-      }
-      case 'online_broadcast_command': {
-        // Restore CAMP-01 cleanly and reconnect Online for Base Camp Broadcast
-        const seedEast = INITIAL_AID_CAMPS.find((c) => c.id === 'camp-east');
-        const currentEast = campsRef.current.find((c) => c.id === 'camp-east');
-        if (seedEast && currentEast) {
-          const restored: AidCamp = {
-            ...seedEast,
-            version: Math.max(currentEast.version, seedEast.version) + 1,
-            lastUpdated: new Date().toISOString(),
-            lastUpdatedBy: `${deviceCallsign} (Demo Restore)`,
-          };
-          setCamps((prev) => prev.map((c) => (c.id === 'camp-east' ? restored : c)));
-          broadcastCampOverBle(restored, { undoOverride: true });
-          void pushCampToFirestore(restored);
-        }
-        setOperatingMode('BASE_CAMP_ONLINE');
-        setActiveTab('cloud');
-        pushExtDirective({ tab: 'mesh', minimizeBroadcasts: false });
-        void handleSendBaseCampBroadcast({
-          title: 'Demo Base Camp Dispatch',
-          message: 'Supply convoy arriving at CAMP-01 in 15 min — resume normal intake.',
-          severity: 'INFO',
-        }).catch(() => {
-          // If Firebase isn't configured in sandbox, still show local broadcast feedback cleanly
-        });
         break;
       }
       case 'mesh_cleanup_complete': {
-        pushExtDirective({ tab: 'mesh', minimizeBroadcasts: true });
-        handleClearMeshMessages();
         setActiveTab('map');
-        pushExtDirective({ tab: 'camps', minimizeBroadcasts: true });
+        pushExtDirective({ tab: 'camps', selectCampId: 'camp-east', minimizeBroadcasts: true });
         break;
       }
+      default:
+        break;
     }
   };
+
+  // Auto-scroll to the active demo target and highlight it cleanly without obscuring top panels
+  useEffect(() => {
+    const clearRings = () => {
+      document
+        .querySelectorAll('.demo-focus-ring, .demo-focus-ring-result')
+        .forEach((node) => node.classList.remove('demo-focus-ring', 'demo-focus-ring-result'));
+    };
+
+    if (!demoRunning || !demoFocusTarget) {
+      clearRings();
+      return;
+    }
+
+    let rafId = 0;
+    const timer = window.setTimeout(() => {
+      rafId = window.requestAnimationFrame(() => {
+        clearRings();
+        if (demoFocusTarget === 'map_overview' || demoFocusTarget === 'offline_status') {
+          const scrollBox = document.querySelector('[data-demo-scroll-container="true"]');
+          if (scrollBox) {
+            scrollBox.scrollTo({ top: 0, behavior: 'smooth' });
+          } else {
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }
+        }
+        const el = document.querySelector<HTMLElement>(`[data-demo-target="${demoFocusTarget}"]`);
+        if (el) {
+          el.classList.add(demoBeat === 'effect' ? 'demo-focus-ring-result' : 'demo-focus-ring');
+          if (demoFocusTarget !== 'offline_status') {
+            el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+          }
+          // If focusing a chat/messages scroll container, scroll its internal feed to the newest message
+          if (demoFocusTarget === 'field_ai_response') {
+            el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+          } else if (demoFocusTarget === 'mesh_chat_feed') {
+            el.scrollTo({ top: 0, behavior: 'smooth' });
+          }
+        }
+      });
+    }, 120);
+
+    return () => {
+      window.clearTimeout(timer);
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [demoRunning, demoFocusTarget, demoBeat, activeTab, messages.length, meshMessages.length]);
 
   useEffect(() => {
     if (!demoRunning) return;
@@ -1765,16 +1850,22 @@ export function App() {
       if (elapsed >= DEMO_TOTAL_DURATION_MS) {
         setDemoElapsedMs(DEMO_TOTAL_DURATION_MS);
         setDemoRunning(false);
+        setDemoFocusTarget(null);
         showToast('Synchronized 2:00 feature demo complete.');
         return;
       }
       setDemoElapsedMs(elapsed);
       const nextIdx = resolveDemoStepIndex(elapsed);
-      if (nextIdx !== demoLastExecutedStepRef.current) {
-        for (let idx = demoLastExecutedStepRef.current + 1; idx <= nextIdx; idx++) {
-          demoLastExecutedStepRef.current = idx;
+      const nextBeat = resolveDemoBeat(elapsed, nextIdx);
+      const nextBeatKey = nextIdx * 2 + (nextBeat === 'effect' ? 1 : 0);
+      if (nextBeatKey > demoLastExecutedBeatKeyRef.current) {
+        for (let key = demoLastExecutedBeatKeyRef.current + 1; key <= nextBeatKey; key++) {
+          demoLastExecutedBeatKeyRef.current = key;
+          const idx = Math.floor(key / 2);
+          const beat: DemoBeat = key % 2 === 0 ? 'action' : 'effect';
           setDemoStepIndex(idx);
-          executeDemoStepRef.current(DEMO_SEQUENCE_STEPS[idx].id);
+          setDemoBeat(beat);
+          executeDemoBeatRef.current(DEMO_SEQUENCE_STEPS[idx].id, beat);
         }
       }
     }, DEMO_TICK_INTERVAL_MS);
@@ -1784,21 +1875,25 @@ export function App() {
   const handleTogglePlayDemo = useCallback(() => {
     if (demoRunning) {
       setDemoRunning(false);
+      setDemoFocusTarget(null);
       showToast('Automated demo stopped.');
       return;
     }
     demoStartedAtRef.current = performance.now();
-    demoLastExecutedStepRef.current = 0;
+    demoLastExecutedBeatKeyRef.current = 0;
     setDemoElapsedMs(0);
     setDemoStepIndex(0);
+    setDemoBeat('action');
     setDemoRunning(true);
-    executeDemoStepRef.current(DEMO_SEQUENCE_STEPS[0].id);
+    executeDemoBeatRef.current(DEMO_SEQUENCE_STEPS[0].id, 'action');
   }, [demoRunning, showToast]);
 
   const demoPlayback: DemoPlaybackState = {
     running: demoRunning,
     elapsedMs: demoElapsedMs,
     stepIndex: demoStepIndex,
+    beat: demoBeat,
+    focusTarget: demoFocusTarget,
     step: DEMO_SEQUENCE_STEPS[demoStepIndex] ?? DEMO_SEQUENCE_STEPS[0],
     progress: computeDemoProgress(demoElapsedMs),
   };
@@ -1868,7 +1963,9 @@ export function App() {
           <div
             role="status"
             aria-live="polite"
-            className="fixed bottom-3 left-3 right-3 z-50 flex items-center justify-between gap-2 rounded-lg border border-control bg-surface px-3 py-2.5 text-xs font-medium text-ink-primary shadow-overlay"
+            className={`fixed left-3 right-3 z-50 flex items-center justify-between gap-2 rounded-lg border border-control bg-surface px-3 py-2.5 text-xs font-medium text-ink-primary shadow-overlay ${
+              demoRunning ? 'bottom-20' : 'bottom-3'
+            }`}
           >
             <span className="leading-snug">{toast.message}</span>
             {toast.actionLabel && toast.onAction && (
@@ -1922,9 +2019,11 @@ export function App() {
         onResetDemo={handleResetDemo}
       />
 
-      <DemoPlaybackBar playback={demoPlayback} onStop={handleTogglePlayDemo} />
-
-      <main className="mx-auto w-full max-w-[1600px] flex-1 px-4 py-4 lg:px-6">
+      <main
+        className={`mx-auto w-full max-w-[1600px] flex-1 px-4 py-4 lg:px-6 ${
+          demoRunning ? 'pb-24' : ''
+        }`}
+      >
         <ClosedLoopBanner
           operatingMode={operatingMode}
           activeTab={activeTab}
@@ -1995,6 +2094,7 @@ export function App() {
             bleLastError={bleState.lastError}
             onConnectBlePeer={handleConnectBlePeer}
             onDisconnectBlePeer={handleDisconnectBlePeer}
+            demoMinimizeBroadcasts={demoMinimizeBroadcasts}
           />
         )}
 
@@ -2020,6 +2120,8 @@ export function App() {
         )}
       </main>
 
+      <DemoPlaybackBar playback={demoPlayback} onStop={handleTogglePlayDemo} />
+
       <FirebaseDiagnosticsModal
         open={diagnosticsOpen}
         onClose={() => setDiagnosticsOpen(false)}
@@ -2043,7 +2145,9 @@ export function App() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-4 right-4 z-50 flex max-w-md items-center gap-3 rounded-lg border border-control bg-surface px-4 py-3 text-xs font-medium text-ink-primary shadow-overlay"
+          className={`fixed right-4 z-50 flex max-w-md items-center gap-3 rounded-lg border border-control bg-surface px-4 py-3 text-xs font-medium text-ink-primary shadow-overlay ${
+            demoRunning ? 'bottom-24' : 'bottom-4'
+          }`}
         >
           <span className="leading-snug">{toast.message}</span>
           {toast.actionLabel && toast.onAction && (

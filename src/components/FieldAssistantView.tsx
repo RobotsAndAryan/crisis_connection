@@ -258,7 +258,10 @@ export const FieldAssistantView: React.FC<FieldAssistantViewProps> = ({
         </div>
 
         {/* Context Status Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline bg-recessed/70 px-4 py-2 text-xs">
+        <div
+          data-demo-target="offline_ai_engine"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline bg-recessed/70 px-4 py-2 text-xs"
+        >
           <span className="inline-flex items-center gap-2 text-ink-secondary">
             <span
               className={`h-1.5 w-1.5 rounded-full ${isOffline ? 'bg-caution' : 'bg-safe'}`}
@@ -278,6 +281,7 @@ export const FieldAssistantView: React.FC<FieldAssistantViewProps> = ({
 
         {/* Chat Transcript */}
         <div
+          data-demo-target="field_ai_response"
           aria-live="polite"
           className="h-[310px] space-y-3 overflow-y-auto p-4 xl:h-[340px]"
         >
@@ -405,7 +409,7 @@ export const FieldAssistantView: React.FC<FieldAssistantViewProps> = ({
             </div>
           )}
 
-          <div className="flex items-center gap-2">
+          <div data-demo-target="field_ai_input" className="flex items-center gap-2 rounded-lg">
             <input
               ref={fileInputRef}
               type="file"
@@ -599,7 +603,10 @@ export const FieldAssistantView: React.FC<FieldAssistantViewProps> = ({
         </section>
 
         {/* Cached Emergency Protocols */}
-        <section className="rounded-xl border border-hairline bg-surface p-4">
+        <section
+          data-demo-target="protocol_cpr"
+          className="rounded-xl border border-hairline bg-surface p-4"
+        >
           <div className="mb-3 flex items-center justify-between">
             <h3 className="text-sm font-semibold text-ink-primary">Emergency protocols</h3>
             <span className="font-mono text-[11px] text-ink-muted">
@@ -659,7 +666,10 @@ export const FieldAssistantView: React.FC<FieldAssistantViewProps> = ({
                         ))}
                       </ol>
                       {proto.warnings.length > 0 && (
-                        <div className="mt-3 rounded-md border border-caution/30 bg-caution-dim/60 p-2.5 text-xs text-ink-primary">
+                        <div
+                          data-demo-target={proto.id === 'proto-cpr' ? 'protocol_cpr_warnings' : undefined}
+                          className="mt-3 rounded-md border border-caution/30 bg-caution-dim/60 p-2.5 text-xs text-ink-primary"
+                        >
                           <div className="mb-1 font-medium text-caution">Critical warnings</div>
                           <ul className="space-y-1 text-ink-secondary">
                             {proto.warnings.map((w, i) => (

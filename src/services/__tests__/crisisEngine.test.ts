@@ -41,6 +41,7 @@ import {
   DEMO_TICK_INTERVAL_MS,
   DEMO_TOTAL_DURATION_MS,
   formatDemoClock,
+  resolveDemoBeat,
   resolveDemoStepIndex,
 } from '../../data/demoSequence';
 
@@ -517,7 +518,12 @@ describe('Crisis Connection: Synchronized Cross-Platform Play Demo Timeline', ()
       const step = DEMO_SEQUENCE_STEPS[i];
       expect(step.offsetMs).toBe(cursor);
       expect(step.durationMs).toBeGreaterThan(0);
+      expect(step.effectDelayMs).toBeGreaterThan(0);
+      expect(step.effectDelayMs).toBeLessThan(step.durationMs);
       expect(resolveDemoStepIndex(step.offsetMs)).toBe(i);
+      expect(resolveDemoBeat(step.offsetMs, i)).toBe('action');
+      expect(resolveDemoBeat(step.offsetMs + step.effectDelayMs - 1, i)).toBe('action');
+      expect(resolveDemoBeat(step.offsetMs + step.effectDelayMs, i)).toBe('effect');
       if (i > 0) {
         expect(resolveDemoStepIndex(step.offsetMs - 1)).toBe(i - 1);
       }

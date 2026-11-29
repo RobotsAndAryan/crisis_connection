@@ -52,6 +52,7 @@ interface LocalMeshViewProps {
   bleLastError: string | null;
   onConnectBlePeer: () => void;
   onDisconnectBlePeer: (peerId: string) => void;
+  demoMinimizeBroadcasts?: boolean;
 }
 
 const regimeMeta: Record<
@@ -87,12 +88,19 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
   bleLastError,
   onConnectBlePeer,
   onDisconnectBlePeer,
+  demoMinimizeBroadcasts,
 }) => {
   const [draft, setDraft] = useState('');
   const [urgent, setUrgent] = useState(false);
   const [broadcastsMinimized, setBroadcastsMinimized] = useState(false);
   const [bcTitle, setBcTitle] = useState('Base Camp Announcement');
   const [bcBody, setBcBody] = useState('');
+
+  React.useEffect(() => {
+    if (demoMinimizeBroadcasts !== undefined) {
+      setBroadcastsMinimized(demoMinimizeBroadcasts);
+    }
+  }, [demoMinimizeBroadcasts]);
   const [bcSeverity, setBcSeverity] = useState<'INFO' | 'WARNING' | 'CRITICAL'>('WARNING');
   const [bcSending, setBcSending] = useState(false);
   const [bcError, setBcError] = useState<string | null>(null);
@@ -441,7 +449,10 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
 
       {/* Right 5 Columns: Base Camp Broadcasts + Nearby Mesh Messaging + Gossip Ledger + Lamport Version Vector */}
       <div className="flex flex-col gap-4 xl:col-span-5">
-        <section className="rounded-xl border border-hairline bg-surface p-4">
+        <section
+          data-demo-target="mesh_cleanup_controls"
+          className="rounded-xl border border-hairline bg-surface p-4"
+        >
           <div className="flex items-center justify-between gap-2">
             <button
               type="button"
@@ -646,11 +657,12 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
           </div>
 
           <form
+            data-demo-target="mesh_composer"
             onSubmit={(e) => {
               e.preventDefault();
               handleSend(draft);
             }}
-            className="mt-2.5 flex flex-col gap-2"
+            className="mt-2.5 flex flex-col gap-2 rounded-lg"
           >
             <div className="flex items-center gap-2">
               <button
@@ -689,6 +701,7 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
           </form>
 
           <div
+            data-demo-target="mesh_chat_feed"
             aria-live="polite"
             className="mt-3 max-h-[240px] overflow-y-auto rounded-lg border border-hairline bg-recessed"
           >

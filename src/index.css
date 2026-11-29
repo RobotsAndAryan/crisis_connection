@@ -212,3 +212,17 @@
     animation: none;
   }
 }
+
+.demo-focus-ring {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px rgba(78, 161, 243, 0.16);
+  transition: outline-color 180ms ease, box-shadow 180ms ease;
+}
+
+.demo-focus-ring-result {
+  outline: 2px solid var(--safe);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px rgba(76, 195, 138, 0.16);
+  transition: outline-color 180ms ease, box-shadow 180ms ease;
+}

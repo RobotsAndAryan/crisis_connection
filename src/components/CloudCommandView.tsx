@@ -282,7 +282,10 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
       )}
 
       {/* Base Camp Broadcast Dispatch (Online Base Camp -> all Wi-Fi/5G field units + BLE relay) */}
-      <section className="rounded-xl border border-hairline bg-surface p-4">
+      <section
+        data-demo-target="broadcast_dispatch"
+        className="rounded-xl border border-hairline bg-surface p-4"
+      >
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div>
             <div className="flex items-center gap-2">
@@ -391,7 +394,10 @@ export const CloudCommandView: React.FC<CloudCommandViewProps> = ({
         </form>
 
         {alerts.length > 0 && (
-          <div className="mt-3 divide-y divide-hairline overflow-hidden rounded-lg border border-hairline bg-recessed">
+          <div
+            data-demo-target="broadcast_history"
+            className="mt-3 divide-y divide-hairline overflow-hidden rounded-lg border border-hairline bg-recessed"
+          >
             {alerts.slice(0, 3).map((al) => (
               <div key={al.id} className="flex items-start justify-between gap-3 px-3 py-2 text-xs">
                 <div className="min-w-0">

@@ -279,7 +279,10 @@ export const TacticalMapView: React.FC<TacticalMapViewProps> = ({
     <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
       {/* Left 8 Columns: Sector Meridian Topographic Dispatch Map */}
       <div className="flex flex-col gap-4 xl:col-span-8">
-        <section className="overflow-hidden rounded-xl border border-hairline bg-surface">
+        <section
+          data-demo-target="map_overview"
+          className="overflow-hidden rounded-xl border border-hairline bg-surface"
+        >
           {/* Map Header Bar */}
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline px-4 py-3">
             <div className="flex items-center gap-2">
@@ -1013,7 +1016,10 @@ export const TacticalMapView: React.FC<TacticalMapViewProps> = ({
       {/* Right 4 Columns: Optimal Route Summary, Selected Camp Inspector, Sector Camp Table */}
       <div className="flex flex-col gap-4 xl:col-span-4">
         {/* Optimal Route Summary */}
-        <section className="rounded-xl border border-hairline bg-surface p-4">
+        <section
+          data-demo-target="optimal_route"
+          className="rounded-xl border border-hairline bg-surface p-4"
+        >
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-xs font-medium text-ink-secondary">Optimal evacuation route</h2>
             <span className="font-mono text-[11px] text-ink-muted">Offline Dijkstra</span>
@@ -1087,7 +1093,10 @@ export const TacticalMapView: React.FC<TacticalMapViewProps> = ({
 
         {/* Selected Camp Inspector */}
         {selectedCamp && (
-          <section className="rounded-xl border border-hairline bg-surface p-4">
+          <section
+            data-demo-target="selected_camp_controls"
+            className="rounded-xl border border-hairline bg-surface p-4"
+          >
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
@@ -1232,7 +1241,7 @@ export const TacticalMapView: React.FC<TacticalMapViewProps> = ({
             </div>
 
             {/* Action Buttons with Two-Step Confirmation on Destructive Action */}
-            <div className="mt-4 grid grid-cols-1 gap-2">
+            <div data-demo-target="camp_destroy_control" className="mt-4 grid grid-cols-1 gap-2 rounded-lg">
               <button
                 onClick={() => onOpenReportForCamp(selectedCamp.id)}
                 className="btn-secondary flex h-10 w-full items-center justify-center gap-2 rounded-lg text-xs font-medium sm:h-9"
@@ -1276,7 +1285,10 @@ export const TacticalMapView: React.FC<TacticalMapViewProps> = ({
         )}
 
         {/* All Sector Camps List */}
-        <section className="rounded-xl border border-hairline bg-surface p-4">
+        <section
+          data-demo-target="camps_list"
+          className="rounded-xl border border-hairline bg-surface p-4"
+        >
           <div className="mb-3 flex items-center justify-between">
             <h3 className="text-xs font-medium text-ink-secondary">Sector aid camps</h3>
             <span className="tabular font-mono text-[11px] text-ink-muted">

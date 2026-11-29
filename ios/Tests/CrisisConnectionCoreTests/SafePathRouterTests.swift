@@ -824,7 +824,12 @@ final class SafePathRouterTests: XCTestCase {
         for (idx, step) in DemoSequence.steps.enumerated() {
             XCTAssertEqual(step.offsetMs, cursor)
             XCTAssertGreaterThan(step.durationMs, 0)
+            XCTAssertGreaterThan(step.effectDelayMs, 0)
+            XCTAssertLessThan(step.effectDelayMs, step.durationMs)
             XCTAssertEqual(DemoSequence.resolveStepIndex(elapsedMs: step.offsetMs), idx)
+            XCTAssertEqual(DemoSequence.resolveBeat(elapsedMs: step.offsetMs, stepIndex: idx), .action)
+            XCTAssertEqual(DemoSequence.resolveBeat(elapsedMs: step.offsetMs + step.effectDelayMs - 1, stepIndex: idx), .action)
+            XCTAssertEqual(DemoSequence.resolveBeat(elapsedMs: step.offsetMs + step.effectDelayMs, stepIndex: idx), .effect)
             if idx > 0 {
                 XCTAssertEqual(DemoSequence.resolveStepIndex(elapsedMs: step.offsetMs - 1), idx - 1)
             }

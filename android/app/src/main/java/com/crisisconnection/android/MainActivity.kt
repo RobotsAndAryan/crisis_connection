@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -243,6 +244,8 @@ fun CrisisConnectionAndroidApp(
     var demoRunning by remember { mutableStateOf(false) }
     var demoElapsedMs by remember { mutableStateOf(0L) }
     var demoStepIndex by remember { mutableStateOf(0) }
+    var demoBeat by remember { mutableStateOf(DemoBeat.ACTION) }
+    var demoFocusTarget by remember { mutableStateOf<String?>(null) }
 
     val latestCamps by rememberUpdatedState(camps)
     val latestOfflineMode by rememberUpdatedState(offlineMode)
@@ -255,9 +258,12 @@ fun CrisisConnectionAndroidApp(
         }
     }
 
-    // Synchronized 2:00 (120,000 ms) cross-platform automated feature demo
+    // Synchronized 2:00 (120,000 ms) cross-platform automated feature demo with two-beat auto-scrolling
     LaunchedEffect(demoRunning) {
-        if (!demoRunning) return@LaunchedEffect
+        if (!demoRunning) {
+            demoFocusTarget = null
+            return@LaunchedEffect
+        }
 
         fun runDemoQuery(prompt: String, forceOffline: Boolean) {
             scope.launch {
@@ -285,155 +291,180 @@ fun CrisisConnectionAndroidApp(
             }
         }
 
-        fun executeStep(stepId: DemoStepId) {
-            when (stepId) {
-                DemoStepId.RESET_BASELINE -> {
-                    val nowMs = System.currentTimeMillis()
-                    val existingById = latestCamps.associateBy { it.id }
-                    val resetCamps = CrisisSeedData.initialCamps.map { seed ->
-                        val existing = existingById[seed.id]
-                        seed.copy(
-                            version = maxOf(existing?.version ?: seed.version, seed.version) + 1,
-                            lastUpdatedMs = nowMs
-                        )
-                    }
-                    if (networkSnapshot.hasUsableSignal) {
-                        offlineState = NetworkOfflinePolicy.onConfirmOnline(offlineState)
-                    }
-                    workerX = SafePathRouter.WORKER_X
-                    workerY = SafePathRouter.WORKER_Y
-                    selectedCampId = "camp-east"
-                    camps = resetCamps
-                    broadcastsMinimized = false
-                    activeTab = AndroidTab.CAMPS
-                }
-                DemoStepId.LIVE_BED_UPDATE -> {
-                    activeTab = AndroidTab.CAMPS
-                    selectedCampId = "camp-east"
-                    val target = latestCamps.firstOrNull { it.id == "camp-east" }
-                    if (target != null && target.status != "DESTROYED") {
-                        val nextBeds = (target.availableBeds - 2).coerceAtLeast(0)
+        fun executeBeat(stepSpec: DemoStepSpec, beat: DemoBeat) {
+            demoFocusTarget = if (beat == DemoBeat.EFFECT) stepSpec.effectTarget else stepSpec.actionTarget
+
+            if (beat == DemoBeat.ACTION) {
+                when (stepSpec.id) {
+                    DemoStepId.RESET_BASELINE -> {
                         val nowMs = System.currentTimeMillis()
-                        val updated = target.copy(
-                            availableBeds = nextBeds,
-                            status = if (nextBeds <= 4) "OVERCROWDED" else "ACTIVE",
-                            version = target.version + 1,
-                            lastUpdatedMs = nowMs
-                        )
-                        camps = latestCamps.map { if (it.id == target.id) updated else it }
-                        bleMesh.broadcastCamp(updated, undoOverride = false, timestampMs = nowMs)
-                        if (!latestOfflineMode) {
-                            scope.launch { repo.updateCampBeds(updated) }
+                        val existingById = latestCamps.associateBy { it.id }
+                        val resetCamps = CrisisSeedData.initialCamps.map { seed ->
+                            val existing = existingById[seed.id]
+                            seed.copy(
+                                version = maxOf(existing?.version ?: seed.version, seed.version) + 1,
+                                lastUpdatedMs = nowMs
+                            )
+                        }
+                        if (networkSnapshot.hasUsableSignal) {
+                            offlineState = NetworkOfflinePolicy.onConfirmOnline(offlineState)
+                        }
+                        workerX = SafePathRouter.WORKER_X
+                        workerY = SafePathRouter.WORKER_Y
+                        selectedCampId = "camp-east"
+                        camps = resetCamps
+                        broadcastsMinimized = false
+                        activeTab = AndroidTab.CAMPS
+                    }
+                    DemoStepId.LIVE_BED_UPDATE -> {
+                        activeTab = AndroidTab.CAMPS
+                        selectedCampId = "camp-east"
+                        val target = latestCamps.firstOrNull { it.id == "camp-east" }
+                        if (target != null && target.status != "DESTROYED") {
+                            val nextBeds = (target.availableBeds - 2).coerceAtLeast(0)
+                            val nowMs = System.currentTimeMillis()
+                            val updated = target.copy(
+                                availableBeds = nextBeds,
+                                status = if (nextBeds <= 4) "OVERCROWDED" else "ACTIVE",
+                                version = target.version + 1,
+                                lastUpdatedMs = nowMs
+                            )
+                            camps = latestCamps.map { if (it.id == target.id) updated else it }
+                            bleMesh.broadcastCamp(updated, undoOverride = false, timestampMs = nowMs)
+                            if (!latestOfflineMode) {
+                                scope.launch { repo.updateCampBeds(updated) }
+                            }
                         }
                     }
-                }
-                DemoStepId.FIELD_AI_SPECIFIC -> {
-                    activeTab = AndroidTab.FIELD_AI
-                    runDemoQuery(
-                        prompt = "What is the number of trauma kits in CAMP-01?",
-                        forceOffline = latestOfflineMode
-                    )
-                }
-                DemoStepId.OFFLINE_BLACKOUT -> {
-                    offlineState = NetworkOfflinePolicy.onSwitchToOffline(offlineState)
-                }
-                DemoStepId.OFFLINE_AI_SUPERLATIVE -> {
-                    activeTab = AndroidTab.FIELD_AI
-                    runDemoQuery(
-                        prompt = "What is the camp with the least number of beds right now that is not destroyed?",
-                        forceOffline = true
-                    )
-                }
-                DemoStepId.MESH_CHAT_SEND -> {
-                    activeTab = AndroidTab.MESH
-                    broadcastsMinimized = false
-                    val nowMs = System.currentTimeMillis()
-                    val packet = bleMesh.broadcastTextMessage(
-                        text = "Need trauma backup at East Gate",
-                        severity = "CRITICAL",
-                        isBroadcast = false,
-                        timestampMs = nowMs
-                    )
-                    if (packet != null) {
-                        val item = MeshChatItem(
-                            id = packet.m,
-                            sender = bleMesh.callsign,
-                            text = packet.txt,
+                    DemoStepId.FIELD_AI_SPECIFIC -> {
+                        activeTab = AndroidTab.FIELD_AI
+                        runDemoQuery(
+                            prompt = "What is the number of trauma kits in CAMP-01?",
+                            forceOffline = latestOfflineMode
+                        )
+                    }
+                    DemoStepId.OFFLINE_BLACKOUT -> {
+                        offlineState = NetworkOfflinePolicy.onSwitchToOffline(offlineState)
+                    }
+                    DemoStepId.OFFLINE_AI_SUPERLATIVE -> {
+                        activeTab = AndroidTab.FIELD_AI
+                        runDemoQuery(
+                            prompt = "What is the camp with the least number of beds right now that is not destroyed?",
+                            forceOffline = true
+                        )
+                    }
+                    DemoStepId.MESH_CHAT_SEND -> {
+                        activeTab = AndroidTab.MESH
+                        broadcastsMinimized = false
+                        meshDraft = "Need trauma backup at East Gate"
+                        meshUrgent = true
+                        val nowMs = System.currentTimeMillis()
+                        val packet = bleMesh.broadcastTextMessage(
+                            text = "Need trauma backup at East Gate",
                             severity = "CRITICAL",
                             isBroadcast = false,
-                            hops = packet.h,
-                            timestampMs = packet.t,
-                            isSelf = true,
-                            channelLabel = if (blePeerCount > 0) "Sent over BLE ($blePeerCount nearby)" else "Sent over BLE mesh"
+                            timestampMs = nowMs
                         )
-                        meshMessages = (listOf(item) + meshMessages).take(60)
+                        if (packet != null) {
+                            val item = MeshChatItem(
+                                id = packet.m,
+                                sender = bleMesh.callsign,
+                                text = packet.txt,
+                                severity = "CRITICAL",
+                                isBroadcast = false,
+                                hops = packet.h,
+                                timestampMs = packet.t,
+                                isSelf = true,
+                                channelLabel = if (blePeerCount > 0) "Sent over BLE ($blePeerCount nearby)" else "Sent over BLE mesh"
+                            )
+                            meshMessages = (listOf(item) + meshMessages).take(60)
+                        }
                     }
-                }
-                DemoStepId.CAMP_DESTROYED_REROUTE -> {
-                    activeTab = AndroidTab.CAMPS
-                    selectedCampId = "camp-east"
-                    val target = latestCamps.firstOrNull { it.id == "camp-east" }
-                    if (target != null) {
+                    DemoStepId.CAMP_DESTROYED_REROUTE -> {
+                        activeTab = AndroidTab.CAMPS
+                        selectedCampId = "camp-east"
+                        val target = latestCamps.firstOrNull { it.id == "camp-east" }
+                        if (target != null) {
+                            val nowMs = System.currentTimeMillis()
+                            val destroyedCamp = target.copy(
+                                status = "DESTROYED",
+                                availableBeds = 0,
+                                safetyLevel = 1,
+                                uncertaintyScore = 15,
+                                version = target.version + 3,
+                                lastUpdatedMs = nowMs
+                            )
+                            camps = latestCamps.map { if (it.id == target.id) destroyedCamp else it }
+                            bleMesh.broadcastCamp(destroyedCamp, undoOverride = false, timestampMs = nowMs)
+                        }
+                    }
+                    DemoStepId.PROTOCOLS_CPR -> {
+                        expandedProtocolId = "proto-cpr"
+                        activeTab = AndroidTab.PROTOCOLS
+                    }
+                    DemoStepId.ONLINE_BROADCAST_COMMAND -> {
                         val nowMs = System.currentTimeMillis()
-                        val destroyedCamp = target.copy(
-                            status = "DESTROYED",
-                            availableBeds = 0,
-                            safetyLevel = 1,
-                            uncertaintyScore = 15,
-                            version = target.version + 3,
+                        val seedEast = CrisisSeedData.initialCamps.first { it.id == "camp-east" }
+                        val curVer = latestCamps.firstOrNull { it.id == "camp-east" }?.version ?: seedEast.version
+                        val restored = seedEast.copy(
+                            version = maxOf(curVer, seedEast.version) + 1,
                             lastUpdatedMs = nowMs
                         )
-                        camps = latestCamps.map { if (it.id == target.id) destroyedCamp else it }
-                        bleMesh.broadcastCamp(destroyedCamp, undoOverride = false, timestampMs = nowMs)
+                        camps = latestCamps.map { if (it.id == "camp-east") restored else it }
+                        bleMesh.broadcastCamp(restored, undoOverride = true, timestampMs = nowMs)
+                        if (networkSnapshot.hasUsableSignal) {
+                            offlineState = NetworkOfflinePolicy.onConfirmOnline(offlineState)
+                            scope.launch { repo.restoreCamp(restored) }
+                        }
+                        val demoBroadcast = BaseCampBroadcast(
+                            id = "demo-bc-$nowMs",
+                            title = "Demo Base Camp Dispatch",
+                            message = "Supply convoy arriving at CAMP-01 in 15 min — resume normal intake.",
+                            severity = "INFO",
+                            source = "Base Camp Command",
+                            timestampMs = nowMs,
+                            acknowledged = false,
+                            viaBleRelay = false
+                        )
+                        broadcasts = (listOf(demoBroadcast) + latestBroadcasts).take(30)
+                        broadcastsMinimized = false
+                        activeTab = AndroidTab.MESH
+                    }
+                    DemoStepId.MESH_CLEANUP_COMPLETE -> {
+                        activeTab = AndroidTab.MESH
+                        broadcastsMinimized = true
+                        meshMessages = emptyList()
+                        meshDraft = ""
+                        meshUrgent = false
                     }
                 }
-                DemoStepId.PROTOCOLS_CPR -> {
-                    expandedProtocolId = "proto-cpr"
-                    activeTab = AndroidTab.PROTOCOLS
+                return
+            }
+
+            // Beat 2 (EFFECT): navigate / scroll to where the action took effect
+            when (stepSpec.id) {
+                DemoStepId.OFFLINE_BLACKOUT -> {
+                    activeTab = AndroidTab.FIELD_AI
                 }
-                DemoStepId.ONLINE_BROADCAST_COMMAND -> {
-                    val nowMs = System.currentTimeMillis()
-                    val seedEast = CrisisSeedData.initialCamps.first { it.id == "camp-east" }
-                    val curVer = latestCamps.firstOrNull { it.id == "camp-east" }?.version ?: seedEast.version
-                    val restored = seedEast.copy(
-                        version = maxOf(curVer, seedEast.version) + 1,
-                        lastUpdatedMs = nowMs
-                    )
-                    camps = latestCamps.map { if (it.id == "camp-east") restored else it }
-                    bleMesh.broadcastCamp(restored, undoOverride = true, timestampMs = nowMs)
-                    if (networkSnapshot.hasUsableSignal) {
-                        offlineState = NetworkOfflinePolicy.onConfirmOnline(offlineState)
-                        scope.launch { repo.restoreCamp(restored) }
-                    }
-                    val demoBroadcast = BaseCampBroadcast(
-                        id = "demo-bc-$nowMs",
-                        title = "Demo Base Camp Dispatch",
-                        message = "Supply convoy arriving at CAMP-01 in 15 min — resume normal intake.",
-                        severity = "INFO",
-                        source = "Base Camp Command",
-                        timestampMs = nowMs,
-                        acknowledged = false,
-                        viaBleRelay = false
-                    )
-                    broadcasts = (listOf(demoBroadcast) + latestBroadcasts).take(30)
-                    broadcastsMinimized = false
-                    activeTab = AndroidTab.MESH
+                DemoStepId.MESH_CHAT_SEND -> {
+                    meshDraft = ""
+                    meshUrgent = false
                 }
                 DemoStepId.MESH_CLEANUP_COMPLETE -> {
-                    broadcastsMinimized = true
-                    meshMessages = emptyList()
                     activeTab = AndroidTab.CAMPS
                 }
+                else -> Unit
             }
         }
 
         val startedAt = SystemClock.elapsedRealtime()
-        var lastExecuted = -1
+        var lastExecutedBeatKey = -1
         while (demoRunning) {
             val elapsed = SystemClock.elapsedRealtime() - startedAt
             if (elapsed >= DemoSequence.TOTAL_DURATION_MS) {
                 demoElapsedMs = DemoSequence.TOTAL_DURATION_MS
                 demoRunning = false
+                demoFocusTarget = null
                 scope.launch {
                     snackbarHostState.showSnackbar("Synchronized 2:00 feature demo complete.")
                 }
@@ -441,11 +472,16 @@ fun CrisisConnectionAndroidApp(
             }
             demoElapsedMs = elapsed
             val nextIdx = DemoSequence.resolveStepIndex(elapsed)
-            if (nextIdx > lastExecuted) {
-                for (idx in (lastExecuted + 1)..nextIdx) {
-                    lastExecuted = idx
+            val nextBeat = DemoSequence.resolveBeat(elapsed, nextIdx)
+            val nextBeatKey = nextIdx * 2 + if (nextBeat == DemoBeat.EFFECT) 1 else 0
+            if (nextBeatKey > lastExecutedBeatKey) {
+                for (key in (lastExecutedBeatKey + 1)..nextBeatKey) {
+                    lastExecutedBeatKey = key
+                    val idx = key / 2
+                    val beat = if (key % 2 == 0) DemoBeat.ACTION else DemoBeat.EFFECT
                     demoStepIndex = idx
-                    executeStep(DemoSequence.steps[idx].id)
+                    demoBeat = beat
+                    executeBeat(DemoSequence.steps[idx], beat)
                 }
             }
             delay(DemoSequence.TICK_INTERVAL_MS)
@@ -951,23 +987,36 @@ fun CrisisConnectionAndroidApp(
                 )
             },
             bottomBar = {
-                if (!useRail) {
-                    NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
-                        AndroidTab.entries.forEach { tab ->
-                            NavigationBarItem(
-                                selected = activeTab == tab,
-                                onClick = { activeTab = tab },
-                                icon = {
-                                    if (tab == AndroidTab.MESH && unreadCommsCount > 0) {
-                                        BadgedBox(badge = { Badge { Text("$unreadCommsCount") } }) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    if (demoRunning) {
+                        DemoPlaybackBanner(
+                            stepIndex = demoStepIndex,
+                            beat = demoBeat,
+                            elapsedMs = demoElapsedMs,
+                            onStop = {
+                                demoRunning = false
+                                demoFocusTarget = null
+                            }
+                        )
+                    }
+                    if (!useRail) {
+                        NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                            AndroidTab.entries.forEach { tab ->
+                                NavigationBarItem(
+                                    selected = activeTab == tab,
+                                    onClick = { activeTab = tab },
+                                    icon = {
+                                        if (tab == AndroidTab.MESH && unreadCommsCount > 0) {
+                                            BadgedBox(badge = { Badge { Text("$unreadCommsCount") } }) {
+                                                Icon(tab.icon, contentDescription = null)
+                                            }
+                                        } else {
                                             Icon(tab.icon, contentDescription = null)
                                         }
-                                    } else {
-                                        Icon(tab.icon, contentDescription = null)
-                                    }
-                                },
-                                label = { Text(tab.label) }
-                            )
+                                    },
+                                    label = { Text(tab.label) }
+                                )
+                            }
                         }
                     }
                 }
@@ -1019,13 +1068,6 @@ fun CrisisConnectionAndroidApp(
                 }
 
                 Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                    if (demoRunning) {
-                        DemoPlaybackBanner(
-                            stepIndex = demoStepIndex,
-                            elapsedMs = demoElapsedMs,
-                            onStop = { demoRunning = false }
-                        )
-                    }
                     if (activeBannerBroadcast != null && activeTab != AndroidTab.MESH) {
                         BaseCampBroadcastBanner(
                             broadcast = activeBannerBroadcast,
@@ -1052,6 +1094,8 @@ fun CrisisConnectionAndroidApp(
                                 blePeerCount = blePeerCount,
                                 bleCallsign = bleMesh.callsign,
                                 lastMeshEvent = lastMeshEvent,
+                                demoFocusTarget = demoFocusTarget,
+                                demoBeat = demoBeat,
                                 onBlePillClick = handleBlePillClick,
                                 onSelectCamp = { selectedCampId = it },
                                 onMoveWorker = { nextX, nextY ->
@@ -1101,6 +1145,8 @@ fun CrisisConnectionAndroidApp(
                                 messages = meshMessages,
                                 draft = meshDraft,
                                 urgent = meshUrgent,
+                                demoFocusTarget = demoFocusTarget,
+                                demoBeat = demoBeat,
                                 onBlePillClick = handleBlePillClick,
                                 onToggleBroadcastsMinimized = {
                                     broadcastsMinimized = !broadcastsMinimized
@@ -1158,6 +1204,8 @@ fun CrisisConnectionAndroidApp(
                                 aiEngineStatus = aiEngineStatus,
                                 offlineMode = offlineMode,
                                 asking = asking,
+                                demoFocusTarget = demoFocusTarget,
+                                demoBeat = demoBeat,
                                 onQueryChange = { query = it },
                                 onDownloadLocalGemma = {
                                     scope.launch {
@@ -1200,6 +1248,8 @@ fun CrisisConnectionAndroidApp(
 
                             AndroidTab.PROTOCOLS -> ProtocolsScreen(
                                 expandedProtocolId = expandedProtocolId,
+                                demoFocusTarget = demoFocusTarget,
+                                demoBeat = demoBeat,
                                 onToggleProtocol = { id ->
                                     expandedProtocolId = if (expandedProtocolId == id) "" else id
                                 },
@@ -1408,6 +1458,8 @@ private fun CampsScreen(
     blePeerCount: Int,
     bleCallsign: String,
     lastMeshEvent: String?,
+    demoFocusTarget: String?,
+    demoBeat: DemoBeat,
     onBlePillClick: () -> Unit,
     onSelectCamp: (String) -> Unit,
     onMoveWorker: (Double, Double) -> Unit,
@@ -1416,8 +1468,24 @@ private fun CampsScreen(
     onRequestDestroy: (AidCampRecord) -> Unit
 ) {
     val semantic = LocalCrisisColors.current
+    val listState = rememberLazyListState()
+    val focusAccent = if (demoBeat == DemoBeat.EFFECT) semantic.safe else MaterialTheme.colorScheme.secondary
+
+    LaunchedEffect(demoFocusTarget, useRail) {
+        val targetIndex = when (demoFocusTarget) {
+            "map_overview", "offline_status" -> 0
+            "optimal_route" -> if (useRail) 1 else 2
+            "selected_camp_controls", "camp_destroy_control" -> if (useRail) 3 else 4
+            "camps_list" -> if (useRail) 4 else 5
+            else -> null
+        }
+        if (targetIndex != null) {
+            listState.animateScrollToItem(targetIndex)
+        }
+    }
 
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -1498,10 +1566,14 @@ private fun CampsScreen(
 
         // Focused Selected Camp Card
         item {
+            val selectedFocused = demoFocusTarget == "selected_camp_controls" || demoFocusTarget == "camp_destroy_control"
             Surface(
                 color = MaterialTheme.colorScheme.surface,
                 shape = MaterialTheme.shapes.large,
-                border = BorderStroke(1.dp, semantic.hairline),
+                border = BorderStroke(
+                    if (selectedFocused) 2.dp else 1.dp,
+                    if (selectedFocused) focusAccent else semantic.hairline
+                ),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
@@ -1653,6 +1725,8 @@ private fun FieldAiScreen(
     aiEngineStatus: AiEngineStatus,
     offlineMode: Boolean,
     asking: Boolean,
+    demoFocusTarget: String?,
+    demoBeat: DemoBeat,
     onQueryChange: (String) -> Unit,
     onDownloadLocalGemma: () -> Unit,
     onCancelLocalGemmaDownload: () -> Unit,
@@ -1660,6 +1734,21 @@ private fun FieldAiScreen(
     onRunQuery: (String) -> Unit
 ) {
     val semantic = LocalCrisisColors.current
+    val listState = rememberLazyListState()
+    val focusAccent = if (demoBeat == DemoBeat.EFFECT) semantic.safe else MaterialTheme.colorScheme.secondary
+
+    LaunchedEffect(demoFocusTarget) {
+        val targetIndex = when (demoFocusTarget) {
+            "offline_status", "offline_ai_engine" -> 0
+            "field_ai_input" -> 2
+            "field_ai_response" -> 4
+            else -> null
+        }
+        if (targetIndex != null) {
+            listState.animateScrollToItem(targetIndex)
+        }
+    }
+
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val dismissKeyboard: () -> Unit = {
@@ -1693,6 +1782,7 @@ private fun FieldAiScreen(
     )
 
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxSize()
             .imePadding()
@@ -1883,10 +1973,14 @@ private fun FieldAiScreen(
                 null -> semantic.mutedInk
             }
 
+            val responseFocused = demoFocusTarget == "field_ai_response"
             Surface(
                 color = MaterialTheme.colorScheme.surface,
                 shape = MaterialTheme.shapes.large,
-                border = BorderStroke(1.dp, semantic.hairline),
+                border = BorderStroke(
+                    if (responseFocused) 2.dp else 1.dp,
+                    if (responseFocused) focusAccent else semantic.hairline
+                ),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
@@ -1931,12 +2025,25 @@ private fun FieldAiScreen(
 @Composable
 private fun ProtocolsScreen(
     expandedProtocolId: String,
+    demoFocusTarget: String?,
+    demoBeat: DemoBeat,
     onToggleProtocol: (String) -> Unit,
     onAskAboutProtocol: (String) -> Unit
 ) {
     val semantic = LocalCrisisColors.current
+    val listState = rememberLazyListState()
+    val focusAccent = if (demoBeat == DemoBeat.EFFECT) semantic.safe else MaterialTheme.colorScheme.secondary
+
+    LaunchedEffect(demoFocusTarget) {
+        when (demoFocusTarget) {
+            "protocol_cpr" -> listState.animateScrollToItem(0, 0)
+            "protocol_cpr_warnings" -> listState.animateScrollToItem(0, 360)
+            else -> Unit
+        }
+    }
 
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -1950,10 +2057,15 @@ private fun ProtocolsScreen(
             }
             val sevLabel = proto.severity.lowercase().replaceFirstChar { it.uppercase() }
 
+            val protoFocused = proto.id == "proto-cpr" &&
+                (demoFocusTarget == "protocol_cpr" || demoFocusTarget == "protocol_cpr_warnings")
             Surface(
                 color = MaterialTheme.colorScheme.surface,
                 shape = MaterialTheme.shapes.large,
-                border = BorderStroke(1.dp, semantic.hairline),
+                border = BorderStroke(
+                    if (protoFocused) 2.dp else 1.dp,
+                    if (protoFocused) focusAccent else semantic.hairline
+                ),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column {
@@ -2042,24 +2154,33 @@ private fun ProtocolsScreen(
 @Composable
 private fun DemoPlaybackBanner(
     stepIndex: Int,
+    beat: DemoBeat,
     elapsedMs: Long,
     onStop: () -> Unit
 ) {
     val semantic = LocalCrisisColors.current
     val step = DemoSequence.steps.getOrElse(stepIndex) { DemoSequence.steps.first() }
     val progress = DemoSequence.computeProgress(elapsedMs)
+    val isEffect = beat == DemoBeat.EFFECT
+    val accent = if (isEffect) semantic.safe else MaterialTheme.colorScheme.secondary
+    val activeCaption = if (isEffect) step.effectCaption else step.actionCaption
 
     Surface(
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
+            LinearProgressIndicator(
+                progress = { progress },
+                color = accent,
+                modifier = Modifier.fillMaxWidth()
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -2082,6 +2203,18 @@ private fun DemoPlaybackBanner(
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )
                     }
+                    Surface(
+                        color = accent.copy(alpha = 0.16f),
+                        shape = MaterialTheme.shapes.small
+                    ) {
+                        Text(
+                            text = if (isEffect) "RESULT" else "ACTION",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = accent,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                        )
+                    }
                     Text(
                         text = step.title,
                         style = MaterialTheme.typography.labelLarge,
@@ -2092,7 +2225,7 @@ private fun DemoPlaybackBanner(
                 }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
                         text = "${DemoSequence.formatClock(elapsedMs)} / ${DemoSequence.formatClock(DemoSequence.TOTAL_DURATION_MS)}",
@@ -2102,7 +2235,7 @@ private fun DemoPlaybackBanner(
                     TextButton(
                         onClick = onStop,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.heightIn(min = 32.dp)
+                        modifier = Modifier.heightIn(min = 30.dp)
                     ) {
                         Text(
                             text = "Stop",
@@ -2114,15 +2247,11 @@ private fun DemoPlaybackBanner(
                 }
             }
             Text(
-                text = step.caption,
+                text = activeCaption,
                 style = MaterialTheme.typography.bodySmall,
                 color = semantic.mutedInk,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
-            )
-            LinearProgressIndicator(
-                progress = { progress },
-                modifier = Modifier.fillMaxWidth()
             )
         }
     }
@@ -2205,6 +2334,8 @@ private fun MeshCommsScreen(
     messages: List<MeshChatItem>,
     draft: String,
     urgent: Boolean,
+    demoFocusTarget: String?,
+    demoBeat: DemoBeat,
     onBlePillClick: () -> Unit,
     onToggleBroadcastsMinimized: () -> Unit,
     onClearMessages: () -> Unit,
@@ -2213,6 +2344,21 @@ private fun MeshCommsScreen(
     onSendMessage: (String, Boolean) -> Unit
 ) {
     val semantic = LocalCrisisColors.current
+    val listState = rememberLazyListState()
+    val focusAccent = if (demoBeat == DemoBeat.EFFECT) semantic.safe else MaterialTheme.colorScheme.secondary
+
+    LaunchedEffect(demoFocusTarget) {
+        val targetIndex = when (demoFocusTarget) {
+            "broadcast_dispatch", "broadcast_history", "mesh_cleanup_controls" -> 1
+            "mesh_composer" -> 2
+            "mesh_chat_feed" -> 3
+            else -> null
+        }
+        if (targetIndex != null) {
+            listState.animateScrollToItem(targetIndex)
+        }
+    }
+
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
     var showAllBroadcasts by remember { mutableStateOf(false) }
@@ -2241,6 +2387,7 @@ private fun MeshCommsScreen(
     )
 
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxSize()
             .imePadding()
@@ -2283,10 +2430,16 @@ private fun MeshCommsScreen(
 
         // Base Camp Broadcasts section (clean history cards + minimize toggle)
         item {
+            val bcFocused = demoFocusTarget == "broadcast_dispatch" ||
+                demoFocusTarget == "broadcast_history" ||
+                demoFocusTarget == "mesh_cleanup_controls"
             Surface(
                 color = MaterialTheme.colorScheme.surface,
                 shape = MaterialTheme.shapes.large,
-                border = BorderStroke(1.dp, semantic.hairline),
+                border = BorderStroke(
+                    if (bcFocused) 2.dp else 1.dp,
+                    if (bcFocused) focusAccent else semantic.hairline
+                ),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
@@ -2478,10 +2631,14 @@ private fun MeshCommsScreen(
 
         // Nearby Mesh Messaging composer (peer-to-peer BLE, works offline & online)
         item {
+            val composerFocused = demoFocusTarget == "mesh_composer"
             Surface(
                 color = MaterialTheme.colorScheme.surface,
                 shape = MaterialTheme.shapes.large,
-                border = BorderStroke(1.dp, semantic.hairline),
+                border = BorderStroke(
+                    if (composerFocused) 2.dp else 1.dp,
+                    if (composerFocused) focusAccent else semantic.hairline
+                ),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
