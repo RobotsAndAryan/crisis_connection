@@ -1,6 +1,7 @@
 package com.crisisconnection.android
 
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -48,9 +49,11 @@ import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.Map
 import androidx.compose.material.icons.outlined.MedicalServices
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.QuestionAnswer
 import androidx.compose.material.icons.outlined.ReportProblem
 import androidx.compose.material.icons.outlined.RestartAlt
+import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -115,6 +118,7 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private enum class AndroidTab(val label: String, val icon: ImageVector) {
@@ -236,6 +240,10 @@ fun CrisisConnectionAndroidApp(
     var meshDraft by remember { mutableStateOf("") }
     var meshUrgent by remember { mutableStateOf(false) }
 
+    var demoRunning by remember { mutableStateOf(false) }
+    var demoElapsedMs by remember { mutableStateOf(0L) }
+    var demoStepIndex by remember { mutableStateOf(0) }
+
     val latestCamps by rememberUpdatedState(camps)
     val latestOfflineMode by rememberUpdatedState(offlineMode)
     val latestActiveTab by rememberUpdatedState(activeTab)
@@ -244,6 +252,203 @@ fun CrisisConnectionAndroidApp(
     LaunchedEffect(activeTab) {
         if (activeTab == AndroidTab.MESH) {
             unreadCommsCount = 0
+        }
+    }
+
+    // Synchronized 2:00 (120,000 ms) cross-platform automated feature demo
+    LaunchedEffect(demoRunning) {
+        if (!demoRunning) return@LaunchedEffect
+
+        fun runDemoQuery(prompt: String, forceOffline: Boolean) {
+            scope.launch {
+                asking = true
+                query = prompt
+                runCatching {
+                    val res = repo.askFieldAssistant(
+                        query = prompt,
+                        camps = latestCamps,
+                        offlineStrict = forceOffline,
+                        workerX = workerX,
+                        workerY = workerY
+                    )
+                    answer = res.text
+                    sourceLabel = res.sourceLabel
+                    engineDetail = res.engineDetail
+                    responseTier = res.tier
+                }.onFailure { err ->
+                    answer = "Unable to answer right now: ${err.message}"
+                    sourceLabel = HybridAiRepository.SOURCE_OFFLINE_RULES
+                    engineDetail = err.message ?: "Unexpected query error"
+                    responseTier = AiInferenceTier.OFFLINE_RULES
+                }
+                asking = false
+            }
+        }
+
+        fun executeStep(stepId: DemoStepId) {
+            when (stepId) {
+                DemoStepId.RESET_BASELINE -> {
+                    val nowMs = System.currentTimeMillis()
+                    val existingById = latestCamps.associateBy { it.id }
+                    val resetCamps = CrisisSeedData.initialCamps.map { seed ->
+                        val existing = existingById[seed.id]
+                        seed.copy(
+                            version = maxOf(existing?.version ?: seed.version, seed.version) + 1,
+                            lastUpdatedMs = nowMs
+                        )
+                    }
+                    if (networkSnapshot.hasUsableSignal) {
+                        offlineState = NetworkOfflinePolicy.onConfirmOnline(offlineState)
+                    }
+                    workerX = SafePathRouter.WORKER_X
+                    workerY = SafePathRouter.WORKER_Y
+                    selectedCampId = "camp-east"
+                    camps = resetCamps
+                    broadcastsMinimized = false
+                    activeTab = AndroidTab.CAMPS
+                }
+                DemoStepId.LIVE_BED_UPDATE -> {
+                    activeTab = AndroidTab.CAMPS
+                    selectedCampId = "camp-east"
+                    val target = latestCamps.firstOrNull { it.id == "camp-east" }
+                    if (target != null && target.status != "DESTROYED") {
+                        val nextBeds = (target.availableBeds - 2).coerceAtLeast(0)
+                        val nowMs = System.currentTimeMillis()
+                        val updated = target.copy(
+                            availableBeds = nextBeds,
+                            status = if (nextBeds <= 4) "OVERCROWDED" else "ACTIVE",
+                            version = target.version + 1,
+                            lastUpdatedMs = nowMs
+                        )
+                        camps = latestCamps.map { if (it.id == target.id) updated else it }
+                        bleMesh.broadcastCamp(updated, undoOverride = false, timestampMs = nowMs)
+                        if (!latestOfflineMode) {
+                            scope.launch { repo.updateCampBeds(updated) }
+                        }
+                    }
+                }
+                DemoStepId.FIELD_AI_SPECIFIC -> {
+                    activeTab = AndroidTab.FIELD_AI
+                    runDemoQuery(
+                        prompt = "What is the number of trauma kits in CAMP-01?",
+                        forceOffline = latestOfflineMode
+                    )
+                }
+                DemoStepId.OFFLINE_BLACKOUT -> {
+                    offlineState = NetworkOfflinePolicy.onSwitchToOffline(offlineState)
+                }
+                DemoStepId.OFFLINE_AI_SUPERLATIVE -> {
+                    activeTab = AndroidTab.FIELD_AI
+                    runDemoQuery(
+                        prompt = "What is the camp with the least number of beds right now that is not destroyed?",
+                        forceOffline = true
+                    )
+                }
+                DemoStepId.MESH_CHAT_SEND -> {
+                    activeTab = AndroidTab.MESH
+                    broadcastsMinimized = false
+                    val nowMs = System.currentTimeMillis()
+                    val packet = bleMesh.broadcastTextMessage(
+                        text = "Need trauma backup at East Gate",
+                        severity = "CRITICAL",
+                        isBroadcast = false,
+                        timestampMs = nowMs
+                    )
+                    if (packet != null) {
+                        val item = MeshChatItem(
+                            id = packet.m,
+                            sender = bleMesh.callsign,
+                            text = packet.txt,
+                            severity = "CRITICAL",
+                            isBroadcast = false,
+                            hops = packet.h,
+                            timestampMs = packet.t,
+                            isSelf = true,
+                            channelLabel = if (blePeerCount > 0) "Sent over BLE ($blePeerCount nearby)" else "Sent over BLE mesh"
+                        )
+                        meshMessages = (listOf(item) + meshMessages).take(60)
+                    }
+                }
+                DemoStepId.CAMP_DESTROYED_REROUTE -> {
+                    activeTab = AndroidTab.CAMPS
+                    selectedCampId = "camp-east"
+                    val target = latestCamps.firstOrNull { it.id == "camp-east" }
+                    if (target != null) {
+                        val nowMs = System.currentTimeMillis()
+                        val destroyedCamp = target.copy(
+                            status = "DESTROYED",
+                            availableBeds = 0,
+                            safetyLevel = 1,
+                            uncertaintyScore = 15,
+                            version = target.version + 3,
+                            lastUpdatedMs = nowMs
+                        )
+                        camps = latestCamps.map { if (it.id == target.id) destroyedCamp else it }
+                        bleMesh.broadcastCamp(destroyedCamp, undoOverride = false, timestampMs = nowMs)
+                    }
+                }
+                DemoStepId.PROTOCOLS_CPR -> {
+                    expandedProtocolId = "proto-cpr"
+                    activeTab = AndroidTab.PROTOCOLS
+                }
+                DemoStepId.ONLINE_BROADCAST_COMMAND -> {
+                    val nowMs = System.currentTimeMillis()
+                    val seedEast = CrisisSeedData.initialCamps.first { it.id == "camp-east" }
+                    val curVer = latestCamps.firstOrNull { it.id == "camp-east" }?.version ?: seedEast.version
+                    val restored = seedEast.copy(
+                        version = maxOf(curVer, seedEast.version) + 1,
+                        lastUpdatedMs = nowMs
+                    )
+                    camps = latestCamps.map { if (it.id == "camp-east") restored else it }
+                    bleMesh.broadcastCamp(restored, undoOverride = true, timestampMs = nowMs)
+                    if (networkSnapshot.hasUsableSignal) {
+                        offlineState = NetworkOfflinePolicy.onConfirmOnline(offlineState)
+                        scope.launch { repo.restoreCamp(restored) }
+                    }
+                    val demoBroadcast = BaseCampBroadcast(
+                        id = "demo-bc-$nowMs",
+                        title = "Demo Base Camp Dispatch",
+                        message = "Supply convoy arriving at CAMP-01 in 15 min — resume normal intake.",
+                        severity = "INFO",
+                        source = "Base Camp Command",
+                        timestampMs = nowMs,
+                        acknowledged = false,
+                        viaBleRelay = false
+                    )
+                    broadcasts = (listOf(demoBroadcast) + latestBroadcasts).take(30)
+                    broadcastsMinimized = false
+                    activeTab = AndroidTab.MESH
+                }
+                DemoStepId.MESH_CLEANUP_COMPLETE -> {
+                    broadcastsMinimized = true
+                    meshMessages = emptyList()
+                    activeTab = AndroidTab.CAMPS
+                }
+            }
+        }
+
+        val startedAt = SystemClock.elapsedRealtime()
+        var lastExecuted = -1
+        while (demoRunning) {
+            val elapsed = SystemClock.elapsedRealtime() - startedAt
+            if (elapsed >= DemoSequence.TOTAL_DURATION_MS) {
+                demoElapsedMs = DemoSequence.TOTAL_DURATION_MS
+                demoRunning = false
+                scope.launch {
+                    snackbarHostState.showSnackbar("Synchronized 2:00 feature demo complete.")
+                }
+                break
+            }
+            demoElapsedMs = elapsed
+            val nextIdx = DemoSequence.resolveStepIndex(elapsed)
+            if (nextIdx > lastExecuted) {
+                for (idx in (lastExecuted + 1)..nextIdx) {
+                    lastExecuted = idx
+                    demoStepIndex = idx
+                    executeStep(DemoSequence.steps[idx].id)
+                }
+            }
+            delay(DemoSequence.TICK_INTERVAL_MS)
         }
     }
 
@@ -686,6 +891,30 @@ fun CrisisConnectionAndroidApp(
                         }
                     },
                     actions = {
+                        TextButton(
+                            onClick = {
+                                if (demoRunning) {
+                                    demoRunning = false
+                                } else {
+                                    demoElapsedMs = 0L
+                                    demoStepIndex = 0
+                                    demoRunning = true
+                                }
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (demoRunning) Icons.Outlined.Stop else Icons.Outlined.PlayArrow,
+                                contentDescription = if (demoRunning) "Stop demo" else "Play demo",
+                                modifier = Modifier.size(18.dp),
+                                tint = if (demoRunning) semantic.hazard else MaterialTheme.colorScheme.secondary
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (demoRunning) "Stop" else "Demo",
+                                color = if (demoRunning) semantic.hazard else MaterialTheme.colorScheme.secondary
+                            )
+                        }
                         IconButton(
                             onClick = { showResetConfirm = true },
                             modifier = Modifier.size(48.dp)
@@ -790,6 +1019,13 @@ fun CrisisConnectionAndroidApp(
                 }
 
                 Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                    if (demoRunning) {
+                        DemoPlaybackBanner(
+                            stepIndex = demoStepIndex,
+                            elapsedMs = demoElapsedMs,
+                            onStop = { demoRunning = false }
+                        )
+                    }
                     if (activeBannerBroadcast != null && activeTab != AndroidTab.MESH) {
                         BaseCampBroadcastBanner(
                             broadcast = activeBannerBroadcast,
@@ -1799,6 +2035,95 @@ private fun ProtocolsScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DemoPlaybackBanner(
+    stepIndex: Int,
+    elapsedMs: Long,
+    onStop: () -> Unit
+) {
+    val semantic = LocalCrisisColors.current
+    val step = DemoSequence.steps.getOrElse(stepIndex) { DemoSequence.steps.first() }
+    val progress = DemoSequence.computeProgress(elapsedMs)
+
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.16f),
+                        shape = MaterialTheme.shapes.small
+                    ) {
+                        Text(
+                            text = "STEP ${stepIndex + 1}/${DemoSequence.steps.size}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                    Text(
+                        text = step.title,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "${DemoSequence.formatClock(elapsedMs)} / ${DemoSequence.formatClock(DemoSequence.TOTAL_DURATION_MS)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = semantic.mutedInk
+                    )
+                    TextButton(
+                        onClick = onStop,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.heightIn(min = 32.dp)
+                    ) {
+                        Text(
+                            text = "Stop",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = semantic.hazard
+                        )
+                    }
+                }
+            }
+            Text(
+                text = step.caption,
+                style = MaterialTheme.typography.bodySmall,
+                color = semantic.mutedInk,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier.fillMaxWidth()
+            )
         }
     }
 }

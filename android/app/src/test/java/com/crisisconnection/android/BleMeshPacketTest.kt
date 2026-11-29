@@ -380,4 +380,45 @@ class BleMeshPacketTest {
         assertEquals("C", bcDecoded.sev)
         assertEquals("CRITICAL", BleMeshCodec.severityFromCode(bcDecoded.sev))
     }
+
+    @Test
+    fun playDemoSequenceMatchesCanonicalTwoMinuteTimelineAndExactStepRates() {
+        assertEquals(150_000L, DemoSequence.MAX_ALLOWED_DURATION_MS)
+        assertEquals(120_000L, DemoSequence.TOTAL_DURATION_MS)
+        assertTrue(DemoSequence.TOTAL_DURATION_MS <= DemoSequence.MAX_ALLOWED_DURATION_MS)
+        assertEquals(200L, DemoSequence.TICK_INTERVAL_MS)
+        assertEquals(10, DemoSequence.steps.size)
+
+        val expectedIds = listOf(
+            "reset_baseline",
+            "live_bed_update",
+            "field_ai_specific",
+            "offline_blackout",
+            "offline_ai_superlative",
+            "mesh_chat_send",
+            "camp_destroyed_reroute",
+            "protocols_cpr",
+            "online_broadcast_command",
+            "mesh_cleanup_complete"
+        )
+        assertEquals(expectedIds, DemoSequence.steps.map { it.id.wireId })
+
+        var cursor = 0L
+        DemoSequence.steps.forEachIndexed { idx, step ->
+            assertEquals(cursor, step.offsetMs)
+            assertTrue(step.durationMs > 0L)
+            assertEquals(idx, DemoSequence.resolveStepIndex(step.offsetMs))
+            if (idx > 0) {
+                assertEquals(idx - 1, DemoSequence.resolveStepIndex(step.offsetMs - 1L))
+            }
+            cursor += step.durationMs
+        }
+        assertEquals(DemoSequence.TOTAL_DURATION_MS, cursor)
+        assertEquals(0f, DemoSequence.computeProgress(0L), 0.0001f)
+        assertEquals(0.5f, DemoSequence.computeProgress(60_000L), 0.0001f)
+        assertEquals(1f, DemoSequence.computeProgress(120_000L), 0.0001f)
+        assertEquals("00:00", DemoSequence.formatClock(0L))
+        assertEquals("01:12", DemoSequence.formatClock(72_000L))
+        assertEquals("02:00", DemoSequence.formatClock(120_000L))
+    }
 }

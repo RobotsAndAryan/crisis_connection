@@ -100,7 +100,17 @@ import { CloudCommandView } from './components/CloudCommandView';
 import { FirebaseDiagnosticsModal } from './components/FirebaseDiagnosticsModal';
 import { ClosedLoopBanner } from './components/ClosedLoopBanner';
 import { DemoWalkthroughDrawer } from './components/DemoWalkthroughDrawer';
-import { ExtensionPanelView } from './components/ExtensionPanelView';
+import { DemoPlaybackBar } from './components/DemoPlaybackBar';
+import { ExtensionDemoDirective, ExtensionPanelView } from './components/ExtensionPanelView';
+import {
+  computeDemoProgress,
+  DEMO_SEQUENCE_STEPS,
+  DEMO_TICK_INTERVAL_MS,
+  DEMO_TOTAL_DURATION_MS,
+  DemoPlaybackState,
+  DemoStepId,
+  resolveDemoStepIndex,
+} from './data/demoSequence';
 
 interface ToastState {
   message: string;
@@ -191,6 +201,14 @@ export function App() {
   const [nanoDownloadProgress, setNanoDownloadProgress] = useState<number | null>(null);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [demoGuideOpen, setDemoGuideOpen] = useState(false);
+  const [demoRunning, setDemoRunning] = useState(false);
+  const [demoElapsedMs, setDemoElapsedMs] = useState(0);
+  const [demoStepIndex, setDemoStepIndex] = useState(0);
+  const [extensionDemoDirective, setExtensionDemoDirective] =
+    useState<ExtensionDemoDirective | null>(null);
+  const demoStartedAtRef = useRef<number>(0);
+  const demoLastExecutedStepRef = useRef<number>(-1);
+  const demoDirectiveSeqRef = useRef<number>(0);
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -1627,6 +1645,164 @@ export function App() {
     showToast('Demo scenario reset across local cache, mesh, and cloud');
   };
 
+  const executeDemoStepRef = useRef<(stepId: DemoStepId) => void>(() => {});
+  executeDemoStepRef.current = (stepId: DemoStepId) => {
+    const pushExtDirective = (patch: Omit<ExtensionDemoDirective, 'seq'>) => {
+      demoDirectiveSeqRef.current += 1;
+      setExtensionDemoDirective({ seq: demoDirectiveSeqRef.current, ...patch });
+    };
+
+    switch (stepId) {
+      case 'reset_baseline': {
+        setOperatingMode('BASE_CAMP_ONLINE');
+        handleResetDemo();
+        setActiveTab('map');
+        pushExtDirective({ tab: 'camps', expandProtocolId: '', minimizeBroadcasts: false });
+        break;
+      }
+      case 'live_bed_update': {
+        setActiveTab('map');
+        pushExtDirective({ tab: 'camps' });
+        const target = campsRef.current.find((c) => c.id === 'camp-east');
+        if (target && target.status !== 'DESTROYED') {
+          const nextBeds = Math.max(0, target.availableBeds - 2);
+          handleSubmitFieldReport({
+            campId: target.id,
+            campName: target.name,
+            workerId: deviceCallsign,
+            workerName: `${deviceCallsign} (Demo)`,
+            reportedBeds: nextBeds,
+            reportedSafety: target.safetyLevel,
+            reportedStatus: nextBeds <= 4 ? 'OVERCROWDED' : 'ACTIVE',
+            notes: 'Automated demo: live bed intake update (-2 beds).',
+            source: 'FIELD_WORKER',
+          });
+        }
+        break;
+      }
+      case 'field_ai_specific': {
+        setActiveTab('field');
+        pushExtDirective({ tab: 'field', expandProtocolId: '' });
+        void handleSendFieldMessage({
+          query: 'What is the number of trauma kits in CAMP-01?',
+        });
+        break;
+      }
+      case 'offline_blackout': {
+        setOperatingMode('FIELD_OFFLINE');
+        showToast('Demo: Switched to Offline blackout mode');
+        break;
+      }
+      case 'offline_ai_superlative': {
+        setActiveTab('field');
+        pushExtDirective({ tab: 'field' });
+        void handleSendFieldMessage({
+          query: 'What is the camp with the least number of beds right now that is not destroyed?',
+        });
+        break;
+      }
+      case 'mesh_chat_send': {
+        setActiveTab('mesh');
+        pushExtDirective({ tab: 'mesh', minimizeBroadcasts: false });
+        handleSendNearbyMeshMessage('Need trauma backup at East Gate', 'CRITICAL');
+        break;
+      }
+      case 'camp_destroyed_reroute': {
+        setActiveTab('map');
+        pushExtDirective({ tab: 'camps' });
+        handleMarkCampDestroyed('camp-east');
+        break;
+      }
+      case 'protocols_cpr': {
+        setActiveTab('field');
+        pushExtDirective({ tab: 'field', expandProtocolId: 'proto-cpr' });
+        void handleSendFieldMessage({
+          query: 'Adult unresponsive and not breathing, give CPR steps',
+        });
+        break;
+      }
+      case 'online_broadcast_command': {
+        // Restore CAMP-01 cleanly and reconnect Online for Base Camp Broadcast
+        const seedEast = INITIAL_AID_CAMPS.find((c) => c.id === 'camp-east');
+        const currentEast = campsRef.current.find((c) => c.id === 'camp-east');
+        if (seedEast && currentEast) {
+          const restored: AidCamp = {
+            ...seedEast,
+            version: Math.max(currentEast.version, seedEast.version) + 1,
+            lastUpdated: new Date().toISOString(),
+            lastUpdatedBy: `${deviceCallsign} (Demo Restore)`,
+          };
+          setCamps((prev) => prev.map((c) => (c.id === 'camp-east' ? restored : c)));
+          broadcastCampOverBle(restored, { undoOverride: true });
+          void pushCampToFirestore(restored);
+        }
+        setOperatingMode('BASE_CAMP_ONLINE');
+        setActiveTab('cloud');
+        pushExtDirective({ tab: 'mesh', minimizeBroadcasts: false });
+        void handleSendBaseCampBroadcast({
+          title: 'Demo Base Camp Dispatch',
+          message: 'Supply convoy arriving at CAMP-01 in 15 min — resume normal intake.',
+          severity: 'INFO',
+        }).catch(() => {
+          // If Firebase isn't configured in sandbox, still show local broadcast feedback cleanly
+        });
+        break;
+      }
+      case 'mesh_cleanup_complete': {
+        pushExtDirective({ tab: 'mesh', minimizeBroadcasts: true });
+        handleClearMeshMessages();
+        setActiveTab('map');
+        pushExtDirective({ tab: 'camps', minimizeBroadcasts: true });
+        break;
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!demoRunning) return;
+    const timer = window.setInterval(() => {
+      const elapsed = performance.now() - demoStartedAtRef.current;
+      if (elapsed >= DEMO_TOTAL_DURATION_MS) {
+        setDemoElapsedMs(DEMO_TOTAL_DURATION_MS);
+        setDemoRunning(false);
+        showToast('Synchronized 2:00 feature demo complete.');
+        return;
+      }
+      setDemoElapsedMs(elapsed);
+      const nextIdx = resolveDemoStepIndex(elapsed);
+      if (nextIdx !== demoLastExecutedStepRef.current) {
+        for (let idx = demoLastExecutedStepRef.current + 1; idx <= nextIdx; idx++) {
+          demoLastExecutedStepRef.current = idx;
+          setDemoStepIndex(idx);
+          executeDemoStepRef.current(DEMO_SEQUENCE_STEPS[idx].id);
+        }
+      }
+    }, DEMO_TICK_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [demoRunning, showToast]);
+
+  const handleTogglePlayDemo = useCallback(() => {
+    if (demoRunning) {
+      setDemoRunning(false);
+      showToast('Automated demo stopped.');
+      return;
+    }
+    demoStartedAtRef.current = performance.now();
+    demoLastExecutedStepRef.current = 0;
+    setDemoElapsedMs(0);
+    setDemoStepIndex(0);
+    setDemoRunning(true);
+    executeDemoStepRef.current(DEMO_SEQUENCE_STEPS[0].id);
+  }, [demoRunning, showToast]);
+
+  const demoPlayback: DemoPlaybackState = {
+    running: demoRunning,
+    elapsedMs: demoElapsedMs,
+    stepIndex: demoStepIndex,
+    step: DEMO_SEQUENCE_STEPS[demoStepIndex] ?? DEMO_SEQUENCE_STEPS[0],
+    progress: computeDemoProgress(demoElapsedMs),
+  };
+
   const unsyncedCount = reports.filter((r) => !r.resolved).length;
   const onDeviceCalls = telemetry.filter((t) => t.actualSource === 'ON_DEVICE').length;
   const inCloudCalls = telemetry.filter((t) => t.actualSource === 'IN_CLOUD').length;
@@ -1674,6 +1850,9 @@ export function App() {
           bleLastError={bleState.lastError}
           onConnectBlePeer={handleConnectBlePeer}
           onDisconnectBlePeer={handleDisconnectBlePeer}
+          demoPlayback={demoPlayback}
+          onTogglePlayDemo={handleTogglePlayDemo}
+          demoDirective={extensionDemoDirective}
         />
         <FirebaseDiagnosticsModal
           open={diagnosticsOpen}
@@ -1738,8 +1917,12 @@ export function App() {
         onOpenDiagnostics={() => setDiagnosticsOpen(true)}
         onToggleDemoGuide={() => setDemoGuideOpen((v) => !v)}
         demoGuideOpen={demoGuideOpen}
+        demoPlaying={demoRunning}
+        onTogglePlayDemo={handleTogglePlayDemo}
         onResetDemo={handleResetDemo}
       />
+
+      <DemoPlaybackBar playback={demoPlayback} onStop={handleTogglePlayDemo} />
 
       <main className="mx-auto w-full max-w-[1600px] flex-1 px-4 py-4 lg:px-6">
         <ClosedLoopBanner

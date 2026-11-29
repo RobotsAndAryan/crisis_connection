@@ -1,0 +1,78 @@
+{
+  "version": 1,
+  "maxAllowedDurationMs": 150000,
+  "totalDurationMs": 120000,
+  "tickIntervalMs": 200,
+  "steps": [
+    {
+      "id": "reset_baseline",
+      "offsetMs": 0,
+      "durationMs": 10000,
+      "title": "Sector Meridian Overview",
+      "caption": "Clean Online baseline on Camps / Tactical Map with safest evacuation corridor active."
+    },
+    {
+      "id": "live_bed_update",
+      "offsetMs": 10000,
+      "durationMs": 12000,
+      "title": "Live Bed Count & Sync",
+      "caption": "Updates open beds at CAMP-01 and syncs live across Cloud Firestore and BLE mesh."
+    },
+    {
+      "id": "field_ai_specific",
+      "offsetMs": 22000,
+      "durationMs": 14000,
+      "title": "Field AI: Direct Fact Lookup",
+      "caption": "Asks for exact trauma kits at CAMP-01 — returns a sharp 1-sentence answer without clutter."
+    },
+    {
+      "id": "offline_blackout",
+      "offsetMs": 36000,
+      "durationMs": 10000,
+      "title": "Offline Blackout Mode",
+      "caption": "Switches to Offline mode — detaches cloud sync while keeping local AI and BLE mesh active."
+    },
+    {
+      "id": "offline_ai_superlative",
+      "offsetMs": 46000,
+      "durationMs": 14000,
+      "title": "Offline Field AI Reasoning",
+      "caption": "Answers comparative offline query: fewest open beds among non-destroyed camps."
+    },
+    {
+      "id": "mesh_chat_send",
+      "offsetMs": 60000,
+      "durationMs": 12000,
+      "title": "Offline Nearby Mesh Chat",
+      "caption": "Sends an urgent nearby peer message over BLE mesh / BroadcastChannel with YOU badge."
+    },
+    {
+      "id": "camp_destroyed_reroute",
+      "offsetMs": 72000,
+      "durationMs": 14000,
+      "title": "Camp Destroyed & Auto-Reroute",
+      "caption": "Marks CAMP-01 destroyed, relays emergency alert, and reroutes to safest backup camp."
+    },
+    {
+      "id": "protocols_cpr",
+      "offsetMs": 86000,
+      "durationMs": 10000,
+      "title": "Offline Medical Protocols",
+      "caption": "Opens cached Adult & Child CPR steps and critical warnings with zero internet required."
+    },
+    {
+      "id": "online_broadcast_command",
+      "offsetMs": 96000,
+      "durationMs": 14000,
+      "title": "Reconnect & Base Camp Broadcast",
+      "caption": "Restores CAMP-01, reconnects Online, and showcases Base Camp Broadcast dispatch & relay."
+    },
+    {
+      "id": "mesh_cleanup_complete",
+      "offsetMs": 110000,
+      "durationMs": 10000,
+      "title": "Mesh Cleanup & Demo Complete",
+      "caption": "Minimizes broadcasts, clears local mesh chat on device, and returns to Sector Meridian."
+    }
+  ]
+}

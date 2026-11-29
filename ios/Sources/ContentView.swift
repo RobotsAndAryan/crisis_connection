@@ -75,6 +75,11 @@ public struct ContentView: View {
     @State private var meshDraft: String = ""
     @State private var meshUrgent: Bool = false
 
+    @State private var demoRunning: Bool = false
+    @State private var demoElapsedMs: Int = 0
+    @State private var demoStepIndex: Int = 0
+    @State private var expandedProtocolId: String = "proto-cpr"
+
     public init() {}
 
     private var rankedRoutes: [RankedCampRoute] {
@@ -128,6 +133,14 @@ public struct ContentView: View {
                 .tag(CrisisTab.protocols)
         }
         .tint(offlineMode ? CrisisPalette.caution(colorScheme) : CrisisPalette.accent(colorScheme))
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if demoRunning {
+                demoPlaybackBanner
+            }
+        }
+        .task(id: demoRunning) {
+            await runSynchronizedDemoLoop()
+        }
         .onAppear {
             service.refreshOnDeviceAvailability()
             service.prewarmAppleFoundationModels()
@@ -903,6 +916,18 @@ public struct ContentView: View {
             .toolbar {
                 ToolbarItemGroup(placement: .automatic) {
                     Button {
+                        togglePlayDemo()
+                    } label: {
+                        Label(
+                            demoRunning ? "Stop" : "Demo",
+                            systemImage: demoRunning ? "stop.fill" : "play.fill"
+                        )
+                    }
+                    .tint(demoRunning ? CrisisPalette.hazard(colorScheme) : CrisisPalette.accent(colorScheme))
+                    .accessibilityLabel(demoRunning ? "Stop demo" : "Play demo")
+                    .help(demoRunning ? "Stop automated feature demo" : "Play synchronized 2:00 feature demo")
+
+                    Button {
                         showResetConfirmation = true
                     } label: {
                         Image(systemName: "arrow.counterclockwise")
@@ -1096,7 +1121,19 @@ public struct ContentView: View {
             #endif
             .navigationTitle("Field AI")
             .toolbar {
-                ToolbarItem(placement: .automatic) {
+                ToolbarItemGroup(placement: .automatic) {
+                    Button {
+                        togglePlayDemo()
+                    } label: {
+                        Label(
+                            demoRunning ? "Stop" : "Demo",
+                            systemImage: demoRunning ? "stop.fill" : "play.fill"
+                        )
+                    }
+                    .tint(demoRunning ? CrisisPalette.hazard(colorScheme) : CrisisPalette.accent(colorScheme))
+                    .accessibilityLabel(demoRunning ? "Stop demo" : "Play demo")
+                    .help(demoRunning ? "Stop automated feature demo" : "Play synchronized 2:00 feature demo")
+
                     Button {
                         handleConnectionToggle()
                     } label: {
@@ -1349,6 +1386,17 @@ public struct ContentView: View {
             .toolbar {
                 ToolbarItem(placement: .automatic) {
                     Button {
+                        togglePlayDemo()
+                    } label: {
+                        Label(
+                            demoRunning ? "Stop" : "Demo",
+                            systemImage: demoRunning ? "stop.fill" : "play.fill"
+                        )
+                    }
+                    .tint(demoRunning ? CrisisPalette.hazard(colorScheme) : CrisisPalette.accent(colorScheme))
+                }
+                ToolbarItem(placement: .automatic) {
+                    Button {
                         handleConnectionToggle()
                     } label: {
                         Label(connectionToolbarTitle, systemImage: connectionToolbarIcon)
@@ -1372,7 +1420,14 @@ public struct ContentView: View {
         NavigationStack {
             List {
                 ForEach(CrisisSeedData.protocols) { proto in
-                    DisclosureGroup {
+                    DisclosureGroup(
+                        isExpanded: Binding(
+                            get: { expandedProtocolId == proto.id },
+                            set: { expanded in
+                                expandedProtocolId = expanded ? proto.id : ""
+                            }
+                        )
+                    ) {
                         VStack(alignment: .leading, spacing: 10) {
                             Text(proto.summary)
                                 .font(.subheadline)
@@ -1432,6 +1487,198 @@ public struct ContentView: View {
             .listStyle(.inset)
             #endif
             .navigationTitle("Protocols")
+            .toolbar {
+                ToolbarItem(placement: .automatic) {
+                    Button {
+                        togglePlayDemo()
+                    } label: {
+                        Label(
+                            demoRunning ? "Stop" : "Demo",
+                            systemImage: demoRunning ? "stop.fill" : "play.fill"
+                        )
+                    }
+                    .tint(demoRunning ? CrisisPalette.hazard(colorScheme) : CrisisPalette.accent(colorScheme))
+                }
+            }
+        }
+    }
+
+    // MARK: - Synchronized 2:00 Feature Demo
+
+    @ViewBuilder
+    private var demoPlaybackBanner: some View {
+        let step = DemoSequence.steps.indices.contains(demoStepIndex)
+            ? DemoSequence.steps[demoStepIndex]
+            : DemoSequence.steps[0]
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("STEP \(demoStepIndex + 1)/\(DemoSequence.steps.count)")
+                    .font(.caption2.weight(.bold).monospacedDigit())
+                    .foregroundStyle(CrisisPalette.accent(colorScheme))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(CrisisPalette.accent(colorScheme).opacity(0.16))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                Text(step.title)
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text("\(DemoSequence.formatClock(demoElapsedMs)) / \(DemoSequence.formatClock(DemoSequence.totalDurationMs))")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Button("Stop") {
+                    demoRunning = false
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(CrisisPalette.hazard(colorScheme))
+                .buttonStyle(.plain)
+            }
+            Text(step.caption)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            ProgressView(value: DemoSequence.computeProgress(elapsedMs: demoElapsedMs))
+                .tint(CrisisPalette.accent(colorScheme))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .bottom) {
+            Divider()
+        }
+    }
+
+    private func togglePlayDemo() {
+        if demoRunning {
+            demoRunning = false
+        } else {
+            demoElapsedMs = 0
+            demoStepIndex = 0
+            demoRunning = true
+        }
+    }
+
+    private func runSynchronizedDemoLoop() async {
+        guard demoRunning else { return }
+        let startUptime = ProcessInfo.processInfo.systemUptime
+        var lastExecuted = -1
+
+        while demoRunning && !Task.isCancelled {
+            let elapsedMs = Int(((ProcessInfo.processInfo.systemUptime - startUptime) * 1000.0).rounded())
+            if elapsedMs >= DemoSequence.totalDurationMs {
+                demoElapsedMs = DemoSequence.totalDurationMs
+                demoRunning = false
+                break
+            }
+            demoElapsedMs = elapsedMs
+            let nextIdx = DemoSequence.resolveStepIndex(elapsedMs: elapsedMs)
+            if nextIdx > lastExecuted {
+                for idx in (lastExecuted + 1)...nextIdx {
+                    lastExecuted = idx
+                    demoStepIndex = idx
+                    executeDemoStep(DemoSequence.steps[idx].id)
+                }
+            }
+            try? await Task.sleep(nanoseconds: UInt64(DemoSequence.tickIntervalMs) * 1_000_000)
+        }
+    }
+
+    private func executeDemoStep(_ stepId: DemoStepId) {
+        switch stepId {
+        case .resetBaseline:
+            if networkMonitor.snapshot.hasUsableSignal {
+                offlineState = NetworkOfflinePolicy.onConfirmOnline(current: offlineState)
+            }
+            resetDemoScenario()
+            broadcastsMinimized = false
+            selectedTab = .camps
+        case .liveBedUpdate:
+            selectedTab = .camps
+            selectedCampId = "camp-east"
+            adjustBeds(campId: "camp-east", delta: -2)
+        case .fieldAiSpecific:
+            selectedTab = .fieldAi
+            runDemoQuery("What is the number of trauma kits in CAMP-01?", forceOffline: offlineMode)
+        case .offlineBlackout:
+            offlineState = NetworkOfflinePolicy.onSwitchToOffline(current: offlineState)
+        case .offlineAiSuperlative:
+            selectedTab = .fieldAi
+            runDemoQuery(
+                "What is the camp with the least number of beds right now that is not destroyed?",
+                forceOffline: true
+            )
+        case .meshChatSend:
+            selectedTab = .mesh
+            broadcastsMinimized = false
+            sendNearbyMeshMessage("Need trauma backup at East Gate", urgent: true)
+        case .campDestroyedReroute:
+            selectedTab = .camps
+            selectedCampId = "camp-east"
+            if let target = camps.first(where: { $0.id == "camp-east" }) {
+                confirmDestroyCamp(target)
+            }
+        case .protocolsCpr:
+            expandedProtocolId = "proto-cpr"
+            selectedTab = .protocols
+        case .onlineBroadcastCommand:
+            if let seedEast = CrisisSeedData.initialCamps.first(where: { $0.id == "camp-east" }),
+               let idx = camps.firstIndex(where: { $0.id == "camp-east" }) {
+                let restored = HybridAiService.applyingRestoredState(
+                    from: seedEast,
+                    currentVersion: camps[idx].version
+                )
+                camps[idx] = restored
+                lastDestroyedUndo = nil
+                lastCampUpdatedMs[restored.id] = BleMeshPacket.nowEpochMs()
+                lastBroadcastSignatureByCamp[restored.id] = BleCampStateSignature(camp: restored)
+                _ = bleMesh.broadcastCamp(restored, isUndo: true)
+                if networkMonitor.snapshot.hasUsableSignal {
+                    offlineState = NetworkOfflinePolicy.onConfirmOnline(current: offlineState)
+                    Task { await service.restoreCamp(restored) }
+                }
+            }
+            let nowMs = BleMeshPacket.nowEpochMs()
+            let demoBroadcast = BaseCampBroadcast(
+                id: "demo-bc-\(nowMs)",
+                title: "Demo Base Camp Dispatch",
+                message: "Supply convoy arriving at CAMP-01 in 15 min — resume normal intake.",
+                severity: "INFO",
+                source: "Base Camp Command",
+                timestampMs: nowMs,
+                acknowledged: false,
+                viaBleRelay: false
+            )
+            broadcasts = Array(([demoBroadcast] + broadcasts).prefix(30))
+            broadcastsMinimized = false
+            selectedTab = .mesh
+        case .meshCleanupComplete:
+            broadcastsMinimized = true
+            meshMessages.removeAll()
+            selectedTab = .camps
+        }
+    }
+
+    private func runDemoQuery(_ prompt: String, forceOffline: Bool) {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        isQueryFocused = false
+        query = trimmed
+        isLoading = true
+        let snapshotCamps = camps
+        let wx = workerX
+        let wy = workerY
+        Task {
+            let res = await service.askFieldAssistant(
+                query: trimmed,
+                camps: snapshotCamps,
+                offlineStrict: forceOffline,
+                workerX: wx,
+                workerY: wy
+            )
+            answer = res.text
+            sourceLabel = res.sourceLabel
+            engineNote = res.engineNote
+            isLoading = false
         }
     }
 

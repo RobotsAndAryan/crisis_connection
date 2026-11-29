@@ -12,6 +12,7 @@ import {
   MessageSquareIcon,
   MicIcon,
   MicOffIcon,
+  PlayIcon,
   RadioIcon,
   RotateCcwIcon,
   SendIcon,
@@ -35,9 +36,18 @@ import {
 import { BLE_MESH_MAX_TEXT_CHARS, BleConnectedPeer } from '../services/bleMeshClient';
 import { findBestCampRoutes } from '../services/pathfinding';
 import { TACTICAL_MAP_EDGES, TACTICAL_MAP_NODES } from '../data/seedData';
+import { DemoPlaybackState } from '../data/demoSequence';
+import { DemoPlaybackBar } from './DemoPlaybackBar';
 import { FormattedText } from './FormattedText';
 
-type ExtensionTab = 'field' | 'camps' | 'mesh';
+export type ExtensionTab = 'field' | 'camps' | 'mesh';
+
+export interface ExtensionDemoDirective {
+  seq: number;
+  tab?: ExtensionTab;
+  expandProtocolId?: string;
+  minimizeBroadcasts?: boolean;
+}
 
 interface ExtensionPanelViewProps {
   deviceCallsign: string;
@@ -80,6 +90,9 @@ interface ExtensionPanelViewProps {
   bleLastError: string | null;
   onConnectBlePeer: () => void;
   onDisconnectBlePeer: (peerId: string) => void;
+  demoPlayback: DemoPlaybackState;
+  onTogglePlayDemo: () => void;
+  demoDirective?: ExtensionDemoDirective | null;
 }
 
 interface SpeechRecognitionEventLike {
@@ -173,6 +186,9 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
   bleLastError,
   onConnectBlePeer,
   onDisconnectBlePeer,
+  demoPlayback,
+  onTogglePlayDemo,
+  demoDirective,
 }) => {
   const [tab, setTab] = useState<ExtensionTab>('field');
   const [broadcastTitle, setBroadcastTitle] = useState('Base Camp Announcement');
@@ -189,6 +205,17 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
   const [listening, setListening] = useState(false);
   const [sending, setSending] = useState(false);
   const [expandedProtocolId, setExpandedProtocolId] = useState<string>('');
+
+  useEffect(() => {
+    if (!demoDirective) return;
+    if (demoDirective.tab) setTab(demoDirective.tab);
+    if (demoDirective.expandProtocolId !== undefined) {
+      setExpandedProtocolId(demoDirective.expandProtocolId);
+    }
+    if (demoDirective.minimizeBroadcasts !== undefined) {
+      setBroadcastsMinimized(demoDirective.minimizeBroadcasts);
+    }
+  }, [demoDirective]);
   const [selectedCampId, setSelectedCampId] = useState<string>('camp-east');
   const [confirmDestroyId, setConfirmDestroyId] = useState<string | null>(null);
   const [updateBeds, setUpdateBeds] = useState<number>(6);
@@ -441,6 +468,23 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
               </h1>
             </div>
             <div className="flex items-center gap-1">
+              <button
+                onClick={onTogglePlayDemo}
+                aria-pressed={demoPlayback.running}
+                title={
+                  demoPlayback.running
+                    ? 'Stop synchronized 2:00 feature demo'
+                    : 'Play synchronized 2:00 automated feature demo'
+                }
+                className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] font-semibold transition-colors ${
+                  demoPlayback.running
+                    ? 'border-hazard/60 bg-hazard/15 text-hazard'
+                    : 'border-accent/55 bg-accent/15 text-accent hover:bg-accent/25'
+                }`}
+              >
+                {demoPlayback.running ? <XIcon size={12} /> : <PlayIcon size={12} />}
+                <span>{demoPlayback.running ? 'Stop' : 'Play demo'}</span>
+              </button>
               <a
                 href={FULL_COMMAND_SITE_URL}
                 target="_blank"
@@ -616,6 +660,8 @@ export const ExtensionPanelView: React.FC<ExtensionPanelViewProps> = ({
           </div>
         )}
       </header>
+
+      <DemoPlaybackBar playback={demoPlayback} onStop={onTogglePlayDemo} compact />
 
       {/* Main Lean Side Panel Content */}
       <main className="flex-1 space-y-3 p-3">

@@ -34,6 +34,15 @@ import {
   queryFieldAssistantStream,
   resolveConflictsCloud,
 } from '../hybridAI';
+import {
+  computeDemoProgress,
+  DEMO_MAX_ALLOWED_DURATION_MS,
+  DEMO_SEQUENCE_STEPS,
+  DEMO_TICK_INTERVAL_MS,
+  DEMO_TOTAL_DURATION_MS,
+  formatDemoClock,
+  resolveDemoStepIndex,
+} from '../../data/demoSequence';
 
 describe('Crisis Connection: Safest & Shortest Pathfinding (distance × danger)', () => {
   it('routes around Collapsed Hwy-4 Overpass when heading to Camp East', () => {
@@ -492,5 +501,35 @@ describe('Crisis Connection: Honest Local AI Fallback Telemetry & Dynamic Rules'
     expect(narrowReply).toContain('24');
     expect(narrowReply).not.toContain('backup power');
     expect(narrowReply).not.toContain('Capabilities:');
+  });
+});
+
+describe('Crisis Connection: Synchronized Cross-Platform Play Demo Timeline', () => {
+  it('enforces exact 2:00 (120,000 ms) total duration <= 2:30 max with contiguous step boundaries', () => {
+    expect(DEMO_MAX_ALLOWED_DURATION_MS).toBe(150_000);
+    expect(DEMO_TOTAL_DURATION_MS).toBe(120_000);
+    expect(DEMO_TOTAL_DURATION_MS).toBeLessThanOrEqual(DEMO_MAX_ALLOWED_DURATION_MS);
+    expect(DEMO_TICK_INTERVAL_MS).toBe(200);
+    expect(DEMO_SEQUENCE_STEPS).toHaveLength(10);
+
+    let cursor = 0;
+    for (let i = 0; i < DEMO_SEQUENCE_STEPS.length; i++) {
+      const step = DEMO_SEQUENCE_STEPS[i];
+      expect(step.offsetMs).toBe(cursor);
+      expect(step.durationMs).toBeGreaterThan(0);
+      expect(resolveDemoStepIndex(step.offsetMs)).toBe(i);
+      if (i > 0) {
+        expect(resolveDemoStepIndex(step.offsetMs - 1)).toBe(i - 1);
+      }
+      cursor += step.durationMs;
+    }
+    expect(cursor).toBe(DEMO_TOTAL_DURATION_MS);
+    expect(resolveDemoStepIndex(DEMO_TOTAL_DURATION_MS)).toBe(DEMO_SEQUENCE_STEPS.length - 1);
+    expect(computeDemoProgress(0)).toBe(0);
+    expect(computeDemoProgress(60_000)).toBeCloseTo(0.5, 6);
+    expect(computeDemoProgress(120_000)).toBe(1);
+    expect(formatDemoClock(0)).toBe('00:00');
+    expect(formatDemoClock(72_000)).toBe('01:12');
+    expect(formatDemoClock(120_000)).toBe('02:00');
   });
 });

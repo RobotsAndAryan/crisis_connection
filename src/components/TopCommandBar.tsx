@@ -4,6 +4,7 @@ import {
   ClapperboardIcon,
   CrisisMark,
   DownloadIcon,
+  PlayIcon,
   RotateCcwIcon,
   SettingsIcon,
   UploadCloudIcon,
@@ -36,6 +37,8 @@ interface TopCommandBarProps {
   onOpenDiagnostics: () => void;
   onToggleDemoGuide: () => void;
   demoGuideOpen: boolean;
+  demoPlaying: boolean;
+  onTogglePlayDemo: () => void;
   onResetDemo: () => void;
 }
 
@@ -57,6 +60,8 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
   onOpenDiagnostics,
   onToggleDemoGuide,
   demoGuideOpen,
+  demoPlaying,
+  onTogglePlayDemo,
   onResetDemo,
 }) => {
   const [alertIndex, setAlertIndex] = useState(0);
@@ -134,6 +139,19 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
 
           {/* Mobile / Side Panel compact utility triggers aligned with brand */}
           <div className="flex items-center gap-1.5 sm:hidden">
+            <button
+              onClick={onTogglePlayDemo}
+              aria-label={demoPlaying ? 'Stop automated demo' : 'Play automated 2-minute demo'}
+              title={demoPlaying ? 'Stop automated demo' : 'Play synchronized 2:00 feature demo'}
+              className={`flex h-9 items-center justify-center gap-1 rounded-lg border px-2 text-xs font-semibold transition-colors duration-150 ease-instrument ${
+                demoPlaying
+                  ? 'border-hazard/60 bg-hazard/15 text-hazard'
+                  : 'border-accent/55 bg-accent/15 text-accent'
+              }`}
+            >
+              {demoPlaying ? <XIcon size={14} /> : <PlayIcon size={14} />}
+              <span>{demoPlaying ? 'Stop' : 'Demo'}</span>
+            </button>
             <button
               onClick={handleResetClick}
               aria-label={confirmReset ? 'Confirm reset demo' : 'Reset demo'}
@@ -297,6 +315,25 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
                   ? 'Refresh pack'
                   : 'Field pack'}
             </span>
+          </button>
+
+          {/* Automated Synchronized Play Demo Trigger (sm+) */}
+          <button
+            onClick={onTogglePlayDemo}
+            aria-pressed={demoPlaying}
+            className={`hidden h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-semibold transition-colors duration-150 ease-instrument sm:flex ${
+              demoPlaying
+                ? 'border-hazard/60 bg-hazard/15 text-hazard hover:bg-hazard/25'
+                : 'border-accent/55 bg-accent/15 text-accent hover:bg-accent/25'
+            }`}
+            title={
+              demoPlaying
+                ? 'Stop synchronized 2:00 feature demo'
+                : 'Play synchronized 2:00 automated showcase of all features'
+            }
+          >
+            {demoPlaying ? <XIcon size={14} /> : <PlayIcon size={14} />}
+            <span>{demoPlaying ? 'Stop demo' : 'Play demo'}</span>
           </button>
 
           {/* Demo Guide Trigger (sm+) */}

@@ -798,4 +798,44 @@ final class SafePathRouterTests: XCTestCase {
         _ = manager.handleIncomingRawData(try XCTUnwrap(selfPacket.encode()))
         XCTAssertEqual(received.count, 1)
     }
+
+    func testPlayDemoSequenceMatchesCanonicalTwoMinuteTimelineAndExactStepRates() {
+        XCTAssertEqual(DemoSequence.maxAllowedDurationMs, 150_000)
+        XCTAssertEqual(DemoSequence.totalDurationMs, 120_000)
+        XCTAssertLessThanOrEqual(DemoSequence.totalDurationMs, DemoSequence.maxAllowedDurationMs)
+        XCTAssertEqual(DemoSequence.tickIntervalMs, 200)
+        XCTAssertEqual(DemoSequence.steps.count, 10)
+
+        let expectedIds = [
+            "reset_baseline",
+            "live_bed_update",
+            "field_ai_specific",
+            "offline_blackout",
+            "offline_ai_superlative",
+            "mesh_chat_send",
+            "camp_destroyed_reroute",
+            "protocols_cpr",
+            "online_broadcast_command",
+            "mesh_cleanup_complete"
+        ]
+        XCTAssertEqual(DemoSequence.steps.map(\.id.rawValue), expectedIds)
+
+        var cursor = 0
+        for (idx, step) in DemoSequence.steps.enumerated() {
+            XCTAssertEqual(step.offsetMs, cursor)
+            XCTAssertGreaterThan(step.durationMs, 0)
+            XCTAssertEqual(DemoSequence.resolveStepIndex(elapsedMs: step.offsetMs), idx)
+            if idx > 0 {
+                XCTAssertEqual(DemoSequence.resolveStepIndex(elapsedMs: step.offsetMs - 1), idx - 1)
+            }
+            cursor += step.durationMs
+        }
+        XCTAssertEqual(cursor, DemoSequence.totalDurationMs)
+        XCTAssertEqual(DemoSequence.computeProgress(elapsedMs: 0), 0.0, accuracy: 0.0001)
+        XCTAssertEqual(DemoSequence.computeProgress(elapsedMs: 60_000), 0.5, accuracy: 0.0001)
+        XCTAssertEqual(DemoSequence.computeProgress(elapsedMs: 120_000), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(DemoSequence.formatClock(0), "00:00")
+        XCTAssertEqual(DemoSequence.formatClock(72_000), "01:12")
+        XCTAssertEqual(DemoSequence.formatClock(120_000), "02:00")
+    }
 }

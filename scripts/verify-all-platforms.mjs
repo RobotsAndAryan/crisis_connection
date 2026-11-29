@@ -75,6 +75,7 @@ const androidRequired = [
   'android/app/src/main/res/values/themes.xml',
   'android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml',
   'android/app/src/main/java/com/crisisconnection/android/MainActivity.kt',
+  'android/app/src/main/java/com/crisisconnection/android/DemoSequence.kt',
   'android/app/src/main/java/com/crisisconnection/android/CrisisConnectionApp.kt',
   'android/app/src/main/java/com/crisisconnection/android/HybridAiRepository.kt',
   'android/app/src/main/java/com/crisisconnection/android/SafePathRouter.kt',
@@ -135,6 +136,7 @@ const iosRequired = [
   'ios/Sources/CrisisSeedData.swift',
   'ios/Sources/HybridAiService.swift',
   'ios/Sources/CrisisPalette.swift',
+  'ios/Sources/DemoSequence.swift',
   'ios/Sources/ContentView.swift',
   'ios/AppTemplate/CrisisConnectionApp.swift',
   'ios/Tests/CrisisConnectionCoreTests/SafePathRouterTests.swift',
@@ -178,6 +180,136 @@ if (!skipNativeCompile && process.platform === 'darwin') {
   }
 } else {
   note('Xcode / macOS toolchain not available on Linux host: verified Package.swift, library constraints, and cross-platform SwiftUI sources statically');
+}
+
+console.log('\n5. Cross-Platform Play Demo Timing Parity (Web, Extension, Android, iOS)');
+if (checkExists('shared/demo-sequence.json')) {
+  const canonical = JSON.parse(
+    fs.readFileSync(path.join(root, 'shared/demo-sequence.json'), 'utf8')
+  );
+
+  const canonicalSteps = Array.isArray(canonical.steps) ? canonical.steps : [];
+  const totalMs = Number(canonical.totalDurationMs);
+  const maxAllowedMs = Number(canonical.maxAllowedDurationMs);
+  const tickMs = Number(canonical.tickIntervalMs);
+
+  if (maxAllowedMs === 150000 && totalMs === 120000 && totalMs <= maxAllowedMs) {
+    ok(`Canonical timeline duration ${totalMs} ms (${totalMs / 1000}s) <= max ${maxAllowedMs} ms (2m 30s)`);
+  } else {
+    fail(`Invalid canonical timeline bounds: total=${totalMs}, max=${maxAllowedMs}`);
+  }
+
+  let expectedOffset = 0;
+  let contiguous = canonicalSteps.length === 10;
+  for (const step of canonicalSteps) {
+    if (step.offsetMs !== expectedOffset || step.durationMs <= 0) {
+      contiguous = false;
+      fail(`Non-contiguous canonical step ${step.id}: offset=${step.offsetMs}, expected=${expectedOffset}`);
+    }
+    expectedOffset += step.durationMs;
+  }
+  if (contiguous && expectedOffset === totalMs) {
+    ok(`Canonical 10 steps are contiguous and sum to exactly ${totalMs} ms`);
+  } else if (expectedOffset !== totalMs) {
+    fail(`Canonical step durations sum to ${expectedOffset} ms, expected ${totalMs} ms`);
+  }
+
+  // Verify Web App + Chrome Extension source wiring
+  const webSeqSrc = fs.readFileSync(path.join(root, 'src/data/demoSequence.ts'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
+  const topBarSrc = fs.readFileSync(path.join(root, 'src/components/TopCommandBar.tsx'), 'utf8');
+  const extPanelSrc = fs.readFileSync(path.join(root, 'src/components/ExtensionPanelView.tsx'), 'utf8');
+  if (
+    webSeqSrc.includes('shared/demo-sequence.json') &&
+    appSrc.includes('performance.now()') &&
+    topBarSrc.includes('onTogglePlayDemo') &&
+    extPanelSrc.includes('onTogglePlayDemo')
+  ) {
+    ok('Web App + Chrome Extension consume shared/demo-sequence.json with performance.now() monotonic clock');
+  } else {
+    fail('Web App / Chrome Extension Play Demo wiring incomplete');
+  }
+
+  // Verify Android DemoSequence.kt parity
+  const ktSeq = fs.readFileSync(
+    path.join(root, 'android/app/src/main/java/com/crisisconnection/android/DemoSequence.kt'),
+    'utf8'
+  );
+  const ktMain = fs.readFileSync(
+    path.join(root, 'android/app/src/main/java/com/crisisconnection/android/MainActivity.kt'),
+    'utf8'
+  );
+  const ktTotal = Number((ktSeq.match(/TOTAL_DURATION_MS:\s*Long\s*=\s*([0-9_]+)L/)?.[1] ?? '').replace(/_/g, ''));
+  const ktMax = Number((ktSeq.match(/MAX_ALLOWED_DURATION_MS:\s*Long\s*=\s*([0-9_]+)L/)?.[1] ?? '').replace(/_/g, ''));
+  const ktTick = Number((ktSeq.match(/TICK_INTERVAL_MS:\s*Long\s*=\s*([0-9_]+)L/)?.[1] ?? '').replace(/_/g, ''));
+
+  const ktEnumMap = new Map();
+  for (const m of ktSeq.matchAll(/([A-Z0-9_]+)\("([a-z0-9_]+)"\)/g)) {
+    ktEnumMap.set(m[1], m[2]);
+  }
+  const ktSteps = [];
+  for (const m of ktSeq.matchAll(
+    /DemoStepSpec\(\s*id\s*=\s*DemoStepId\.([A-Z0-9_]+),\s*offsetMs\s*=\s*([0-9_]+)L,\s*durationMs\s*=\s*([0-9_]+)L/g
+  )) {
+    ktSteps.push({
+      id: ktEnumMap.get(m[1]) ?? m[1],
+      offsetMs: Number(m[2].replace(/_/g, '')),
+      durationMs: Number(m[3].replace(/_/g, '')),
+    });
+  }
+
+  const canonicalTuples = canonicalSteps.map((s) => `${s.id}@${s.offsetMs}+${s.durationMs}`);
+  const ktTuples = ktSteps.map((s) => `${s.id}@${s.offsetMs}+${s.durationMs}`);
+  if (
+    ktTotal === totalMs &&
+    ktMax === maxAllowedMs &&
+    ktTick === tickMs &&
+    JSON.stringify(ktTuples) === JSON.stringify(canonicalTuples) &&
+    ktMain.includes('SystemClock.elapsedRealtime()')
+  ) {
+    ok(`Android DemoSequence.kt matches all 10 step timings (${ktTotal} ms, ${ktTick} ms tick, elapsedRealtime clock)`);
+  } else {
+    fail(
+      `Android DemoSequence.kt timing drift detected (total=${ktTotal}, max=${ktMax}, tick=${ktTick}, steps=${ktTuples.length})`
+    );
+  }
+
+  // Verify iOS/macOS DemoSequence.swift parity
+  const swSeq = fs.readFileSync(path.join(root, 'ios/Sources/DemoSequence.swift'), 'utf8');
+  const swView = fs.readFileSync(path.join(root, 'ios/Sources/ContentView.swift'), 'utf8');
+  const swTotal = Number((swSeq.match(/totalDurationMs:\s*Int\s*=\s*([0-9_]+)/)?.[1] ?? '').replace(/_/g, ''));
+  const swMax = Number((swSeq.match(/maxAllowedDurationMs:\s*Int\s*=\s*([0-9_]+)/)?.[1] ?? '').replace(/_/g, ''));
+  const swTick = Number((swSeq.match(/tickIntervalMs:\s*Int\s*=\s*([0-9_]+)/)?.[1] ?? '').replace(/_/g, ''));
+
+  const swEnumMap = new Map();
+  for (const m of swSeq.matchAll(/case\s+([A-Za-z0-9_]+)\s*=\s*"([a-z0-9_]+)"/g)) {
+    swEnumMap.set(m[1], m[2]);
+  }
+  const swSteps = [];
+  for (const m of swSeq.matchAll(
+    /DemoStepSpec\(\s*id:\s*\.([A-Za-z0-9_]+),\s*offsetMs:\s*([0-9_]+),\s*durationMs:\s*([0-9_]+)/g
+  )) {
+    swSteps.push({
+      id: swEnumMap.get(m[1]) ?? m[1],
+      offsetMs: Number(m[2].replace(/_/g, '')),
+      durationMs: Number(m[3].replace(/_/g, '')),
+    });
+  }
+
+  const swTuples = swSteps.map((s) => `${s.id}@${s.offsetMs}+${s.durationMs}`);
+  if (
+    swTotal === totalMs &&
+    swMax === maxAllowedMs &&
+    swTick === tickMs &&
+    JSON.stringify(swTuples) === JSON.stringify(canonicalTuples) &&
+    swView.includes('ProcessInfo.processInfo.systemUptime')
+  ) {
+    ok(`iOS/macOS DemoSequence.swift matches all 10 step timings (${swTotal} ms, ${swTick} ms tick, systemUptime clock)`);
+  } else {
+    fail(
+      `iOS DemoSequence.swift timing drift detected (total=${swTotal}, max=${swMax}, tick=${swTick}, steps=${swTuples.length})`
+    );
+  }
 }
 
 if (failures > 0) {
