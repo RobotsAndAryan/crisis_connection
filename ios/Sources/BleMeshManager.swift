@@ -3,6 +3,9 @@ import Foundation
 #if canImport(CoreBluetooth)
 import CoreBluetooth
 #endif
+#if targetEnvironment(simulator) && canImport(Network)
+import Network
+#endif
 
 // MARK: - Shared Cross-Platform BLE Mesh Wire Spec (Android / iOS / Web byte-for-byte)
 
@@ -975,6 +978,166 @@ private final class CoreBluetoothMeshDriver: NSObject,
 }
 #endif
 
+#if targetEnvironment(simulator) && canImport(Network)
+/// Dev-only local TCP loopback bridge for Xcode iOS Simulator (`127.0.0.1:41901`).
+/// Pipes the exact cross-platform BLE JSON wire packets between iOS Simulator and Android Emulator
+/// when `scripts/dev-mesh-relay.mjs` is running on the host Mac. Never compiled for physical devices.
+private final class SimulatorDevMeshBridge: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.crisisconnection.ble.simbridge", qos: .userInitiated)
+    private let localCallsign: String
+    private let onEvent: @Sendable (BleDriverEvent) -> Void
+
+    private var connection: NWConnection?
+    private var isStarted: Bool = false
+    private var isConnected: Bool = false
+    private var receiveBuffer = Data()
+    private var reconnectWorkItem: DispatchWorkItem?
+
+    init(localCallsign: String, onEvent: @escaping @Sendable (BleDriverEvent) -> Void) {
+        self.localCallsign = localCallsign
+        self.onEvent = onEvent
+    }
+
+    func start() {
+        queue.async { [weak self] in
+            guard let self, !self.isStarted else { return }
+            self.isStarted = true
+            self.connect()
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.isStarted = false
+            self.isConnected = false
+            self.reconnectWorkItem?.cancel()
+            self.reconnectWorkItem = nil
+            self.connection?.cancel()
+            self.connection = nil
+            self.receiveBuffer.removeAll()
+        }
+    }
+
+    func sendPayload(_ data: Data) {
+        queue.async { [weak self] in
+            guard let self, self.isStarted, self.isConnected, let conn = self.connection, !data.isEmpty else {
+                return
+            }
+            var framed = data
+            framed.append(0x0A) // '\n'
+            conn.send(content: framed, completion: .contentProcessed { _ in })
+        }
+    }
+
+    private func connect() {
+        guard isStarted else { return }
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        connection?.cancel()
+        receiveBuffer.removeAll()
+
+        let conn = NWConnection(host: "127.0.0.1", port: 41901, using: .tcp)
+        connection = conn
+        conn.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+                self.isConnected = true
+                self.sendHello(on: conn)
+                self.onEvent(.statusChanged(
+                    status: "BLE sim bridge · \(self.localCallsign)",
+                    isActive: true,
+                    isScanning: true,
+                    isAdvertising: true,
+                    peerCount: 0
+                ))
+                self.receiveNext(on: conn)
+            case .failed, .waiting:
+                self.handleDisconnect()
+            case .cancelled:
+                self.isConnected = false
+            default:
+                break
+            }
+        }
+        conn.start(queue: queue)
+    }
+
+    private func sendHello(on conn: NWConnection) {
+        let escaped = localCallsign.replacingOccurrences(of: "\"", with: "")
+        let hello = "{\"type\":\"hello\",\"callsign\":\"\(escaped)\"}\n"
+        conn.send(content: Data(hello.utf8), completion: .contentProcessed { _ in })
+    }
+
+    private func receiveNext(on conn: NWConnection) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            if let data, !data.isEmpty {
+                self.receiveBuffer.append(data)
+                self.drainBuffer()
+            }
+            if isComplete || error != nil {
+                self.handleDisconnect()
+                return
+            }
+            if self.isStarted, self.connection === conn {
+                self.receiveNext(on: conn)
+            }
+        }
+    }
+
+    private func drainBuffer() {
+        while let newlineIdx = receiveBuffer.firstIndex(of: 0x0A) {
+            let lineData = receiveBuffer.subdata(in: receiveBuffer.startIndex..<newlineIdx)
+            receiveBuffer.removeSubrange(receiveBuffer.startIndex...newlineIdx)
+            guard !lineData.isEmpty else { continue }
+
+            if let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+               let msgType = obj["type"] as? String,
+               msgType == "peers",
+               let peers = obj["peers"] as? [String] {
+                let others = peers.filter { $0 != localCallsign }
+                let count = others.count
+                let status = count > 0
+                    ? "BLE sim mesh · \(count) \(count == 1 ? "peer" : "peers")"
+                    : "BLE sim bridge · \(localCallsign)"
+                onEvent(.statusChanged(
+                    status: status,
+                    isActive: true,
+                    isScanning: true,
+                    isAdvertising: true,
+                    peerCount: count
+                ))
+                continue
+            }
+
+            onEvent(.rawDataReceived(lineData))
+        }
+    }
+
+    private func handleDisconnect() {
+        isConnected = false
+        connection?.cancel()
+        connection = nil
+        onEvent(.statusChanged(
+            status: "BLE unavailable (Simulator)",
+            isActive: false,
+            isScanning: false,
+            isAdvertising: false,
+            peerCount: 0
+        ))
+        guard isStarted else { return }
+        reconnectWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.connect()
+        }
+        reconnectWorkItem = work
+        queue.asyncAfter(deadline: .now() + 2.0, execute: work)
+    }
+}
+#endif
+
 // MARK: - Observable MainActor BLE Mesh Manager
 
 /// Always-on CoreBluetooth dual-role (Central + Peripheral) BLE Mesh manager for iOS and macOS.
@@ -999,6 +1162,9 @@ public final class BleMeshManager: ObservableObject {
     #if canImport(CoreBluetooth)
     private var radioDriver: CoreBluetoothMeshDriver?
     #endif
+    #if targetEnvironment(simulator) && canImport(Network)
+    private var simulatorBridge: SimulatorDevMeshBridge?
+    #endif
 
     public init(localCallsign: String = BleMeshPacket.generateCallsign()) {
         self.localCallsign = localCallsign
@@ -1022,6 +1188,17 @@ public final class BleMeshManager: ObservableObject {
         isAdvertising = false
         peerCount = 0
         bleStatus = "BLE unavailable (Simulator)"
+        #if canImport(Network)
+        if simulatorBridge == nil {
+            let bridge = SimulatorDevMeshBridge(localCallsign: localCallsign) { [weak self] event in
+                Task { @MainActor [weak self] in
+                    self?.handleDriverEvent(event)
+                }
+            }
+            simulatorBridge = bridge
+            bridge.start()
+        }
+        #endif
         return
         #elseif canImport(CoreBluetooth)
         guard Self.hasBluetoothUsageDescription() else {
@@ -1078,6 +1255,10 @@ public final class BleMeshManager: ObservableObject {
         radioDriver?.stop()
         radioDriver = nil
         #endif
+        #if targetEnvironment(simulator) && canImport(Network)
+        simulatorBridge?.stop()
+        simulatorBridge = nil
+        #endif
         isActive = false
         isScanning = false
         isAdvertising = false
@@ -1117,6 +1298,9 @@ public final class BleMeshManager: ObservableObject {
         #if canImport(CoreBluetooth)
         radioDriver?.sendPayload(data)
         #endif
+        #if targetEnvironment(simulator) && canImport(Network)
+        simulatorBridge?.sendPayload(data)
+        #endif
         lastMeshEvent = "Sent \(camp.code) v\(camp.version) over BLE"
         return packet
     }
@@ -1128,6 +1312,9 @@ public final class BleMeshManager: ObservableObject {
 
         #if canImport(CoreBluetooth)
         radioDriver?.sendPayload(data)
+        #endif
+        #if targetEnvironment(simulator) && canImport(Network)
+        simulatorBridge?.sendPayload(data)
         #endif
         lastMeshEvent = "Relayed \(packet.id) from \(packet.s) (h=\(packet.h))"
     }
@@ -1163,6 +1350,9 @@ public final class BleMeshManager: ObservableObject {
         #if canImport(CoreBluetooth)
         radioDriver?.sendPayload(data)
         #endif
+        #if targetEnvironment(simulator) && canImport(Network)
+        simulatorBridge?.sendPayload(data)
+        #endif
         let tag = isBroadcast ? "Relayed Base Camp" : "Sent mesh msg"
         lastMeshEvent = "\(tag): \(String(cleaned.prefix(36)))"
         return packet
@@ -1175,6 +1365,9 @@ public final class BleMeshManager: ObservableObject {
 
         #if canImport(CoreBluetooth)
         radioDriver?.sendPayload(data)
+        #endif
+        #if targetEnvironment(simulator) && canImport(Network)
+        simulatorBridge?.sendPayload(data)
         #endif
         lastMeshEvent = "Relayed msg from \(packet.s) (h=\(packet.h))"
     }

@@ -30,12 +30,21 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.ParcelUuid
 import androidx.core.content.ContextCompat
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.nio.charset.StandardCharsets
 import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONObject
 
 enum class BleMeshStatus(val label: String) {
     IDLE("BLE idle"),
@@ -65,6 +74,25 @@ class BleMeshManager(
         private const val RECONNECT_BACKOFF_MS = 5_000L
         private const val DEFAULT_MTU = 23
         private const val TARGET_MTU = 247
+        private const val EMU_BRIDGE_ADDRESS = "EMU-DEV-BRIDGE"
+        private const val EMU_BRIDGE_PORT = 41901
+
+        fun isAndroidEmulator(): Boolean {
+            val fingerprint = Build.FINGERPRINT.orEmpty().lowercase()
+            val model = Build.MODEL.orEmpty().lowercase()
+            val hardware = Build.HARDWARE.orEmpty().lowercase()
+            val product = Build.PRODUCT.orEmpty().lowercase()
+            val manufacturer = Build.MANUFACTURER.orEmpty().lowercase()
+            return fingerprint.startsWith("generic") ||
+                fingerprint.contains("emulator") ||
+                model.contains("emulator") ||
+                model.contains("android sdk built for") ||
+                hardware.contains("ranchu") ||
+                hardware.contains("goldfish") ||
+                product.contains("sdk_gphone") ||
+                product.contains("emulator") ||
+                manufacturer.contains("genymotion")
+        }
 
         fun requiredPermissions(): Array<String> {
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -106,6 +134,20 @@ class BleMeshManager(
 
     @Volatile
     private var onTextPacketReceived: ((BleMeshTextPacket, String?) -> Unit)? = null
+
+    // Dev-only Android Emulator TCP bridge (connects to scripts/dev-mesh-relay.mjs on host Mac)
+    private val emuBridgeRunning = AtomicBoolean(false)
+    @Volatile
+    private var emuBridgeConnected: Boolean = false
+    @Volatile
+    private var emuBridgePeerCount: Int = 0
+    @Volatile
+    private var emuSocket: Socket? = null
+    @Volatile
+    private var emuOut: OutputStream? = null
+    private val emuWriteExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "crisis-emu-mesh-tx").apply { isDaemon = true }
+    }
 
     @Volatile
     private var started = false
@@ -167,6 +209,9 @@ class BleMeshManager(
         started = true
         registerStateReceiverIfNeeded()
         startRadioComponents()
+        if (isAndroidEmulator()) {
+            startEmulatorDevBridge()
+        }
     }
 
     fun refreshState() {
@@ -177,6 +222,7 @@ class BleMeshManager(
 
     fun stop() {
         started = false
+        stopEmulatorDevBridge()
         unregisterStateReceiverIfNeeded()
         teardownRadioComponents()
         _bleStatus.value = BleMeshStatus.IDLE
@@ -288,6 +334,10 @@ class BleMeshManager(
 
     @SuppressLint("MissingPermission")
     private fun startRadioComponents() {
+        if (emuBridgeConnected) {
+            _bleStatus.value = BleMeshStatus.ACTIVE
+            return
+        }
         if (!isBleHardwareSupported()) {
             _bleStatus.value = BleMeshStatus.UNAVAILABLE
             return
@@ -465,6 +515,107 @@ class BleMeshManager(
             if (address == excludeAddress) return@forEach
             enqueueClientWrite(peer, payload)
         }
+
+        // 3. Dev-only Emulator bridge relay (when running on Android Studio AVD)
+        if (emuBridgeConnected && excludeAddress != EMU_BRIDGE_ADDRESS) {
+            sendEmulatorDevBridgePayload(payload)
+        }
+    }
+
+    private fun startEmulatorDevBridge() {
+        if (!emuBridgeRunning.compareAndSet(false, true)) return
+        Thread({
+            val hosts = listOf("127.0.0.1", "10.0.2.2")
+            while (emuBridgeRunning.get() && started) {
+                var connectedAny = false
+                for (host in hosts) {
+                    if (!emuBridgeRunning.get() || !started) break
+                    var socket: Socket? = null
+                    try {
+                        socket = Socket()
+                        socket.tcpNoDelay = true
+                        socket.connect(InetSocketAddress(host, EMU_BRIDGE_PORT), 1200)
+                        val out = socket.getOutputStream()
+                        emuSocket = socket
+                        emuOut = out
+                        emuBridgeConnected = true
+                        connectedAny = true
+                        _bleStatus.value = BleMeshStatus.ACTIVE
+                        val safeCallsign = callsign.replace("\"", "")
+                        val hello = """{"type":"hello","callsign":"$safeCallsign"}""" + "\n"
+                        out.write(hello.toByteArray(StandardCharsets.UTF_8))
+                        out.flush()
+
+                        val reader = BufferedReader(InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8))
+                        while (emuBridgeRunning.get() && started) {
+                            val line = reader.readLine() ?: break
+                            val trimmed = line.trim()
+                            if (trimmed.isEmpty()) continue
+                            val parsedType = runCatching { JSONObject(trimmed).optString("type") }.getOrNull()
+                            if (parsedType == "peers") {
+                                val arr = runCatching { JSONObject(trimmed).optJSONArray("peers") }.getOrNull()
+                                var others = 0
+                                if (arr != null) {
+                                    for (i in 0 until arr.length()) {
+                                        val peer = arr.optString(i)
+                                        if (peer.isNotBlank() && peer != callsign) {
+                                            others += 1
+                                        }
+                                    }
+                                }
+                                emuBridgePeerCount = others
+                                _bleStatus.value = BleMeshStatus.ACTIVE
+                                updatePeerCount()
+                                continue
+                            }
+                            handleIncomingBytes(trimmed.toByteArray(StandardCharsets.UTF_8), EMU_BRIDGE_ADDRESS)
+                        }
+                    } catch (_: Throwable) {
+                        // Relay not running on this host; try next host or retry after backoff
+                    } finally {
+                        val wasConnected = emuBridgeConnected
+                        emuBridgeConnected = false
+                        emuBridgePeerCount = 0
+                        emuOut = null
+                        emuSocket = null
+                        runCatching { socket?.close() }
+                        if (wasConnected) {
+                            updatePeerCount()
+                        }
+                    }
+                    if (connectedAny) break
+                }
+                if (emuBridgeRunning.get() && started) {
+                    runCatching { Thread.sleep(2000L) }
+                }
+            }
+        }, "crisis-emu-mesh-rx").apply { isDaemon = true }.start()
+    }
+
+    private fun stopEmulatorDevBridge() {
+        emuBridgeRunning.set(false)
+        emuBridgeConnected = false
+        emuBridgePeerCount = 0
+        emuOut = null
+        runCatching { emuSocket?.close() }
+        emuSocket = null
+        updatePeerCount()
+    }
+
+    private fun sendEmulatorDevBridgePayload(payload: ByteArray) {
+        val copy = payload.copyOf()
+        emuWriteExecutor.execute {
+            val out = emuOut ?: return@execute
+            try {
+                synchronized(out) {
+                    out.write(copy)
+                    out.write('\n'.code)
+                    out.flush()
+                }
+            } catch (_: Throwable) {
+                runCatching { emuSocket?.close() }
+            }
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -546,7 +697,7 @@ class BleMeshManager(
         val uniqueAddresses = HashSet<String>()
         uniqueAddresses.addAll(connectedServerDevices.keys)
         uniqueAddresses.addAll(connectedClients.keys)
-        _peerCount.value = uniqueAddresses.size
+        _peerCount.value = uniqueAddresses.size + emuBridgePeerCount
     }
 
     private val advertiseCallback = object : AdvertiseCallback() {
