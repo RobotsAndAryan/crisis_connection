@@ -49,6 +49,7 @@ import {
   applyConflictResolutionCommit,
   computeDemoConflictCommitSchedule,
 } from '../../App';
+import { WebNetworkOfflinePolicy, WebNetworkSnapshot } from '../networkMonitor';
 
 describe('Crisis Connection: Safest & Shortest Pathfinding (distance × danger)', () => {
   it('routes around Collapsed Hwy-4 Overpass when heading to Camp East', () => {
@@ -612,5 +613,95 @@ describe('Crisis Connection: Synchronized Cross-Platform Play Demo Timeline', ()
     const late = computeDemoConflictCommitSchedule({ elapsedMs: 32_850, stepEndMs });
     expect(late.inspectDelayMs).toBe(0);
     expect(late.commitAtElapsedMs).toBeLessThanOrEqual(stepEndMs);
+  });
+});
+
+describe('Crisis Connection: Mobile-Parity Web Offline Policy & BLE Reconnect Merge', () => {
+  const mkNet = (patch: Partial<WebNetworkSnapshot>): WebNetworkSnapshot => ({
+    navigatorOnline: true,
+    hasUsableSignal: true,
+    signalQuality: 'GOOD',
+    signalDetail: null,
+    latencyMs: 42,
+    checkedAt: Date.now(),
+    ...patch,
+  });
+
+  it('auto-switches offline when internet drops, restores only if auto-triggered, and respects manual offline', () => {
+    const start = { offlineMode: false, manualOffline: false, autoOfflineReason: null };
+    const noSignal = mkNet({ navigatorOnline: false, hasUsableSignal: false, signalQuality: 'NONE' });
+
+    const autoOff = WebNetworkOfflinePolicy.onNetworkChanged(start, noSignal);
+    expect(autoOff.offlineMode).toBe(true);
+    expect(autoOff.manualOffline).toBe(false);
+    expect(autoOff.autoOfflineReason).toBeTruthy();
+
+    const restored = WebNetworkOfflinePolicy.onNetworkChanged(autoOff, mkNet({}));
+    expect(restored.offlineMode).toBe(false);
+    expect(restored.autoOfflineReason).toBeNull();
+
+    // Intentional manual offline must NOT be overridden when network recovers
+    const manualOff = WebNetworkOfflinePolicy.onSwitchToOffline(restored);
+    expect(manualOff.offlineMode).toBe(true);
+    expect(manualOff.manualOffline).toBe(true);
+    const afterDrop = WebNetworkOfflinePolicy.onNetworkChanged(manualOff, noSignal);
+    const afterRecover = WebNetworkOfflinePolicy.onNetworkChanged(afterDrop, mkNet({}));
+    expect(afterRecover.offlineMode).toBe(true);
+    expect(afterRecover.manualOffline).toBe(true);
+  });
+
+  it('blocks switching Online without live signal and warns when signal is weak or flapping', () => {
+    const offlineState = { offlineMode: true, manualOffline: true, autoOfflineReason: null };
+
+    const blockedNoWifi = WebNetworkOfflinePolicy.evaluateSwitchToOnline(
+      offlineState,
+      mkNet({ navigatorOnline: false, hasUsableSignal: false, signalQuality: 'NONE' })
+    );
+    expect(blockedNoWifi.kind).toBe('blocked');
+
+    const blockedDeadRouter = WebNetworkOfflinePolicy.evaluateSwitchToOnline(
+      offlineState,
+      mkNet({ navigatorOnline: true, hasUsableSignal: false, signalQuality: 'NONE' })
+    );
+    expect(blockedDeadRouter.kind).toBe('blocked');
+
+    const quality = WebNetworkOfflinePolicy.evaluateSignalQuality({
+      hasUsableSignal: true,
+      latencyMs: 1150,
+      hadRetry: false,
+      isConstrained: false,
+      recentDropCount: 2,
+      recentFailureCount: 1,
+    });
+    expect(quality.quality).toBe('UNSTABLE');
+    expect(quality.detail).toContain('dropping on and off');
+
+    const warned = WebNetworkOfflinePolicy.evaluateSwitchToOnline(
+      offlineState,
+      mkNet({ signalQuality: 'UNSTABLE', signalDetail: quality.detail })
+    );
+    expect(warned.kind).toBe('warn_unstable');
+
+    const allowed = WebNetworkOfflinePolicy.evaluateSwitchToOnline(offlineState, mkNet({}));
+    expect(allowed.kind).toBe('allowed');
+    if (allowed.kind === 'allowed') {
+      expect(allowed.nextState.offlineMode).toBe(false);
+      expect(allowed.nextState.manualOffline).toBe(false);
+    }
+  });
+
+  it('preserves strictly newer dirty offline/BLE camp edits during cloud reconnect merge', () => {
+    const localWithBleEdit = INITIAL_AID_CAMPS.map((c) =>
+      c.id === 'camp-north'
+        ? { ...c, availableBeds: 6, version: c.version + 2, lastUpdatedBy: 'AND-7B1C (BLE Mesh)' }
+        : c
+    );
+    const staleCloudDoc = INITIAL_AID_CAMPS.find((c) => c.id === 'camp-north')!;
+    const merged = mergeCloudCampsIntoLocal(localWithBleEdit, [staleCloudDoc], {
+      dirtyLocalCampIds: new Set(['camp-north']),
+    });
+    const north = merged.find((c) => c.id === 'camp-north')!;
+    expect(north.availableBeds).toBe(6);
+    expect(north.version).toBe(staleCloudDoc.version + 2);
   });
 });

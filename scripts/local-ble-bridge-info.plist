@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.crisisconnection.local-ble-bridge</string>
+  <key>CFBundleName</key>
+  <string>Crisis Connection Local BLE Bridge</string>
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>Crisis Connection uses Bluetooth Low Energy to sync aid camp beds, alerts, and nearby responder messages with Android and iOS devices while offline.</string>
+  <key>NSBluetoothPeripheralUsageDescription</key>
+  <string>Crisis Connection advertises a Bluetooth Low Energy mesh service so nearby Android and iOS devices can sync offline.</string>
+</dict>
+</plist>

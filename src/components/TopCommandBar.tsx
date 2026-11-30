@@ -1,13 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import {
+  BluetoothIcon,
   CheckIcon,
   ClapperboardIcon,
   CrisisMark,
   DownloadIcon,
   PlayIcon,
+  RefreshIcon,
   RotateCcwIcon,
   SettingsIcon,
   UploadCloudIcon,
+  WifiOffIcon,
   XIcon,
 } from './icons';
 import {
@@ -16,6 +19,8 @@ import {
   OperatingMode,
 } from '../types/crisis';
 import { OnDeviceCapabilityStatus } from '../services/hybridAI';
+import { BleBridgeSnapshot } from '../services/bleMeshClient';
+import { WebNetworkSnapshot } from '../services/networkMonitor';
 
 export type ActiveTab = 'map' | 'field' | 'mesh' | 'cloud';
 
@@ -24,6 +29,11 @@ interface TopCommandBarProps {
   onSelectTab: (tab: ActiveTab) => void;
   operatingMode: OperatingMode;
   onToggleMode: (mode: OperatingMode) => void;
+  autoOfflineReason: string | null;
+  networkSnapshot: WebNetworkSnapshot;
+  onRetrySignal: () => void;
+  bleState: BleBridgeSnapshot;
+  onConnectBlePeer: () => void;
   onDownloadFieldPack: () => void;
   downloadingPack: boolean;
   nanoDownloadProgress: number | null;
@@ -47,6 +57,11 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
   onSelectTab,
   operatingMode,
   onToggleMode,
+  autoOfflineReason,
+  networkSnapshot,
+  onRetrySignal,
+  bleState,
+  onConnectBlePeer,
   onDownloadFieldPack,
   downloadingPack,
   nanoDownloadProgress,
@@ -89,6 +104,35 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
     }
   };
   const isOffline = operatingMode === 'FIELD_OFFLINE';
+  const blePeerCount = bleState.peers.length;
+  const nativeRadioActive = bleState.nativeBridgeConnected && bleState.nativeRadioState === 'poweredOn';
+  const nativeRadioProblem =
+    bleState.nativeBridgeConnected &&
+    (bleState.nativeRadioState === 'poweredOff' || bleState.nativeRadioState === 'unauthorized');
+  const bleBadgeLabel = bleState.connecting
+    ? 'Pairing...'
+    : blePeerCount > 0
+      ? `BLE · ${blePeerCount}`
+      : bleState.reconnectingCount > 0
+        ? 'BLE · Reconn'
+        : nativeRadioActive
+          ? 'BLE · Auto'
+          : nativeRadioProblem
+            ? bleState.nativeRadioState === 'poweredOff'
+              ? 'BLE off'
+              : 'BLE perm'
+            : 'Pair BLE';
+  const bleBadgeTitle = bleState.lastError
+    ? `Device BLE: ${bleState.lastError}`
+    : nativeRadioActive
+      ? blePeerCount > 0
+        ? `Local macOS CoreBluetooth auto-mesh active (${blePeerCount} peer(s) connected). Click to pair an additional Web Bluetooth phone.`
+        : 'Local macOS CoreBluetooth auto-mesh is advertising and scanning for nearby Android/iOS phones. Click to pair via Web Bluetooth.'
+      : blePeerCount > 0
+        ? `Web Bluetooth BLE mesh active with ${bleState.peers.map((p) => p.callsign).join(', ')}. Click to pair another phone.`
+        : bleState.supported
+          ? 'Pair a nearby Android or iOS handset over Bluetooth LE (works completely offline)'
+          : 'Web Bluetooth requires Chrome, Brave, or Edge (or start npm run dev:ble-bridge on macOS)';
   const unackAlerts = activeAlerts.filter((a) => !a.acknowledged);
   const sortedAlerts = [
     ...unackAlerts.filter((a) => a.severity === 'CRITICAL'),
@@ -279,6 +323,32 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
             </button>
           </div>
 
+          {/* Always-Accessible Device BLE Mesh Pill */}
+          <button
+            onClick={onConnectBlePeer}
+            disabled={bleState.connecting || (!bleState.supported && !bleState.nativeBridgeConnected)}
+            title={bleBadgeTitle}
+            className={`flex h-9 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors duration-150 ease-instrument disabled:opacity-50 sm:h-8 ${
+              blePeerCount > 0 || nativeRadioActive
+                ? 'border-safe/45 bg-safe-dim/55 text-ink-primary hover:bg-safe-dim/75'
+                : bleState.reconnectingCount > 0 || nativeRadioProblem
+                  ? 'border-caution/50 bg-caution-dim/60 text-caution hover:bg-caution-dim/80'
+                  : 'border-control bg-raised text-ink-secondary hover:bg-raised-hover hover:text-ink-primary'
+            }`}
+          >
+            <BluetoothIcon
+              size={14}
+              className={
+                blePeerCount > 0 || nativeRadioActive
+                  ? 'text-safe'
+                  : bleState.reconnectingCount > 0 || nativeRadioProblem
+                    ? 'text-caution'
+                    : 'text-ink-muted'
+              }
+            />
+            <span className="tabular font-mono text-[11px]">{bleBadgeLabel}</span>
+          </button>
+
           {/* Pending Conflicts Shortcut (desktop; mobile/Side Panel shows badge on Cloud command tab) */}
           {unsyncedReportCount > 0 && (
             <button
@@ -417,6 +487,52 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
           );
         })}
       </nav>
+
+      {/* Mobile-Parity Offline & BLE Mesh Status Strip */}
+      {isOffline && (
+        <div className="border-t border-caution/30 bg-[#1c1913] px-4 lg:px-6">
+          <div className="mx-auto flex min-h-[34px] max-w-[1600px] flex-wrap items-center justify-between gap-2 py-1.5 text-xs">
+            <div className="flex min-w-0 flex-1 items-center gap-2 text-ink-secondary">
+              <WifiOffIcon size={13} className="shrink-0 text-caution" />
+              <span className="font-medium text-caution">
+                {autoOfflineReason ? `Auto offline · ${autoOfflineReason}` : 'Field offline mode'}
+              </span>
+              <span className="hidden text-ink-muted sm:inline">·</span>
+              <span className="hidden truncate text-ink-secondary sm:inline">
+                {blePeerCount > 0
+                  ? `BLE mesh syncing with ${blePeerCount} nearby ${blePeerCount === 1 ? 'device' : 'devices'}`
+                  : nativeRadioActive
+                    ? 'Device CoreBluetooth auto-scanning & advertising for nearby Android/iOS phones'
+                    : bleState.reconnectingCount > 0
+                      ? 'Auto-reconnecting to paired BLE phone...'
+                      : 'On-device AI & local cache active · pair a nearby phone over BLE for peer-to-peer sync'}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {blePeerCount === 0 && !nativeRadioActive && bleState.supported && (
+                <button
+                  onClick={onConnectBlePeer}
+                  disabled={bleState.connecting}
+                  className="inline-flex items-center gap-1 rounded border border-safe/40 bg-safe-dim/45 px-2 py-0.5 font-mono text-[11px] font-medium text-safe hover:bg-safe-dim/65 disabled:opacity-50"
+                >
+                  <BluetoothIcon size={11} />
+                  <span>{bleState.connecting ? 'Pairing...' : 'Pair BLE phone'}</span>
+                </button>
+              )}
+              {!networkSnapshot.hasUsableSignal && (
+                <button
+                  onClick={onRetrySignal}
+                  className="inline-flex items-center gap-1 rounded border border-hairline bg-recessed px-2 py-0.5 font-mono text-[11px] text-ink-secondary hover:border-control hover:text-ink-primary"
+                  title="Check whether live internet signal has returned"
+                >
+                  <RefreshIcon size={11} />
+                  <span>Check signal</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Single-Line Emergency Alert Strip with Alert Cycler */}
       {currentAlert && (

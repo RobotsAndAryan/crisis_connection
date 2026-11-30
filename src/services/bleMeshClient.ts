@@ -56,6 +56,16 @@ export interface BleCampMergeResult {
   relayPacket?: BleMeshPacket;
 }
 
+export const LOCAL_BLE_BRIDGE_WS_URL = 'ws://127.0.0.1:41902';
+
+export type NativeBleRadioState =
+  | 'disconnected'
+  | 'starting'
+  | 'poweredOn'
+  | 'poweredOff'
+  | 'unauthorized'
+  | 'unsupported';
+
 export interface BleConnectedPeer {
   id: string;
   name: string;
@@ -64,6 +74,8 @@ export interface BleConnectedPeer {
   lastPacketAt?: string;
   packetsReceived: number;
   packetsSent: number;
+  transport?: 'web_bluetooth' | 'native_ble';
+  reconnecting?: boolean;
 }
 
 export interface BleBridgeSnapshot {
@@ -72,6 +84,11 @@ export interface BleBridgeSnapshot {
   peers: BleConnectedPeer[];
   lastError: string | null;
   lastEvent: string | null;
+  nativeBridgeConnected: boolean;
+  nativeRadioState: NativeBleRadioState;
+  isScanning: boolean;
+  isAdvertising: boolean;
+  reconnectingCount: number;
 }
 
 export interface BleConnectResult {
@@ -79,6 +96,10 @@ export interface BleConnectResult {
   cancelled?: boolean;
   peer?: BleConnectedPeer;
   error?: string;
+}
+
+export interface BleConnectOptions {
+  acceptAllFallback?: boolean;
 }
 
 // Minimal Web Bluetooth API typings so TypeScript strict builds require no external @types package.
@@ -116,13 +137,16 @@ interface WebBluetoothDevice extends EventTarget {
   readonly id: string;
   readonly name?: string;
   readonly gatt?: WebBluetoothGattServer;
+  watchAdvertisements?(options?: { signal?: AbortSignal }): Promise<void>;
 }
 
 interface WebBluetoothApi {
   requestDevice(options: {
     filters?: Array<{ services?: string[]; namePrefix?: string }>;
+    acceptAllDevices?: boolean;
     optionalServices?: string[];
   }): Promise<WebBluetoothDevice>;
+  getDevices?(): Promise<WebBluetoothDevice[]>;
 }
 
 interface NavigatorWithBluetooth {
@@ -593,6 +617,12 @@ export function isWebBluetoothSupported(): boolean {
   return Boolean(nav.bluetooth && typeof nav.bluetooth.requestDevice === 'function');
 }
 
+export function isLocalhostOrigin(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname.toLowerCase();
+  return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+}
+
 interface InternalBlePeer {
   info: BleConnectedPeer;
   device: WebBluetoothDevice;
@@ -602,34 +632,95 @@ interface InternalBlePeer {
   writeQueue: Promise<void>;
 }
 
+interface ReconnectingBleDevice {
+  device: WebBluetoothDevice;
+  callsign: string;
+  attempt: number;
+  timer: number | null;
+  abortController: AbortController | null;
+}
+
+interface NativeBridgePeerPayload {
+  id: string;
+  name?: string;
+  callsign?: string;
+  connectedAt?: string;
+  lastPacketAt?: string;
+  packetsReceived?: number;
+  packetsSent?: number;
+}
+
+interface NativeBridgeStatusFrame {
+  type: 'status';
+  callsign?: string;
+  radioState?: NativeBleRadioState;
+  isActive?: boolean;
+  isScanning?: boolean;
+  isAdvertising?: boolean;
+  peers?: NativeBridgePeerPayload[];
+  lastEvent?: string;
+}
+
+interface NativeBridgePacketFrame {
+  type: 'packet';
+  peerId?: string;
+  peerName?: string;
+  raw?: string;
+}
+
 export interface BleMeshBridgeOptions {
   callsign: string;
   onPacket: (packet: BleMeshPacket, peer: BleConnectedPeer) => void;
   onTextPacket?: (packet: BleMeshTextPacket, peer: BleConnectedPeer) => void;
+  onPeerReady?: (peer: BleConnectedPeer) => void;
   onStateChange?: (snapshot: BleBridgeSnapshot) => void;
+  enableLocalNativeBridge?: boolean;
 }
 
 /**
- * Web Bluetooth BLE Mesh client bridge for Chrome Desktop, Chrome Extension Side Panel,
- * and Android Chrome. Connects directly to nearby Android/iOS phones advertising the
- * shared Crisis Connection GATT service and operates both Online and Offline.
+ * Dual-transport BLE Mesh client bridge for Chrome Desktop, Chrome Extension Side Panel,
+ * and Android Chrome.
+ * 1. Direct Web Bluetooth (`navigator.bluetooth`) with automatic reconnect & `getDevices()` restore.
+ * 2. Localhost Native CoreBluetooth Bridge (`ws://127.0.0.1:41902`, localhost only) for zero-picker,
+ *    always-on Peripheral + Central macOS Bluetooth LE discovery matching Android & iOS.
  */
 export class BleMeshBridge {
   private callsign: string;
   private readonly onPacket: (packet: BleMeshPacket, peer: BleConnectedPeer) => void;
   private readonly onTextPacket?: (packet: BleMeshTextPacket, peer: BleConnectedPeer) => void;
+  private readonly onPeerReady?: (peer: BleConnectedPeer) => void;
   private readonly onStateChange?: (snapshot: BleBridgeSnapshot) => void;
   private readonly peers = new Map<string, InternalBlePeer>();
+  private readonly nativePeers = new Map<string, BleConnectedPeer>();
+  private readonly reconnectingDevices = new Map<string, ReconnectingBleDevice>();
+  private readonly manuallyDisconnectedIds = new Set<string>();
   private readonly deduplicator = new BlePacketDeduplicator(BLE_MESH_SEEN_LIMIT);
   private connecting = false;
+  private closed = false;
   private lastError: string | null = null;
   private lastEvent: string | null = null;
+
+  // Localhost native CoreBluetooth bridge state (only active on localhost/127.0.0.1)
+  private nativeWs: WebSocket | null = null;
+  private nativeBridgeConnected = false;
+  private nativeRadioState: NativeBleRadioState = 'disconnected';
+  private nativeScanning = false;
+  private nativeAdvertising = false;
+  private nativeReconnectTimer: number | null = null;
+  private nativeReconnectAttempt = 0;
 
   constructor(options: BleMeshBridgeOptions) {
     this.callsign = options.callsign;
     this.onPacket = options.onPacket;
     this.onTextPacket = options.onTextPacket;
+    this.onPeerReady = options.onPeerReady;
     this.onStateChange = options.onStateChange;
+
+    const shouldTryNative = options.enableLocalNativeBridge ?? isLocalhostOrigin();
+    if (shouldTryNative && typeof WebSocket !== 'undefined') {
+      this.connectNativeLocalBridge();
+    }
+    void this.autoReconnectPermittedPeers();
   }
 
   setCallsign(callsign: string): void {
@@ -645,12 +736,19 @@ export class BleMeshBridge {
   }
 
   getSnapshot(): BleBridgeSnapshot {
+    const webList = Array.from(this.peers.values()).map((p) => ({ ...p.info }));
+    const nativeList = Array.from(this.nativePeers.values()).map((p) => ({ ...p }));
     return {
-      supported: isWebBluetoothSupported(),
+      supported: isWebBluetoothSupported() || this.nativeBridgeConnected,
       connecting: this.connecting,
-      peers: Array.from(this.peers.values()).map((p) => ({ ...p.info })),
+      peers: [...nativeList, ...webList],
       lastError: this.lastError,
       lastEvent: this.lastEvent,
+      nativeBridgeConnected: this.nativeBridgeConnected,
+      nativeRadioState: this.nativeRadioState,
+      isScanning: this.nativeScanning,
+      isAdvertising: this.nativeAdvertising,
+      reconnectingCount: this.reconnectingDevices.size,
     };
   }
 
@@ -658,10 +756,196 @@ export class BleMeshBridge {
     this.onStateChange?.(this.getSnapshot());
   }
 
-  async connectPeer(): Promise<BleConnectResult> {
+  // --- Localhost Native CoreBluetooth WebSocket Bridge (127.0.0.1:41902 only) ---
+
+  private connectNativeLocalBridge(): void {
+    if (this.closed || typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
+    if (this.nativeWs) {
+      try {
+        this.nativeWs.close();
+      } catch {
+        // ignore close errors
+      }
+      this.nativeWs = null;
+    }
+
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(LOCAL_BLE_BRIDGE_WS_URL);
+    } catch {
+      this.scheduleNativeBridgeReconnect();
+      return;
+    }
+    this.nativeWs = ws;
+
+    ws.onopen = () => {
+      if (this.closed) {
+        ws.close();
+        return;
+      }
+      this.nativeBridgeConnected = true;
+      this.nativeReconnectAttempt = 0;
+      this.lastError = null;
+      this.lastEvent = 'Connected to local macOS CoreBluetooth BLE bridge';
+      this.emitState();
+      try {
+        ws.send(JSON.stringify({ type: 'status_request' }));
+      } catch {
+        // ignore send errors
+      }
+    };
+
+    ws.onmessage = (event) => {
+      if (this.closed || typeof event.data !== 'string') return;
+      let frame: NativeBridgeStatusFrame | NativeBridgePacketFrame | null = null;
+      try {
+        frame = JSON.parse(event.data) as NativeBridgeStatusFrame | NativeBridgePacketFrame;
+      } catch {
+        return;
+      }
+      if (!frame || typeof frame !== 'object') return;
+
+      if (frame.type === 'status') {
+        const prevIds = new Set(this.nativePeers.keys());
+        this.nativeRadioState = frame.radioState ?? 'starting';
+        this.nativeScanning = Boolean(frame.isScanning);
+        this.nativeAdvertising = Boolean(frame.isAdvertising);
+        if (frame.lastEvent) {
+          this.lastEvent = frame.lastEvent;
+        }
+        if (this.nativeRadioState === 'poweredOff') {
+          this.lastError = 'Turn on Bluetooth on this computer to sync with nearby phones offline.';
+        } else if (this.nativeRadioState === 'unauthorized') {
+          this.lastError = 'Allow Bluetooth permission in macOS System Settings -> Privacy & Security -> Bluetooth.';
+        } else {
+          this.lastError = null;
+        }
+
+        const nextMap = new Map<string, BleConnectedPeer>();
+        const newlyReady: BleConnectedPeer[] = [];
+        for (const p of frame.peers ?? []) {
+          if (!p?.id) continue;
+          const peerId = `native:${p.id}`;
+          const info: BleConnectedPeer = {
+            id: peerId,
+            name: p.name?.trim() || p.callsign?.trim() || `BLE-${p.id.slice(0, 6)}`,
+            callsign: p.callsign?.trim() || p.name?.trim() || `BLE-${p.id.slice(0, 6)}`,
+            connectedAt: p.connectedAt || new Date().toISOString(),
+            lastPacketAt: p.lastPacketAt,
+            packetsReceived: typeof p.packetsReceived === 'number' ? p.packetsReceived : 0,
+            packetsSent: typeof p.packetsSent === 'number' ? p.packetsSent : 0,
+            transport: 'native_ble',
+          };
+          nextMap.set(peerId, info);
+          if (!prevIds.has(peerId)) {
+            newlyReady.push(info);
+          }
+        }
+        this.nativePeers.clear();
+        for (const [k, v] of nextMap) {
+          this.nativePeers.set(k, v);
+        }
+        this.emitState();
+        for (const peer of newlyReady) {
+          this.onPeerReady?.({ ...peer });
+        }
+        return;
+      }
+
+      if (frame.type === 'packet' && typeof frame.raw === 'string') {
+        const peerId = `native:${frame.peerId || 'ble'}`;
+        const fallbackName = frame.peerName?.trim() || 'BLE Peer';
+        this.handleIncomingRaw(peerId, frame.raw, {
+          id: peerId,
+          name: fallbackName,
+          callsign: fallbackName,
+          connectedAt: new Date().toISOString(),
+          packetsReceived: 1,
+          packetsSent: 0,
+          transport: 'native_ble',
+        });
+      }
+    };
+
+    ws.onclose = () => {
+      if (this.nativeWs === ws) {
+        this.nativeWs = null;
+      }
+      const wasConnected = this.nativeBridgeConnected;
+      this.nativeBridgeConnected = false;
+      this.nativeRadioState = 'disconnected';
+      this.nativeScanning = false;
+      this.nativeAdvertising = false;
+      if (this.nativePeers.size > 0) {
+        this.nativePeers.clear();
+      }
+      if (wasConnected && !this.closed) {
+        this.emitState();
+      }
+      this.scheduleNativeBridgeReconnect();
+    };
+
+    ws.onerror = () => {
+      // Quietly handled by onclose reconnect backoff when local bridge isn't running.
+    };
+  }
+
+  private scheduleNativeBridgeReconnect(): void {
+    if (this.closed || typeof window === 'undefined') return;
+    if (this.nativeReconnectTimer !== null) return;
+    this.nativeReconnectAttempt += 1;
+    const delayMs = Math.min(10_000, 2_000 * Math.min(5, this.nativeReconnectAttempt));
+    this.nativeReconnectTimer = window.setTimeout(() => {
+      this.nativeReconnectTimer = null;
+      this.connectNativeLocalBridge();
+    }, delayMs);
+  }
+
+  private sendOverNativeBridge(bytes: Uint8Array): boolean {
+    if (!this.nativeBridgeConnected || !this.nativeWs || this.nativeWs.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    try {
+      const raw = utf8Decoder.decode(bytes);
+      this.nativeWs.send(JSON.stringify({ type: 'send', raw }));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // --- Direct Browser Web Bluetooth (with getDevices() auto-restore & disconnect reconnect) ---
+
+  async autoReconnectPermittedPeers(): Promise<number> {
+    if (this.closed || !isWebBluetoothSupported()) return 0;
+    const nav = navigator as unknown as NavigatorWithBluetooth;
+    if (typeof nav.bluetooth?.getDevices !== 'function') return 0;
+
+    let restored = 0;
+    try {
+      const permitted = await nav.bluetooth.getDevices();
+      for (const device of permitted) {
+        if (this.closed) break;
+        if (this.peers.has(device.id) || this.manuallyDisconnectedIds.has(device.id)) continue;
+        const ok = await this.attachWebBluetoothDevice(device, { silent: true });
+        if (ok) {
+          restored += 1;
+        } else {
+          this.scheduleWebDeviceReconnect(device, device.name?.trim() || `BLE-${device.id.slice(0, 6).toUpperCase()}`);
+        }
+      }
+    } catch {
+      // getDevices() may be restricted without flag; ignore quietly
+    }
+    return restored;
+  }
+
+  async connectPeer(options?: BleConnectOptions): Promise<BleConnectResult> {
     if (!isWebBluetoothSupported()) {
-      const error = 'Web Bluetooth is not supported in this browser (use Chrome, Brave, or Edge).';
-      this.lastError = error;
+      const error = this.nativeBridgeConnected
+        ? 'Native macOS BLE mesh is already auto-scanning nearby phones.'
+        : 'Web Bluetooth is not supported in this browser (use Chrome, Brave, or Edge).';
+      this.lastError = this.nativeBridgeConnected ? null : error;
       this.emitState();
       return { ok: false, error };
     }
@@ -672,78 +956,32 @@ export class BleMeshBridge {
     this.emitState();
 
     try {
-      const device = await nav.bluetooth!.requestDevice({
-        filters: [{ services: [BLE_MESH_SERVICE_UUID] }],
-      });
+      const requestOpts = options?.acceptAllFallback
+        ? {
+            acceptAllDevices: true,
+            optionalServices: [BLE_MESH_SERVICE_UUID],
+          }
+        : {
+            filters: [{ services: [BLE_MESH_SERVICE_UUID] }],
+            optionalServices: [BLE_MESH_SERVICE_UUID],
+          };
 
-      if (!device.gatt) {
-        throw new Error('Selected BLE device does not expose a GATT server.');
-      }
+      const device = await nav.bluetooth!.requestDevice(requestOpts);
+      this.manuallyDisconnectedIds.delete(device.id);
+      this.cancelWebReconnect(device.id);
 
-      // Clean up any stale handle for the same device ID before reconnecting.
-      if (this.peers.has(device.id)) {
-        this.cleanupPeer(device.id, false);
-      }
-
-      const server = await device.gatt.connect();
-      const service = await server.getPrimaryService(BLE_MESH_SERVICE_UUID);
-      const characteristic = await service.getCharacteristic(BLE_MESH_CHAR_UUID);
-
-      const peerInfo: BleConnectedPeer = {
-        id: device.id,
-        name: device.name?.trim() || `BLE-${device.id.slice(0, 6).toUpperCase()}`,
-        callsign: device.name?.trim() || `BLE-${device.id.slice(0, 6).toUpperCase()}`,
-        connectedAt: new Date().toISOString(),
-        packetsReceived: 0,
-        packetsSent: 0,
-      };
-
-      const onValueChanged: EventListener = (event) => {
-        const target = event.target as unknown as WebBluetoothGattCharacteristic | null;
-        this.handleIncomingValue(device.id, target?.value ?? null);
-      };
-
-      const onDisconnected: EventListener = () => {
-        const existing = this.peers.get(device.id);
-        this.cleanupPeer(device.id, false);
-        if (existing) {
-          this.lastEvent = `BLE peer disconnected (${existing.info.callsign})`;
-          this.emitState();
-        }
-      };
-
-      const internal: InternalBlePeer = {
-        info: peerInfo,
-        device,
-        characteristic,
-        onValueChanged,
-        onDisconnected,
-        writeQueue: Promise.resolve(),
-      };
-
-      this.peers.set(device.id, internal);
-      device.addEventListener('gattserverdisconnected', onDisconnected);
-      characteristic.addEventListener('characteristicvaluechanged', onValueChanged);
-
-      try {
-        await characteristic.startNotifications();
-      } catch (notifyErr) {
-        console.warn('[CrisisConnection] BLE startNotifications warning:', notifyErr);
-      }
-
-      // Perform initial readValue() to pull the peer's latest camp state immediately on pair.
-      try {
-        const initialValue = await characteristic.readValue();
-        this.handleIncomingValue(device.id, initialValue);
-      } catch {
-        // Peer characteristic may be empty before its first broadcast.
-      }
-
+      const peer = await this.attachWebBluetoothDevice(device, { silent: false });
       this.connecting = false;
+      if (!peer) {
+        const error = 'Selected BLE device does not expose the Crisis Connection mesh service.';
+        this.lastError = error;
+        this.emitState();
+        return { ok: false, error };
+      }
       this.lastError = null;
-      this.lastEvent = `Paired BLE peer ${peerInfo.name}`;
+      this.lastEvent = `Paired BLE peer ${peer.name}`;
       this.emitState();
-      return { ok: true, peer: { ...peerInfo } };
+      return { ok: true, peer: { ...peer } };
     } catch (err) {
       this.connecting = false;
       const errName = err instanceof Error ? err.name : '';
@@ -758,45 +996,216 @@ export class BleMeshBridge {
     }
   }
 
+  private async attachWebBluetoothDevice(
+    device: WebBluetoothDevice,
+    opts: { silent: boolean }
+  ): Promise<BleConnectedPeer | null> {
+    if (this.closed || !device.gatt) return null;
+
+    if (this.peers.has(device.id)) {
+      this.cleanupPeer(device.id, false);
+    }
+
+    try {
+      const server = device.gatt.connected ? device.gatt : await device.gatt.connect();
+      const service = await server.getPrimaryService(BLE_MESH_SERVICE_UUID);
+      const characteristic = await service.getCharacteristic(BLE_MESH_CHAR_UUID);
+
+      const peerInfo: BleConnectedPeer = {
+        id: device.id,
+        name: device.name?.trim() || `BLE-${device.id.slice(0, 6).toUpperCase()}`,
+        callsign: device.name?.trim() || `BLE-${device.id.slice(0, 6).toUpperCase()}`,
+        connectedAt: new Date().toISOString(),
+        packetsReceived: 0,
+        packetsSent: 0,
+        transport: 'web_bluetooth',
+      };
+
+      const onValueChanged: EventListener = (event) => {
+        const target = event.target as unknown as WebBluetoothGattCharacteristic | null;
+        this.handleIncomingValue(device.id, target?.value ?? null);
+      };
+
+      const onDisconnected: EventListener = () => {
+        const existing = this.peers.get(device.id);
+        this.cleanupPeer(device.id, false);
+        if (existing) {
+          if (!this.closed && !this.manuallyDisconnectedIds.has(device.id)) {
+            this.lastEvent = `BLE peer ${existing.info.callsign} dropped — auto-reconnecting...`;
+            this.scheduleWebDeviceReconnect(device, existing.info.callsign);
+          } else {
+            this.lastEvent = `BLE peer disconnected (${existing.info.callsign})`;
+          }
+          this.emitState();
+        }
+      };
+
+      const internal: InternalBlePeer = {
+        info: peerInfo,
+        device,
+        characteristic,
+        onValueChanged,
+        onDisconnected,
+        writeQueue: Promise.resolve(),
+      };
+
+      this.peers.set(device.id, internal);
+      this.cancelWebReconnect(device.id);
+      device.addEventListener('gattserverdisconnected', onDisconnected);
+      characteristic.addEventListener('characteristicvaluechanged', onValueChanged);
+
+      try {
+        await characteristic.startNotifications();
+      } catch (notifyErr) {
+        if (!opts.silent) {
+          console.warn('[CrisisConnection] BLE startNotifications warning:', notifyErr);
+        }
+      }
+
+      // Pull peer's latest packet immediately on pair/reconnect.
+      try {
+        const initialValue = await characteristic.readValue();
+        this.handleIncomingValue(device.id, initialValue);
+      } catch {
+        // Peer characteristic may be empty before its first broadcast.
+      }
+
+      this.emitState();
+      this.onPeerReady?.({ ...peerInfo });
+      return peerInfo;
+    } catch (err) {
+      if (!opts.silent) {
+        throw err;
+      }
+      return null;
+    }
+  }
+
+  private scheduleWebDeviceReconnect(device: WebBluetoothDevice, callsign: string): void {
+    if (this.closed || typeof window === 'undefined') return;
+    if (this.manuallyDisconnectedIds.has(device.id) || this.peers.has(device.id)) return;
+
+    const existing = this.reconnectingDevices.get(device.id);
+    const nextAttempt = (existing?.attempt ?? 0) + 1;
+    if (existing?.timer !== null && existing?.timer !== undefined) {
+      window.clearTimeout(existing.timer);
+    }
+    if (existing?.abortController) {
+      existing.abortController.abort();
+    }
+
+    if (nextAttempt > 6) {
+      this.reconnectingDevices.delete(device.id);
+      this.lastEvent = `BLE peer ${callsign} out of range (tap Pair BLE to reconnect)`;
+      this.emitState();
+      return;
+    }
+
+    const delayMs = Math.min(8_000, 2_000 * nextAttempt);
+    const abortController =
+      typeof AbortController !== 'undefined' ? new AbortController() : null;
+
+    if (typeof device.watchAdvertisements === 'function' && abortController) {
+      const onAdv = () => {
+        device.removeEventListener('advertisementreceived', onAdv);
+        void this.tryReconnectWebDevice(device, callsign);
+      };
+      device.addEventListener('advertisementreceived', onAdv);
+      void device.watchAdvertisements({ signal: abortController.signal }).catch(() => {
+        device.removeEventListener('advertisementreceived', onAdv);
+      });
+    }
+
+    const timer = window.setTimeout(() => {
+      void this.tryReconnectWebDevice(device, callsign);
+    }, delayMs);
+
+    this.reconnectingDevices.set(device.id, {
+      device,
+      callsign,
+      attempt: nextAttempt,
+      timer,
+      abortController,
+    });
+    this.emitState();
+  }
+
+  private async tryReconnectWebDevice(device: WebBluetoothDevice, callsign: string): Promise<void> {
+    if (this.closed || this.manuallyDisconnectedIds.has(device.id) || this.peers.has(device.id)) {
+      this.cancelWebReconnect(device.id);
+      return;
+    }
+    const peer = await this.attachWebBluetoothDevice(device, { silent: true });
+    if (peer) {
+      this.lastEvent = `Auto-reconnected BLE peer ${peer.callsign}`;
+      this.emitState();
+    } else {
+      this.scheduleWebDeviceReconnect(device, callsign);
+    }
+  }
+
+  private cancelWebReconnect(deviceId: string): void {
+    const entry = this.reconnectingDevices.get(deviceId);
+    if (!entry) return;
+    if (entry.timer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(entry.timer);
+    }
+    entry.abortController?.abort();
+    this.reconnectingDevices.delete(deviceId);
+  }
+
   private handleIncomingValue(peerId: string, value: DataView | null): void {
-    const textPacket = decodeBleMeshTextPacket(value);
+    if (!value) return;
+    const peer = this.peers.get(peerId);
+    if (!peer) return;
+    this.handleIncomingRaw(peerId, value, peer.info);
+  }
+
+  private handleIncomingRaw(
+    peerId: string,
+    input: DataView | string,
+    fallbackPeer: BleConnectedPeer
+  ): void {
+    const textPacket = decodeBleMeshTextPacket(input);
     if (textPacket) {
       if (textPacket.s === this.callsign) return;
       if (!this.deduplicator.markSeen(textPacket.m)) return;
 
-      const peer = this.peers.get(peerId);
-      if (!peer) return;
+      const webPeer = this.peers.get(peerId);
+      const nativePeer = this.nativePeers.get(peerId);
+      const targetInfo = webPeer?.info ?? nativePeer ?? fallbackPeer;
 
       if (
         textPacket.bc === 0 &&
-        (textPacket.h === BLE_MESH_DEFAULT_HOPS || peer.info.callsign.startsWith('BLE-'))
+        (textPacket.h === BLE_MESH_DEFAULT_HOPS || targetInfo.callsign.startsWith('BLE-'))
       ) {
-        peer.info.callsign = textPacket.s;
+        targetInfo.callsign = textPacket.s;
       }
-      peer.info.lastPacketAt = new Date().toISOString();
-      peer.info.packetsReceived += 1;
+      targetInfo.lastPacketAt = new Date().toISOString();
+      targetInfo.packetsReceived += 1;
       this.lastEvent = `${textPacket.bc === 1 ? 'RX Base Camp' : 'RX msg'} from ${textPacket.s}: ${textPacket.txt.slice(0, 32)}`;
       this.emitState();
 
-      this.onTextPacket?.(textPacket, { ...peer.info });
+      this.onTextPacket?.(textPacket, { ...targetInfo });
       return;
     }
 
-    const packet = decodeBleMeshPacket(value);
+    const packet = decodeBleMeshPacket(input);
     if (!packet) return;
     if (packet.s === this.callsign) return;
     if (!this.deduplicator.markSeen(packet.m)) return;
 
-    const peer = this.peers.get(peerId);
-    if (!peer) return;
+    const webPeer = this.peers.get(peerId);
+    const nativePeer = this.nativePeers.get(peerId);
+    const targetInfo = webPeer?.info ?? nativePeer ?? fallbackPeer;
 
-    peer.info.callsign = packet.s;
-    peer.info.lastPacketAt = new Date().toISOString();
-    peer.info.packetsReceived += 1;
+    targetInfo.callsign = packet.s;
+    targetInfo.lastPacketAt = new Date().toISOString();
+    targetInfo.packetsReceived += 1;
     this.lastEvent = `RX ${packet.id} (${packet.st}, ${packet.b} beds) from ${packet.s}`;
     this.emitState();
 
-    this.onPacket(packet, { ...peer.info });
+    this.onPacket(packet, { ...targetInfo });
   }
 
   async broadcastTextMessage(
@@ -824,13 +1233,13 @@ export class BleMeshBridge {
   }
 
   async relayTextPacket(packet: BleMeshTextPacket, excludePeerId?: string): Promise<number> {
-    if (this.peers.size === 0) return 0;
+    if (this.peers.size === 0 && !this.nativeBridgeConnected) return 0;
     return this.broadcastTextPacket(packet, excludePeerId);
   }
 
   async broadcastTextPacket(packet: BleMeshTextPacket, excludePeerId?: string): Promise<number> {
     this.deduplicator.markSeen(packet.m);
-    if (this.peers.size === 0) return 0;
+    if (this.peers.size === 0 && !this.nativeBridgeConnected) return 0;
 
     let bytes: Uint8Array;
     try {
@@ -841,31 +1250,40 @@ export class BleMeshBridge {
       return 0;
     }
 
-    const targets = Array.from(this.peers.values()).filter((p) => p.info.id !== excludePeerId);
-    if (targets.length === 0) return 0;
-
     let sentCount = 0;
-    await Promise.all(
-      targets.map(
-        (peer) =>
-          new Promise<void>((resolve) => {
-            peer.writeQueue = peer.writeQueue
-              .then(async () => {
-                if (!peer.device.gatt?.connected) return;
-                await this.writeCharacteristic(peer.characteristic, bytes);
-                peer.info.packetsSent += 1;
-                sentCount += 1;
-              })
-              .catch((err) => {
-                console.warn(
-                  `[CrisisConnection] BLE text write failed for ${peer.info.callsign}:`,
-                  err
-                );
-              })
-              .finally(resolve);
-          })
-      )
-    );
+
+    // 1. Transmit over native macOS CoreBluetooth bridge (when connected on localhost)
+    if (this.nativeBridgeConnected && !excludePeerId?.startsWith('native:')) {
+      if (this.sendOverNativeBridge(bytes)) {
+        sentCount += Math.max(1, this.nativePeers.size);
+      }
+    }
+
+    // 2. Transmit over direct Chrome Web Bluetooth peers
+    const targets = Array.from(this.peers.values()).filter((p) => p.info.id !== excludePeerId);
+    if (targets.length > 0) {
+      await Promise.all(
+        targets.map(
+          (peer) =>
+            new Promise<void>((resolve) => {
+              peer.writeQueue = peer.writeQueue
+                .then(async () => {
+                  if (!peer.device.gatt?.connected) return;
+                  await this.writeCharacteristic(peer.characteristic, bytes);
+                  peer.info.packetsSent += 1;
+                  sentCount += 1;
+                })
+                .catch((err) => {
+                  console.warn(
+                    `[CrisisConnection] BLE text write failed for ${peer.info.callsign}:`,
+                    err
+                  );
+                })
+                .finally(resolve);
+            })
+        )
+      );
+    }
 
     if (sentCount > 0) {
       this.lastEvent = `TX ${packet.bc === 1 ? 'Base Camp' : 'msg'} to ${sentCount} BLE peer(s)`;
@@ -879,7 +1297,7 @@ export class BleMeshBridge {
    * excluding the peer that delivered it. Caller must only invoke after `applyBleCampUpdate` accepts.
    */
   async relayPacket(packet: BleMeshPacket, excludePeerId?: string): Promise<number> {
-    if (this.peers.size === 0) return 0;
+    if (this.peers.size === 0 && !this.nativeBridgeConnected) return 0;
     return this.broadcastPacket(packet, excludePeerId);
   }
 
@@ -903,7 +1321,7 @@ export class BleMeshBridge {
 
   async broadcastPacket(packet: BleMeshPacket, excludePeerId?: string): Promise<number> {
     this.deduplicator.markSeen(packet.m);
-    if (this.peers.size === 0) return 0;
+    if (this.peers.size === 0 && !this.nativeBridgeConnected) return 0;
 
     let bytes: Uint8Array;
     try {
@@ -914,31 +1332,40 @@ export class BleMeshBridge {
       return 0;
     }
 
-    const targets = Array.from(this.peers.values()).filter((p) => p.info.id !== excludePeerId);
-    if (targets.length === 0) return 0;
-
     let sentCount = 0;
-    await Promise.all(
-      targets.map(
-        (peer) =>
-          new Promise<void>((resolve) => {
-            peer.writeQueue = peer.writeQueue
-              .then(async () => {
-                if (!peer.device.gatt?.connected) return;
-                await this.writeCharacteristic(peer.characteristic, bytes);
-                peer.info.packetsSent += 1;
-                sentCount += 1;
-              })
-              .catch((err) => {
-                console.warn(
-                  `[CrisisConnection] BLE write failed for ${peer.info.callsign}:`,
-                  err
-                );
-              })
-              .finally(resolve);
-          })
-      )
-    );
+
+    // 1. Transmit over native macOS CoreBluetooth bridge (always caches on GATT server too)
+    if (this.nativeBridgeConnected && !excludePeerId?.startsWith('native:')) {
+      if (this.sendOverNativeBridge(bytes)) {
+        sentCount += this.nativePeers.size;
+      }
+    }
+
+    // 2. Transmit over direct Chrome Web Bluetooth peers
+    const targets = Array.from(this.peers.values()).filter((p) => p.info.id !== excludePeerId);
+    if (targets.length > 0) {
+      await Promise.all(
+        targets.map(
+          (peer) =>
+            new Promise<void>((resolve) => {
+              peer.writeQueue = peer.writeQueue
+                .then(async () => {
+                  if (!peer.device.gatt?.connected) return;
+                  await this.writeCharacteristic(peer.characteristic, bytes);
+                  peer.info.packetsSent += 1;
+                  sentCount += 1;
+                })
+                .catch((err) => {
+                  console.warn(
+                    `[CrisisConnection] BLE write failed for ${peer.info.callsign}:`,
+                    err
+                  );
+                })
+                .finally(resolve);
+            })
+        )
+      );
+    }
 
     if (sentCount > 0) {
       this.lastEvent = `TX ${packet.id} (${packet.st}, ${packet.b} beds) to ${sentCount} BLE peer(s)`;
@@ -984,6 +1411,13 @@ export class BleMeshBridge {
   }
 
   disconnectPeer(peerId: string): void {
+    if (peerId.startsWith('native:')) {
+      this.lastEvent = 'Auto-discovered CoreBluetooth peers are managed by macOS Bluetooth';
+      this.emitState();
+      return;
+    }
+    this.manuallyDisconnectedIds.add(peerId);
+    this.cancelWebReconnect(peerId);
     const existing = this.peers.get(peerId);
     if (!existing) return;
     this.cleanupPeer(peerId, true);
@@ -1007,6 +1441,23 @@ export class BleMeshBridge {
   }
 
   close(): void {
+    this.closed = true;
+    if (this.nativeReconnectTimer !== null && typeof window !== 'undefined') {
+      window.clearTimeout(this.nativeReconnectTimer);
+      this.nativeReconnectTimer = null;
+    }
+    if (this.nativeWs) {
+      try {
+        this.nativeWs.close();
+      } catch {
+        // ignore close errors
+      }
+      this.nativeWs = null;
+    }
+    this.nativePeers.clear();
+    for (const id of Array.from(this.reconnectingDevices.keys())) {
+      this.cancelWebReconnect(id);
+    }
     for (const peerId of Array.from(this.peers.keys())) {
       this.cleanupPeer(peerId, true);
     }

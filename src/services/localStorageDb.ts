@@ -118,7 +118,8 @@ export function clearLocalDatabase(): void {
  */
 export function mergeCloudCampsIntoLocal(
   baseCamps: AidCamp[],
-  cloudDocs: Array<Partial<AidCamp> & { id: string }>
+  cloudDocs: Array<Partial<AidCamp> & { id: string }>,
+  opts?: { dirtyLocalCampIds?: ReadonlySet<string> }
 ): AidCamp[] {
   if (cloudDocs.length === 0) return baseCamps;
   const cloudById = new Map(cloudDocs.map((d) => [d.id, d]));
@@ -126,6 +127,15 @@ export function mergeCloudCampsIntoLocal(
   return baseCamps.map((local) => {
     const remote = cloudById.get(local.id);
     if (!remote) return local;
+
+    // Preserve strictly newer local/BLE offline edits when reconnecting online before pushing them up
+    if (
+      opts?.dirtyLocalCampIds?.has(local.id) &&
+      typeof remote.version === 'number' &&
+      local.version > remote.version
+    ) {
+      return local;
+    }
 
     const remoteSafety =
       typeof remote.safetyLevel === 'number' ? remote.safetyLevel : local.safetyLevel;

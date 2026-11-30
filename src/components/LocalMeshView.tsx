@@ -21,7 +21,12 @@ import {
   MeshSyncEvent,
   OperatingMode,
 } from '../types/crisis';
-import { BLE_MESH_MAX_TEXT_CHARS, BleConnectedPeer } from '../services/bleMeshClient';
+import {
+  BLE_MESH_MAX_TEXT_CHARS,
+  BleBridgeSnapshot,
+  BleConnectOptions,
+  BleConnectedPeer,
+} from '../services/bleMeshClient';
 import { AdaptiveCycleResult } from '../services/meshSync';
 import { UncertaintyMeter } from './UncertaintyMeter';
 
@@ -46,11 +51,12 @@ interface LocalMeshViewProps {
     severity: 'INFO' | 'WARNING' | 'CRITICAL';
   }) => Promise<void>;
   onOpenBaseCampBroadcast: () => void;
+  bleState: BleBridgeSnapshot;
   bleSupported: boolean;
   bleConnecting: boolean;
   blePeers: BleConnectedPeer[];
   bleLastError: string | null;
-  onConnectBlePeer: () => void;
+  onConnectBlePeer: (opts?: BleConnectOptions) => void;
   onDisconnectBlePeer: (peerId: string) => void;
   demoMinimizeBroadcasts?: boolean;
 }
@@ -82,6 +88,7 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
   onClearMeshMessages,
   onSendBaseCampBroadcast,
   onOpenBaseCampBroadcast,
+  bleState,
   bleSupported,
   bleConnecting,
   blePeers,
@@ -180,10 +187,10 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
               <span>Open 2nd handset tab</span>
             </button>
             <button
-              onClick={onConnectBlePeer}
+              onClick={() => onConnectBlePeer()}
               disabled={bleConnecting || !bleSupported}
               className={`flex h-10 w-full items-center justify-center gap-1.5 rounded-lg border px-3.5 text-xs font-medium transition-colors disabled:opacity-50 sm:h-9 sm:w-auto ${
-                blePeers.length > 0
+                blePeers.length > 0 || (bleState.nativeBridgeConnected && bleState.nativeRadioState === 'poweredOn')
                   ? 'border-safe/40 bg-safe-dim/55 text-ink-primary hover:bg-safe-dim/75'
                   : 'border-control bg-raised text-ink-secondary hover:bg-raised-hover hover:text-ink-primary'
               }`}
@@ -195,17 +202,49 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
             >
               <BluetoothIcon
                 size={14}
-                className={blePeers.length > 0 ? 'text-safe' : 'text-ink-muted'}
+                className={
+                  blePeers.length > 0 || (bleState.nativeBridgeConnected && bleState.nativeRadioState === 'poweredOn')
+                    ? 'text-safe'
+                    : 'text-ink-muted'
+                }
               />
               <span>
                 {bleConnecting
                   ? 'Pairing BLE...'
                   : blePeers.length > 0
-                    ? `Pair BLE (${blePeers.length} paired)`
+                    ? `Pair BLE (${blePeers.length} connected)`
                     : 'Pair BLE'}
               </span>
             </button>
+            {bleSupported && (
+              <button
+                onClick={() => onConnectBlePeer({ acceptAllFallback: true })}
+                disabled={bleConnecting}
+                className="btn-secondary flex h-10 w-full items-center justify-center gap-1.5 rounded-lg px-3 text-xs font-medium disabled:opacity-50 sm:h-9 sm:w-auto"
+                title="Show all nearby BLE devices if a phone is hidden by the OS 128-bit UUID filter"
+              >
+                <span>Scan all BLE</span>
+              </button>
+            )}
           </div>
+          {bleState.nativeBridgeConnected && (
+            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-safe/30 bg-safe-dim/30 px-3 py-2 text-[11px]">
+              <span className="inline-flex items-center gap-1.5 font-mono text-safe">
+                <span className="h-1.5 w-1.5 rounded-full bg-safe" />
+                {bleState.nativeRadioState === 'poweredOn'
+                  ? `Localhost macOS CoreBluetooth Auto-Mesh active${bleState.isAdvertising ? ' · Advertising' : ''}${bleState.isScanning ? ' · Scanning' : ''}`
+                  : `Localhost BLE bridge connected (radio: ${bleState.nativeRadioState})`}
+              </span>
+              {bleState.lastEvent && (
+                <span className="truncate font-mono text-ink-secondary">{bleState.lastEvent}</span>
+              )}
+            </div>
+          )}
+          {!bleState.nativeBridgeConnected && bleState.reconnectingCount > 0 && (
+            <p className="mt-2 font-mono text-[11px] text-caution">
+              Auto-reconnecting to {bleState.reconnectingCount} paired BLE handset(s)...
+            </p>
+          )}
           {bleLastError && (
             <p className="mt-2 text-[11px] text-caution">{bleLastError}</p>
           )}
@@ -221,16 +260,21 @@ export const LocalMeshView: React.FC<LocalMeshViewProps> = ({
                   className="inline-flex items-center gap-1.5 rounded-md border border-hairline bg-recessed px-2 py-0.5 font-mono text-[11px] text-ink-secondary"
                 >
                   <span>{bp.callsign}</span>
+                  <span className="text-[10px] text-accent">
+                    {bp.transport === 'native_ble' ? 'CoreBLE' : 'WebBLE'}
+                  </span>
                   <span className="text-ink-muted">
                     rx {bp.packetsReceived} / tx {bp.packetsSent}
                   </span>
-                  <button
-                    onClick={() => onDisconnectBlePeer(bp.id)}
-                    className="text-ink-muted hover:text-ink-primary"
-                    title={`Disconnect ${bp.callsign}`}
-                  >
-                    x
-                  </button>
+                  {bp.transport !== 'native_ble' && (
+                    <button
+                      onClick={() => onDisconnectBlePeer(bp.id)}
+                      className="text-ink-muted hover:text-ink-primary"
+                      title={`Disconnect ${bp.callsign}`}
+                    >
+                      x
+                    </button>
+                  )}
                 </span>
               ))}
             </div>

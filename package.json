@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:ble-bridge": "node scripts/start-local-ble-bridge.mjs",
     "dev:mesh-relay": "node scripts/dev-mesh-relay.mjs",
     "build": "tsc -b && vite build",
     "build:extension": "npm run build && node scripts/build-chrome-extension.mjs",

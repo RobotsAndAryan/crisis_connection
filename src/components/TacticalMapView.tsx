@@ -32,6 +32,7 @@ interface TacticalMapViewProps {
   dangerWeight: number;
   onChangeDangerWeight: (w: number) => void;
   operatingMode: OperatingMode;
+  onAdjustCampBeds: (campId: string, delta: number) => void;
   onMarkCampDestroyed: (campId: string) => void;
   onAddHazardZone: (coords: Coordinates) => void;
   onAskMapLocally: (query: string) => Promise<{
@@ -87,6 +88,7 @@ export const TacticalMapView: React.FC<TacticalMapViewProps> = ({
   dangerWeight,
   onChangeDangerWeight,
   operatingMode,
+  onAdjustCampBeds,
   onMarkCampDestroyed,
   onAddHazardZone,
   onAskMapLocally,
@@ -1120,13 +1122,39 @@ export const TacticalMapView: React.FC<TacticalMapViewProps> = ({
               </span>
             </div>
 
-            {/* 1px-Divided Camp KPI Strip */}
+            {/* 1px-Divided Camp KPI Strip with Mobile-Parity Quick Bed Controls */}
             <div className="mt-3 grid grid-cols-3 divide-x divide-hairline rounded-lg border border-hairline bg-recessed">
               <div className="px-3 py-2.5">
                 <div className="text-[11px] text-ink-muted">Open beds</div>
-                <div className="tabular mt-1 font-mono text-base font-medium text-ink-primary">
-                  {selectedCamp.availableBeds}
-                  <span className="text-xs text-ink-muted">/{selectedCamp.totalBeds}</span>
+                <div className="tabular mt-1 flex items-center justify-between gap-1 font-mono text-base font-medium text-ink-primary">
+                  <span>
+                    {selectedCamp.availableBeds}
+                    <span className="text-xs text-ink-muted">/{selectedCamp.totalBeds}</span>
+                  </span>
+                  {selectedCamp.status !== 'DESTROYED' && (
+                    <span className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => onAdjustCampBeds(selectedCamp.id, -1)}
+                        disabled={selectedCamp.availableBeds <= 0}
+                        aria-label={`Decrease open beds at ${selectedCamp.code}`}
+                        title="Subtract 1 open bed (syncs via BLE mesh & Firestore)"
+                        className="flex h-5 w-5 items-center justify-center rounded border border-control bg-surface font-mono text-[11px] text-ink-secondary transition-colors hover:bg-raised-hover hover:text-ink-primary disabled:opacity-40"
+                      >
+                        -
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onAdjustCampBeds(selectedCamp.id, 1)}
+                        disabled={selectedCamp.availableBeds >= selectedCamp.totalBeds}
+                        aria-label={`Increase open beds at ${selectedCamp.code}`}
+                        title="Add 1 open bed (syncs via BLE mesh & Firestore)"
+                        className="flex h-5 w-5 items-center justify-center rounded border border-control bg-surface font-mono text-[11px] text-ink-secondary transition-colors hover:bg-raised-hover hover:text-ink-primary disabled:opacity-40"
+                      >
+                        +
+                      </button>
+                    </span>
+                  )}
                 </div>
               </div>
               <div className="px-3 py-2.5">

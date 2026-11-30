@@ -83,6 +83,7 @@ import {
   bleBroadcastMsgId,
   bleCodeToSeverity,
   BleBridgeSnapshot,
+  BleConnectOptions,
   BleMeshBridge,
   BleMeshPacket,
   BleMeshTextPacket,
@@ -91,6 +92,12 @@ import {
   generateBleMsgId,
   isWebBluetoothSupported,
 } from './services/bleMeshClient';
+import {
+  OfflineModeState,
+  WebNetworkMonitor,
+  WebNetworkOfflinePolicy,
+  WebNetworkSnapshot,
+} from './services/networkMonitor';
 import {
   generateCctvImageDataUrl,
   SAMPLE_CCTV_PRESETS,
@@ -351,11 +358,31 @@ export function App() {
   const cached = useMemo(() => loadLocalDatabase(), []);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>(getInitialTab);
-  const [operatingMode, setOperatingMode] = useState<OperatingMode>(
-    typeof navigator !== 'undefined' && !navigator.onLine
-      ? 'FIELD_OFFLINE'
-      : 'BASE_CAMP_ONLINE'
-  );
+  const initialNavOnline = typeof navigator === 'undefined' ? true : navigator.onLine;
+  const [offlineState, setOfflineState] = useState<OfflineModeState>(() => ({
+    offlineMode: !initialNavOnline,
+    manualOffline: false,
+    autoOfflineReason: initialNavOnline ? null : 'Wi-Fi / network is disconnected',
+  }));
+  const [networkSnapshot, setNetworkSnapshot] = useState<WebNetworkSnapshot>(() => ({
+    navigatorOnline: initialNavOnline,
+    hasUsableSignal: initialNavOnline,
+    signalQuality: initialNavOnline ? 'GOOD' : 'NONE',
+    signalDetail: initialNavOnline ? null : 'Wi-Fi / network is disconnected',
+    latencyMs: null,
+    checkedAt: Date.now(),
+  }));
+  const [unstableSignalWarning, setUnstableSignalWarning] = useState<string | null>(null);
+  const operatingMode: OperatingMode = offlineState.offlineMode
+    ? 'FIELD_OFFLINE'
+    : 'BASE_CAMP_ONLINE';
+  const setOperatingMode = useCallback((mode: OperatingMode) => {
+    setOfflineState((prev) =>
+      mode === 'FIELD_OFFLINE'
+        ? WebNetworkOfflinePolicy.onSwitchToOffline(prev)
+        : WebNetworkOfflinePolicy.onConfirmOnline(prev)
+    );
+  }, []);
 
   const [camps, setCamps] = useState<AidCamp[]>(cached.camps ?? INITIAL_AID_CAMPS);
   const [hazards, setHazards] = useState<HazardZone[]>(cached.hazards ?? INITIAL_HAZARD_ZONES);
@@ -436,7 +463,17 @@ export function App() {
     peers: [],
     lastError: null,
     lastEvent: null,
+    nativeBridgeConnected: false,
+    nativeRadioState: 'disconnected',
+    isScanning: false,
+    isAdvertising: false,
+    reconnectingCount: 0,
   }));
+
+  const networkMonitorRef = useRef<WebNetworkMonitor | null>(null);
+  const offlineStateRef = useRef(offlineState);
+  const networkSnapshotRef = useRef(networkSnapshot);
+  const dirtyOfflineCampIdsRef = useRef<Set<string>>(new Set());
 
   const campsRef = useRef(camps);
   const alertsRef = useRef(alerts);
@@ -454,6 +491,8 @@ export function App() {
   const cloudReportIdsRef = useRef<Set<string>>(new Set());
   const locallyResolvedReportIdsRef = useRef<Set<string>>(new Set());
 
+  offlineStateRef.current = offlineState;
+  networkSnapshotRef.current = networkSnapshot;
   campsRef.current = camps;
   alertsRef.current = alerts;
   reportsRef.current = reports;
@@ -558,16 +597,45 @@ export function App() {
 
   // Real-time Firestore listeners (active strictly in BASE_CAMP_ONLINE; detached in FIELD_OFFLINE).
   // Every collection merges updates, additions, AND deletions so all devices always show the latest state.
-  // Genuine subsequent remote camp changes also bridge out to any paired BLE phone peers without echo loops.
+  // Reconnecting Online also flushes any newer offline/BLE camp edits and queued field reports up to Firestore.
   useEffect(() => {
     if (!firebaseState.configured || operatingMode !== 'BASE_CAMP_ONLINE') return;
     firestoreHydratedRef.current = false;
+
+    // Push any local/BLE camp changes and offline field reports recorded while Offline
+    if (dirtyOfflineCampIdsRef.current.size > 0) {
+      const dirtyIds = new Set(dirtyOfflineCampIdsRef.current);
+      const campsToPush = campsRef.current.filter((c) => dirtyIds.has(c.id));
+      void Promise.all(campsToPush.map((c) => pushCampToFirestore(c))).then(() => {
+        for (const id of dirtyIds) {
+          dirtyOfflineCampIdsRef.current.delete(id);
+        }
+      });
+    }
+    const unsyncedLocalReports = reportsRef.current.filter((r) => !r.syncedToCloud && !r.resolved);
+    if (unsyncedLocalReports.length > 0) {
+      void Promise.all(unsyncedLocalReports.map((r) => saveFieldReportToFirestore(r))).then(
+        (results) => {
+          const syncedIds = new Set(
+            unsyncedLocalReports.filter((_, i) => results[i]).map((r) => r.id)
+          );
+          if (syncedIds.size > 0) {
+            setReports((prev) =>
+              prev.map((r) => (syncedIds.has(r.id) ? { ...r, syncedToCloud: true } : r))
+            );
+          }
+        }
+      );
+    }
+
     const seenAlertIds = new Set<string>();
     const seenReportIds = new Set<string>();
     const seenHazardIds = new Set<string>();
     const unsubCamps = subscribeToFirestoreCamps((docs) => {
       const prevCamps = campsRef.current;
-      const nextCamps = mergeCloudCampsIntoLocal(prevCamps, docs);
+      const nextCamps = mergeCloudCampsIntoLocal(prevCamps, docs, {
+        dirtyLocalCampIds: dirtyOfflineCampIdsRef.current,
+      });
       setCamps(nextCamps);
 
       const hydrated = firestoreHydratedRef.current;
@@ -664,6 +732,15 @@ export function App() {
   useEffect(() => {
     const bridge = new BleMeshBridge({
       callsign: bleCallsign,
+      onPeerReady: (peer) => {
+        // Immediately push current camp states to newly attached BLE peers so offline devices converge fast.
+        for (const camp of campsRef.current) {
+          void bleBridgeRef.current?.broadcastCamp(camp);
+        }
+        if (peer.transport === 'native_ble') {
+          showToast(`Auto-connected BLE peer ${peer.callsign} via device Bluetooth`);
+        }
+      },
       onStateChange: (snap) => {
         setBleState(snap);
         setPeers((prev) => {
@@ -671,7 +748,7 @@ export function App() {
           const liveBlePeers: MeshPeer[] = snap.peers.map((bp, idx) => ({
             id: `ble-${bp.id}`,
             callsign: bp.callsign,
-            role: 'BLE phone peer',
+            role: bp.transport === 'native_ble' ? 'CoreBluetooth peer' : 'BLE phone peer',
             coords: { x: 420 + (idx % 3) * 75, y: 190 + Math.floor(idx / 3) * 85 },
             lastSyncTime: bp.lastPacketAt ?? bp.connectedAt,
             dbVersion: Math.max(...campsRef.current.map((c) => c.version), 14),
@@ -782,9 +859,11 @@ export function App() {
           viaBle: true,
         });
 
-        // Bridge accepted BLE updates to Firestore when online so offline Android/iOS peers reach base camp.
+        // Bridge accepted BLE updates to Firestore when online, or queue for upload when offline.
         if (operatingModeRef.current === 'BASE_CAMP_ONLINE') {
           void pushCampToFirestore(updated);
+        } else {
+          dirtyOfflineCampIdsRef.current.add(updated.id);
         }
 
         setSyncEvents((prev) => [
@@ -822,15 +901,18 @@ export function App() {
     };
   }, [bleCallsign, showToast]);
 
-  const handleConnectBlePeer = useCallback(async () => {
-    const res = await bleBridgeRef.current?.connectPeer();
-    if (!res || res.cancelled) return;
-    if (res.ok && res.peer) {
-      showToast(`Paired BLE phone peer ${res.peer.name} (online and offline sync active)`);
-    } else if (res.error) {
-      showToast(res.error);
-    }
-  }, [showToast]);
+  const handleConnectBlePeer = useCallback(
+    async (opts?: BleConnectOptions) => {
+      const res = await bleBridgeRef.current?.connectPeer(opts);
+      if (!res || res.cancelled) return;
+      if (res.ok && res.peer) {
+        showToast(`Paired BLE phone peer ${res.peer.name} (online and offline sync active)`);
+      } else if (res.error) {
+        showToast(res.error);
+      }
+    },
+    [showToast]
+  );
 
   const handleDisconnectBlePeer = useCallback(
     (peerId: string) => {
@@ -980,20 +1062,86 @@ export function App() {
   }, [bootstrapFirebase, refreshNano]);
 
   useEffect(() => {
-    const goOffline = () => {
-      setOperatingMode('FIELD_OFFLINE');
-      showToast('Network lost. Switched to Field offline mode (Nano 4 and local mesh)');
-    };
-    const goOnline = () => {
-      setOperatingMode('BASE_CAMP_ONLINE');
-      showToast('Network restored. Base camp cloud sync available');
-    };
-    window.addEventListener('offline', goOffline);
-    window.addEventListener('online', goOnline);
+    const monitor = new WebNetworkMonitor((snap) => {
+      setNetworkSnapshot(snap);
+      const prev = offlineStateRef.current;
+      const next = WebNetworkOfflinePolicy.onNetworkChanged(prev, snap);
+      if (
+        next.offlineMode !== prev.offlineMode ||
+        next.autoOfflineReason !== prev.autoOfflineReason
+      ) {
+        setOfflineState(next);
+        if (next.offlineMode && !prev.offlineMode) {
+          showToast(
+            `${next.autoOfflineReason ?? 'Network lost'}. Switched to Offline mode (on-device AI & BLE mesh active)`
+          );
+        } else if (!next.offlineMode && prev.offlineMode) {
+          showToast('Internet signal restored. Switched back to Online & syncing with Firestore');
+        }
+      }
+    });
+    networkMonitorRef.current = monitor;
+    monitor.start();
     return () => {
-      window.removeEventListener('offline', goOffline);
-      window.removeEventListener('online', goOnline);
+      monitor.stop();
+      if (networkMonitorRef.current === monitor) {
+        networkMonitorRef.current = null;
+      }
     };
+  }, [showToast]);
+
+  const handleRequestOperatingMode = useCallback(
+    (targetMode: OperatingMode) => {
+      if (targetMode === 'FIELD_OFFLINE') {
+        setUnstableSignalWarning(null);
+        setOfflineState((prev) => WebNetworkOfflinePolicy.onSwitchToOffline(prev));
+        showToast(
+          bleState.peers.length > 0 || bleState.nativeBridgeConnected
+            ? 'Switched to Offline mode: on-device AI & device BLE mesh active'
+            : 'Switched to Offline mode: on-device AI active — pair a BLE phone for peer sync'
+        );
+        return;
+      }
+
+      const decision = WebNetworkOfflinePolicy.evaluateSwitchToOnline(
+        offlineStateRef.current,
+        networkSnapshotRef.current
+      );
+      if (decision.kind === 'blocked') {
+        showToast(decision.reason);
+        void networkMonitorRef.current?.checkSignalNow();
+        return;
+      }
+      if (decision.kind === 'warn_unstable') {
+        setUnstableSignalWarning(decision.detail);
+        return;
+      }
+      setUnstableSignalWarning(null);
+      setOfflineState(decision.nextState);
+      showToast('Switched to Base camp online: Cloud Gemini and Firestore sync enabled');
+    },
+    [bleState.nativeBridgeConnected, bleState.peers.length, showToast]
+  );
+
+  const handleConfirmUnstableOnline = useCallback(() => {
+    setUnstableSignalWarning(null);
+    setOfflineState((prev) => WebNetworkOfflinePolicy.onConfirmOnline(prev));
+    showToast('Switched to Online on unstable signal: monitoring connectivity');
+  }, [showToast]);
+
+  const handleRetrySignal = useCallback(async () => {
+    showToast('Checking live internet signal...');
+    const snap = await networkMonitorRef.current?.checkSignalNow();
+    if (!snap) return;
+    if (snap.hasUsableSignal) {
+      showToast(
+        snap.signalQuality === 'UNSTABLE'
+          ? `Signal detected (${snap.signalDetail ?? 'weak/unstable'}) — click Base camp to reconnect`
+          : `Live internet signal detected (${snap.latencyMs ?? '?'}ms)`
+      );
+    } else {
+      showToast('Still no live internet signal. Staying in Offline mode with local AI & BLE mesh.');
+    }
   }, [showToast]);
 
   useEffect(() => {
@@ -1270,9 +1418,21 @@ export function App() {
         ...prev.slice(0, 29),
       ]);
 
-      if (manual && bleBridgeRef.current && bleState.peers.length > 0) {
-        for (const camp of campsRef.current) {
-          broadcastCampOverBle(camp);
+      const hasBleTransport = bleState.peers.length > 0 || bleState.nativeBridgeConnected;
+      if (bleBridgeRef.current && hasBleTransport) {
+        if (manual) {
+          for (const camp of campsRef.current) {
+            broadcastCampOverBle(camp);
+          }
+        } else if (
+          operatingModeRef.current === 'FIELD_OFFLINE' &&
+          dirtyOfflineCampIdsRef.current.size > 0
+        ) {
+          for (const camp of campsRef.current) {
+            if (dirtyOfflineCampIdsRef.current.has(camp.id)) {
+              broadcastCampOverBle(camp);
+            }
+          }
         }
       }
 
@@ -1280,13 +1440,16 @@ export function App() {
         showToast(
           bleState.peers.length > 0
             ? `Mesh gossip sent to ${peers.length} peers (${bleState.peers.length} over BLE)`
-            : `Local mesh gossip sent to ${peers.length} peer handsets`
+            : bleState.nativeBridgeConnected
+              ? `Mesh gossip cached on Mac BLE radio and sent to ${peers.length} local peers`
+              : `Local mesh gossip sent to ${peers.length} peer handsets`
         );
       }
     },
     [
       adaptiveCycle.cycleSec,
       adaptiveCycle.regime,
+      bleState.nativeBridgeConnected,
       bleState.peers.length,
       broadcastCampOverBle,
       deviceCallsign,
@@ -1331,6 +1494,66 @@ export function App() {
       setDownloadingPack(false);
       setNanoDownloadProgress(null);
     }
+  };
+
+  const handleAdjustCampBeds = (campId: string, delta: number) => {
+    const target = campsRef.current.find((c) => c.id === campId);
+    if (!target || target.status === 'DESTROYED') return;
+    const nextBeds = Math.max(0, Math.min(target.totalBeds, target.availableBeds + delta));
+    if (nextBeds === target.availableBeds) return;
+
+    const now = new Date().toISOString();
+    const nextStatus =
+      target.status === 'DAMAGED'
+        ? 'DAMAGED'
+        : nextBeds <= 4
+          ? 'OVERCROWDED'
+          : 'ACTIVE';
+    const updatedCamp: AidCamp = {
+      ...target,
+      availableBeds: nextBeds,
+      status: nextStatus,
+      lastUpdated: now,
+      lastUpdatedBy:
+        operatingModeRef.current === 'FIELD_OFFLINE'
+          ? `${deviceCallsign} (Offline BLE)`
+          : `${deviceCallsign} (Base Camp)`,
+      version: target.version + 1,
+      history: [
+        ...target.history,
+        {
+          timestamp: now,
+          availableBeds: nextBeds,
+          safetyLevel: target.safetyLevel,
+          status: nextStatus,
+          note: `Quick bed intake (${delta > 0 ? `+${delta}` : delta})`,
+        },
+      ],
+    };
+
+    const nextCamps = campsRef.current.map((c) => (c.id === campId ? updatedCamp : c));
+    setCamps(nextCamps);
+    broadcastCampOverBle(updatedCamp);
+    transceiverRef.current?.broadcast({
+      type: 'MESH_GOSSIP_SYNC',
+      cycleSec: adaptiveCycle.cycleSec,
+      camps: nextCamps,
+    });
+
+    if (operatingModeRef.current === 'BASE_CAMP_ONLINE') {
+      void pushCampToFirestore(updatedCamp);
+    } else {
+      dirtyOfflineCampIdsRef.current.add(updatedCamp.id);
+    }
+
+    const bleActive = bleState.peers.length > 0 || bleState.nativeBridgeConnected;
+    showToast(
+      operatingModeRef.current === 'FIELD_OFFLINE'
+        ? bleActive
+          ? `${updatedCamp.code} beds -> ${nextBeds} (broadcast over device BLE)`
+          : `${updatedCamp.code} beds -> ${nextBeds} (saved offline; pair BLE phone to relay)`
+        : `${updatedCamp.code} beds -> ${nextBeds} (synced via Firestore & BLE)`
+    );
   };
 
   const handleMarkCampDestroyed = (campId: string) => {
@@ -1420,6 +1643,8 @@ export function App() {
         alerts: [emergencyAlert, ...alerts],
         uncertaintyLogs,
       });
+    } else {
+      dirtyOfflineCampIdsRef.current.add(campId);
     }
 
     showToast(`Emergency alert sent: ${target.name} marked destroyed`, {
@@ -1444,6 +1669,8 @@ export function App() {
         if (operatingModeRef.current === 'BASE_CAMP_ONLINE') {
           void pushCampToFirestore(restoredCamp);
           void deleteAlertFromFirestore(alertId);
+        } else {
+          dirtyOfflineCampIdsRef.current.add(target.id);
         }
         showToast(`Restored ${target.name} to prior status`);
       },
@@ -1636,6 +1863,8 @@ export function App() {
       });
       if (operatingMode === 'BASE_CAMP_ONLINE') {
         void pushCampToFirestore(updatedCamp);
+      } else {
+        dirtyOfflineCampIdsRef.current.add(updatedCamp.id);
       }
     }
 
@@ -1909,6 +2138,7 @@ export function App() {
     resetEpochRef.current += 1;
     resolutionEpochRef.current += 1;
     locallyResolvedReportIdsRef.current.clear();
+    dirtyOfflineCampIdsRef.current.clear();
     clearDemoCommitTimers();
     demoStep3CommitArmedRef.current = false;
     committingResolutionRef.current = false;
@@ -2301,20 +2531,48 @@ export function App() {
   const onDeviceCalls = telemetry.filter((t) => t.actualSource === 'ON_DEVICE').length;
   const inCloudCalls = telemetry.filter((t) => t.actualSource === 'IN_CLOUD').length;
 
+  const unstableSignalModal = unstableSignalWarning ? (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Weak or unstable internet signal"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
+    >
+      <div className="w-full max-w-sm rounded-xl border border-caution/50 bg-surface p-4 shadow-overlay">
+        <div className="text-sm font-semibold text-ink-primary">
+          Weak or unstable internet signal
+        </div>
+        <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
+          {unstableSignalWarning}. Staying in Offline mode keeps on-device AI and device BLE mesh
+          sync uninterrupted.
+        </p>
+        <div className="mt-4 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={() => setUnstableSignalWarning(null)}
+            className="btn-secondary rounded-lg px-3 py-1.5 text-xs font-medium"
+          >
+            Stay Offline
+          </button>
+          <button
+            type="button"
+            onClick={handleConfirmUnstableOnline}
+            className="btn-primary rounded-lg px-3 py-1.5 text-xs font-medium"
+          >
+            Go Online anyway
+          </button>
+        </div>
+      </div>
+    </div>
+  ) : null;
+
   if (isExtensionMode) {
     return (
       <>
         <ExtensionPanelView
           deviceCallsign={deviceCallsign}
           operatingMode={operatingMode}
-          onToggleMode={(mode) => {
-            setOperatingMode(mode);
-            showToast(
-              mode === 'FIELD_OFFLINE'
-                ? 'Offline mode active: using local cache and on-device AI'
-                : 'Online mode active: cloud fallback and Firestore sync ready'
-            );
-          }}
+          onToggleMode={handleRequestOperatingMode}
           onDownloadFieldPack={handleDownloadFieldPack}
           downloadingPack={downloadingPack}
           nanoDownloadProgress={nanoDownloadProgress}
@@ -2342,7 +2600,7 @@ export function App() {
           bleConnecting={bleState.connecting}
           blePeers={bleState.peers}
           bleLastError={bleState.lastError}
-          onConnectBlePeer={handleConnectBlePeer}
+          onConnectBlePeer={() => void handleConnectBlePeer()}
           onDisconnectBlePeer={handleDisconnectBlePeer}
           demoPlayback={demoPlayback}
           onTogglePlayDemo={handleTogglePlayDemo}
@@ -2358,6 +2616,7 @@ export function App() {
           onReinitFirebase={bootstrapFirebase}
           onResetDemoData={handleResetDemo}
         />
+        {unstableSignalModal}
         {toast && (
           <div
             role="status"
@@ -2387,14 +2646,12 @@ export function App() {
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         operatingMode={operatingMode}
-        onToggleMode={(mode) => {
-          setOperatingMode(mode);
-          showToast(
-            mode === 'FIELD_OFFLINE'
-              ? 'Switched to Field offline: AI locked to on-device Gemini Nano 4 and local mesh'
-              : 'Switched to Base camp online: Cloud Gemini and Firestore sync enabled'
-          );
-        }}
+        onToggleMode={handleRequestOperatingMode}
+        autoOfflineReason={offlineState.autoOfflineReason}
+        networkSnapshot={networkSnapshot}
+        onRetrySignal={() => void handleRetrySignal()}
+        bleState={bleState}
+        onConnectBlePeer={() => void handleConnectBlePeer()}
         onDownloadFieldPack={handleDownloadFieldPack}
         downloadingPack={downloadingPack}
         nanoDownloadProgress={nanoDownloadProgress}
@@ -2402,7 +2659,7 @@ export function App() {
         unsyncedReportCount={unsyncedCount}
         onGoToCloudSync={() => {
           if (operatingMode === 'FIELD_OFFLINE') {
-            setOperatingMode('BASE_CAMP_ONLINE');
+            handleRequestOperatingMode('BASE_CAMP_ONLINE');
           }
           setActiveTab('cloud');
         }}
@@ -2446,6 +2703,7 @@ export function App() {
             dangerWeight={dangerWeight}
             onChangeDangerWeight={setDangerWeight}
             operatingMode={operatingMode}
+            onAdjustCampBeds={handleAdjustCampBeds}
             onMarkCampDestroyed={handleMarkCampDestroyed}
             onAddHazardZone={handleAddHazardZone}
             onAskMapLocally={handleAskMapLocally}
@@ -2487,6 +2745,7 @@ export function App() {
             onClearMeshMessages={handleClearMeshMessages}
             onSendBaseCampBroadcast={handleSendBaseCampBroadcast}
             onOpenBaseCampBroadcast={() => setActiveTab('cloud')}
+            bleState={bleState}
             bleSupported={bleState.supported}
             bleConnecting={bleState.connecting}
             blePeers={bleState.peers}
@@ -2502,7 +2761,7 @@ export function App() {
             operatingMode={operatingMode}
             firebaseConfigured={firebaseState.configured}
             onOpenDiagnostics={() => setDiagnosticsOpen(true)}
-            onSwitchToOnline={() => setOperatingMode('BASE_CAMP_ONLINE')}
+            onSwitchToOnline={() => handleRequestOperatingMode('BASE_CAMP_ONLINE')}
             camps={camps}
             alerts={alerts}
             pendingReports={reports}
@@ -2539,9 +2798,11 @@ export function App() {
         open={demoGuideOpen}
         onClose={() => setDemoGuideOpen(false)}
         onSelectTab={setActiveTab}
-        onSetMode={setOperatingMode}
+        onSetMode={handleRequestOperatingMode}
         onDownloadPack={handleDownloadFieldPack}
       />
+
+      {unstableSignalModal}
 
       {toast && (
         <div
